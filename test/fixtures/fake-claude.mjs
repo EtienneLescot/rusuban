@@ -40,6 +40,7 @@ emit({
 			run: process.env.RUSUBAN_RUN,
 			project: process.env.RUSUBAN_PROJECT,
 			work: process.env.RUSUBAN_WORK,
+			tmp: [process.env.TMP, process.env.TEMP, process.env.TMPDIR],
 			cwd: process.cwd(),
 			cli: searchPath.split(delimiter)[0],
 		}),
