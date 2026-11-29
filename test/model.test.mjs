@@ -596,6 +596,21 @@ test("a merge order lifts the project's locks and the judgment for its head, nev
 		stopped(pr(1, { checks: [{ name: "test", workflow: "CI", state: "failure" }] })),
 		["CI"],
 	);
+	// A required review bot that skipped this head: the person's order stands for it.
+	const skippedBot = pr(1, {
+		checks: [
+			{ name: "test", workflow: "CI", state: "success" },
+			{ name: "CodeRabbit", state: "skipped" },
+		],
+	});
+	const [bot] = mergeOrdersOf({
+		live: { prs: [skippedBot], issues: [] },
+		judgment: judgment(),
+		answers: answer(),
+		rules: { [REPO]: { ...RULES, locks: { ...LOCKS, requiredChecks: ["CodeRabbit"] } } },
+		armed: true,
+	});
+	assert.equal(bot.eligible, true);
 	const closed = judgment({ ...card, resolvedAt: "2026-11-07T12:00:00Z" });
 	assert.deepEqual(orders(locked, closed), []);
 });

@@ -110,7 +110,7 @@ export function sizeOf(pr, locks = {}) {
 // approval; and every name in requiredChecks (a check, or a whole workflow) has a success on it.
 // The checks the locks name in ignoredChecks do not count, but never all of them: a head whose only
 // checks are ignored is not green.
-function ciGate(pr, required, ignored = []) {
+function ciGate(pr, required, ignored = [], { allowSkipped = false } = {}) {
 	const counts = (name) => !ignored.includes(name);
 	const all = pr.checks ?? [];
 	const checks = all.filter((c) => counts(c.name) && (!c.workflow || counts(c.workflow)));
@@ -123,7 +123,9 @@ function ciGate(pr, required, ignored = []) {
 		const runs = runsOf(name);
 		return runs.length && runs.every((c) => c.state === "skipped");
 	});
-	if (skipped.length) return gate("fail", `Required but skipped: ${skipped.join(", ")}`);
+	// A person's merge order stands for a required check that skipped this head, such as a review bot.
+	if (skipped.length && !allowSkipped)
+		return gate("fail", `Required but skipped: ${skipped.join(", ")}`);
 	// A fork's workflows awaiting approval, unless every one of them is ignored by name.
 	const waiting = pr.ci?.waiting ?? [];
 	const approval = [...waiting.filter(counts), ...named("waiting")];
@@ -889,7 +891,7 @@ export function mergeOrdersOf({ live, judgment, answers = [], rules = {}, armed 
 		const d = judgment.items[a.item].decision;
 		const locks = rules[pr.repo]?.locks ?? {};
 		const gates = [
-			ciGate(pr, locks.requiredChecks ?? [], locks.ignoredChecks ?? []),
+			ciGate(pr, locks.requiredChecks ?? [], locks.ignoredChecks ?? [], { allowSkipped: true }),
 			pr.threadsOpen > 0
 				? gate("fail", `${pr.threadsOpen} open thread(s)`)
 				: gate("ok", "No thread"),
