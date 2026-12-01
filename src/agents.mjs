@@ -987,7 +987,8 @@ function runEnv(id, project, workDir) {
 		RUSUBAN_HOME: homeDir(),
 		RUSUBAN_RUN: id,
 		RUSUBAN_PROJECT: project,
-		...(workDir && { RUSUBAN_WORK: workDir }),
+		// A worker's temp files go in its work folder too, so they leave with it (FR-103).
+		...(workDir && { RUSUBAN_WORK: workDir, TMP: workDir, TEMP: workDir, TMPDIR: workDir }),
 	};
 	const key = Object.keys(env).find((k) => k.toUpperCase() === "PATH") ?? "PATH";
 	env[key] = `${shimDir()}${path.delimiter}${env[key] ?? ""}`;

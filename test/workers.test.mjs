@@ -160,6 +160,7 @@ test("a worker gets a work folder in its prompt, env and tools, and it goes with
 	const work = workDirOf(id, config);
 	const reported = JSON.parse(done.summary);
 	assert.equal(reported.work, work);
+	assert.deepEqual(reported.tmp, [work, work, work]);
 	assert.equal(reported.args[reported.args.indexOf("--add-dir") + 1], work);
 	const prompt = fs.readFileSync(homePath(`runs/${id}/prompt.md`), "utf8");
 	assert.ok(prompt.includes(`- Your work folder: \`${work}\``));
