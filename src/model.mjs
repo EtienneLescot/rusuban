@@ -39,6 +39,25 @@ const OWN_FOLDER = /^\.rusuban(\/|$)/;
 export const isRulesPr = (pr) => pr.files.some((f) => OWN_FOLDER.test(f.path));
 export const isPerson = (owner) =>
 	typeof owner === "string" && !ROLES.includes(owner) && LOGIN.test(owner);
+// Words an agent writes for "the person" that are no one's GitHub login. Each passes the login
+// pattern, so a card "to human" was taken for a card to someone else, and the owner's "Yours" never
+// showed it. Such a word, or the owner's login in another case, means the instance owner.
+const NOT_A_LOGIN = new Set([
+	"human",
+	"person",
+	"owner",
+	"me",
+	"you",
+	"user",
+	"maintainer",
+	"maintainers",
+]);
+export const isPlaceholder = (owner) =>
+	typeof owner === "string" && NOT_A_LOGIN.has(owner.toLowerCase());
+export const personOf = (owner, me) =>
+	me && isPerson(owner) && (isPlaceholder(owner) || owner.toLowerCase() === me.toLowerCase())
+		? me
+		: owner;
 const gate = (state, detail) => ({ state, detail });
 const fail = (msg) => {
 	throw new Error(msg);
@@ -529,7 +548,7 @@ export function applyJudgment(
 	input,
 	live,
 	judgment,
-	{ repos, now = new Date().toISOString(), by = null, stamp = null },
+	{ repos, now = new Date().toISOString(), by = null, stamp = null, owner = null },
 ) {
 	const key = inputKey(input, repos);
 	const pr = live.prs.find((p) => keyOf(p) === key);
@@ -547,6 +566,9 @@ export function applyJudgment(
 	if (!KINDS.includes(next.kind)) fail(`${key}: kind is one of ${KINDS.join(", ")}`);
 	if (!ROLES.includes(next.owner) && !isPerson(next.owner))
 		fail(`${key}: owner is "agent", "third" or a GitHub login`);
+	next.owner = personOf(next.owner, owner);
+	if (isPlaceholder(next.owner))
+		fail(`${key}: owner "${next.owner}" is not a GitHub login: name the person, as @login`);
 	if (next.owner === "third" && !next.waits)
 		fail(`${key}: waits is required when owner is "third" (@author, the reporter, a release…)`);
 	if (typeof next.next !== "string" || !next.next.trim())
@@ -598,7 +620,7 @@ export function applyJudgment(
 			fail(
 				`${key}: ${keyOf(carrier)} addresses this issue and has an open card, so the issue follows it without a card: owner "agent", its next naming the PR`,
 			);
-		if (d.to != null && d.to !== next.owner)
+		if (d.to != null && personOf(d.to, owner) !== next.owner)
 			fail(`${key}: decision.to must be the owner, ${next.owner}`);
 		if (!d.q || !d.ctx || !Array.isArray(d.options) || d.options.length < 2)
 			fail(`${key}: decision is { urgency, done, q, ctx, rec, why, options[2+] }`);
@@ -1176,6 +1198,8 @@ export function buildModel({
 		const id = keyOf(it);
 		const open = j?.decision && !j.decision.resolvedAt ? j.decision : null;
 		const answer = open ? (answersFor(id, open, answers).at(-1) ?? null) : null;
+		// A judgment written before owners were checked may hold "human": it is the owner's.
+		const owner = personOf(j?.owner ?? "agent", me);
 		return {
 			id,
 			repo: it.repo,
@@ -1186,7 +1210,7 @@ export function buildModel({
 			author: it.author,
 			label: j?.label || it.title,
 			kind: j?.kind ?? null,
-			owner: j?.owner ?? "agent",
+			owner,
 			unjudged: !j,
 			waits: j?.waits ?? null,
 			next: j?.next ?? "",
@@ -1195,7 +1219,7 @@ export function buildModel({
 			area: j?.area ?? null,
 			revisitAt: j?.revisitAt ?? null,
 			overdue: ROLES.includes(j?.owner) && !(Date.parse(j.revisitAt) > now),
-			decision: open ? { ...open, answer } : null,
+			decision: open ? { ...open, to: personOf(open.to, me), answer } : null,
 			settled: settledOf(id, j, answers, now),
 			activity: null,
 			observeOnly: rules[it.repo]?.observeOnly !== false,
