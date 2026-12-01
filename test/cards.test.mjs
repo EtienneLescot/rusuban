@@ -12,6 +12,7 @@ import { append, read, readJsonl, saveConfig, write } from "../src/home.mjs";
 import {
 	applyJudgment,
 	applyProposal,
+	buildModel,
 	cardState,
 	checkAnswer,
 	closeCard,
@@ -615,4 +616,55 @@ test("what the agents did may be a list of steps, each with the link that shows 
 		[entry.kind, entry.author, entry.judgedBy, entry.evidence],
 		["feature", null, null, null],
 	);
+});
+
+test('a card "to human" goes to the instance owner, whose "Yours" shows it', () => {
+	const judge = (owner, over = {}) =>
+		applyJudgment(
+			{
+				item: "#10",
+				label: "Dark mode",
+				kind: "feature",
+				owner,
+				next: "The owner decides.",
+				decision: card(over),
+			},
+			live,
+			{ items: {} },
+			{ repos: ["o/r"], now: NOW, owner: "EtienneLescot" },
+		);
+	for (const word of ["human", "Owner", "etiennelescot"]) {
+		const j = judge(word, { to: word });
+		assert.equal(j.owner, "EtienneLescot");
+		assert.equal(j.decision.to, "EtienneLescot");
+	}
+	assert.equal(judge("alice").owner, "alice");
+	// Without the owner's login, a placeholder is refused rather than kept.
+	assert.throws(
+		() =>
+			applyJudgment(
+				{ item: "#10", label: "x", kind: "feature", owner: "human", next: "x", decision: card() },
+				live,
+				{ items: {} },
+				{ repos: ["o/r"], now: NOW },
+			),
+		/not a GitHub login/,
+	);
+	// One already written that way shows as the owner's, in "Yours" and outlined for them.
+	const judgment = {
+		items: {
+			"o/r#10": {
+				type: "issue",
+				label: "Dark mode",
+				kind: "feature",
+				owner: "human",
+				next: "x",
+				decision: { ...card(), id: "c1", to: "human", createdAt: NOW, resolvedAt: null },
+			},
+		},
+	};
+	const m = buildModel({ live, judgment, me: "EtienneLescot", now: Date.parse(NOW) });
+	const n = m.nodes.find((x) => x.id === "o/r#10");
+	assert.equal(n.owner, "EtienneLescot");
+	assert.equal(n.decision.to, "EtienneLescot");
 });

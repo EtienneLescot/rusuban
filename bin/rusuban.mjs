@@ -213,6 +213,7 @@ function project() {
 		live: () => flatten(read(`${dir}/live.json`, {})),
 		judgment: () => read(`${dir}/judgment.json`, { items: {} }),
 		by: process.env.RUSUBAN_RUN ? `agent:${process.env.RUSUBAN_RUN}` : "agent",
+		owner: config.owner.login,
 	};
 }
 
@@ -555,7 +556,12 @@ const commands = {
 			const judgment = p.judgment();
 			const live = p.live();
 			for (const j of list)
-				applyJudgment(j, live, judgment, { repos: p.repos, by: p.by, stamp: CARD_RULES });
+				applyJudgment(j, live, judgment, {
+					repos: p.repos,
+					by: p.by,
+					stamp: CARD_RULES,
+					owner: p.owner,
+				});
 			write(`${p.dir}/judgment.json`, judgment);
 			console.log(
 				`${list.length} judgment${list.length > 1 ? "s" : ""} written: ${list.map((j) => inputKey(j, p.repos)).join(", ")}`,

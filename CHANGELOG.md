@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Fixed**: a card an agent wrote "to human" (or "owner", or the owner's login in another case)
+  is the owner's: it shows under "Yours", outlined for them. Before, the word passed for someone
+  else's login, so a PR waiting on the owner's merge order was missing from "Yours". `rusuban judge`
+  now writes the owner's login in its place, and the judge prompt asks for it.
 - **Changed**: a run may push to an open PR's head on a contributor's fork, even when that branch
   is named like the default branch. A push to a project repo's default branch stays refused, now by a
   git pre-push hook that sees where git resolved it: a remote's name, a URL or a refspec no longer

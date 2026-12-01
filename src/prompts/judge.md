@@ -75,7 +75,8 @@ Then the item's owner:
   done by a worker. `revisitAt` is when it comes back to you.
 - **`"third"`**: it waits for someone outside (`waits`: `"@login"`, `"the reporter"`, `"a release"`).
   Ask them on GitHub. `revisitAt` is how long the rules say to wait.
-- **a GitHub login**: a real decision for that person, always with a card.
+- **a GitHub login**: a real decision for that person, always with a card. For the owner, their
+  login as the context gives it, never a word like `"human"` or `"owner"`.
 
 **An issue follows its PR.** An issue that an open PR addresses (the PR closes it, names it, or links
 it) gets no card while the PR has one: judge it `owner: "agent"`, its `next` naming the PR. When you
