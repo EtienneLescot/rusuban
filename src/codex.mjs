@@ -87,13 +87,21 @@ function disabledServers(env, cwd, readOnly) {
 	const defaults = { rusuban: { enabled: false, command: process.execPath } };
 	if (!readOnly) return defaults;
 	// Use the owner's authentication and history while preventing configured MCP servers from
-	// starting in this run. Keep transport fields in the user's configuration.
+	// starting. The CLI can list synthetic entries that are already disabled, such as codex_app.
 	const configured = JSON.parse(
 		codexCli(["mcp", "list", "--json"], { env, cwd, stdio: "pipe", timeout: ACP_START_MS }),
 	);
+	const disabled = configured
+		.filter(({ enabled }) => enabled)
+		.map(({ name, transport }) => {
+			if (transport?.type === "stdio") return [name, { enabled: false, command: process.execPath }];
+			if (transport?.type === "streamable_http")
+				return [name, { enabled: false, url: "http://127.0.0.1:1" }];
+			throw new Error(`Could not disable the Codex MCP server ${name} for this read-only run.`);
+		});
 	return {
-		...defaults,
-		...Object.fromEntries(configured.map(({ name }) => [name, { enabled: false }])),
+		...(configured.some(({ name }) => name === "rusuban") ? {} : defaults),
+		...Object.fromEntries(disabled),
 	};
 }
 
