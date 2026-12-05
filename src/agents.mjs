@@ -1,4 +1,4 @@
-// Agents are headless Claude Code sessions (research R2, R3). Every run carries the built-in deny
+// Agents are headless Claude Code or Codex sessions. Every run carries the built-in deny
 // rules, whatever the host's permission profile: agents never merge, never push to a default branch
 // and never edit the instance's state. The server is the only merger. Every run goes through
 // requestRun and executeRun (FR-030).
@@ -12,6 +12,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { runCodex } from "./codex.mjs";
 import {
 	append,
 	homeDir,
@@ -19,8 +20,10 @@ import {
 	journal,
 	loadConfig,
 	MODEL,
+	providerOf,
 	read,
 	readJsonl,
+	runModelOf,
 	write,
 } from "./home.mjs";
 import { lastProbes, releaseRun } from "./machines.mjs";
@@ -65,6 +68,9 @@ export const OWNER_COMMANDS = [
 	"task",
 	"start",
 	"permissions",
+	"provider",
+	"model",
+	"codex",
 	"machine",
 	"channel",
 	"remote",
@@ -103,8 +109,9 @@ export function builtInDeny({
 		// The owner's settings (FR-095): no agent adds a project, turns its bypass on, starts a task or
 		// reaches Rusuban's own MCP server.
 		...OWNER_COMMANDS.map((c) => `Bash(rusuban ${c}*)`),
+		"Bash(rusuban _codex-*)",
 		"mcp__rusuban",
-		...STATE.map((name) => editRule(path.join(home, name), !name.endsWith(".json"))),
+		...STATE.map((name) => editRule(path.join(home, name), !name.includes("."))),
 		// The shell reaches neither the dashboard's API, on this machine or through the tailnet, nor
 		// the owner's files: a speed bump under the bypass profile, not a barrier (docs/security.md).
 		...(port ? [`Bash(*:${port}*)`] : []),
@@ -628,16 +635,16 @@ const SAFE = /^[\w.-]+$/;
 const statusName = (id) => `runs/${id}/status.json`;
 const lockName = (lock) => `runs/locks/${lock}.json`;
 const queueName = (lock) => `runs/locks/${lock}.queue.json`;
-// The account's usage limit: every queue holds until it resets. A logged-out Claude Code holds them
-// until it is logged in again (`login`), which kickQueues finds out.
+// Each provider has its own usage hold. A logged-out Claude Code holds its queues until sign-in.
 const LIMIT = "runs/limit.json";
-const limitedUntil = () => {
-	const hold = read(LIMIT, {});
-	return hold.login ? Number.POSITIVE_INFINITY : Date.parse(hold.until ?? 0) || 0;
+const limitFile = (provider) => (provider === "codex" ? "runs/limit.codex.json" : LIMIT);
+const limitedUntil = (provider) => {
+	const hold = read(limitFile(provider), {});
+	return hold.login ? Number.POSITIVE_INFINITY : Date.parse(hold.until ?? "") || 0;
 };
 const BACKOFF_MIN = [5, 15, 60];
-// Thrown past the prompt assembly by a reply, whose prompt is the person's own text.
-const REPLY = Symbol("reply");
+// Replies and read-only tests use the exact prompt supplied by their caller.
+const DIRECT_PROMPT = Symbol("direct prompt");
 
 export const newRunId = (kind) =>
 	`${kind}-${new Date().toISOString().replace(/\D/g, "").slice(0, 14)}-${crypto.randomBytes(2).toString("hex")}`;
@@ -740,8 +747,11 @@ const workersAtWork = () =>
 
 export function startNext(lock) {
 	const q = queued(lock);
-	if (!q.length || holder(lock) || limitedUntil() > Date.now()) return;
+	if (!q.length || holder(lock)) return;
 	const next = readRun(q[0]);
+	const provider =
+		next?.provider ?? (next?.resume ? "claude" : providerOf(read("config.json", {})));
+	if (limitedUntil(provider) > Date.now()) return;
 	if (next?.kind === "worker") {
 		const config = loadConfig();
 		// Short of room on a disk, a worker waits in its queue, its status saying why; the queues are
@@ -782,8 +792,12 @@ export function requestRun({
 	task = null,
 	resume = null,
 	fork = false,
+	provider = null,
+	readOnly = false,
 }) {
 	if (!PARTS[kind]) throw new Error(`a run is ${Object.keys(PARTS).join(", ")}`);
+	if (readOnly && (provider !== "codex" || !["task", "reply"].includes(kind) || task))
+		throw new Error("Read-only runs are standalone Codex tasks and their replies.");
 	if (![project, lock].every((s) => SAFE.test(s ?? "")))
 		throw new Error("project and lock are letters, digits, dots, dashes");
 	if (cwd && !fs.existsSync(cwd)) throw new Error(`the run's folder does not exist: ${cwd}`);
@@ -805,6 +819,8 @@ export function requestRun({
 		attempt,
 		retryOf,
 		task,
+		...(provider && { provider }),
+		...(readOnly && { readOnly: true }),
 		...(resume ? { resume, forkOf: fork ? resume : null } : {}),
 		state: "queued",
 		createdAt: new Date().toISOString(),
@@ -918,28 +934,29 @@ function askAgain(r) {
 		task: r.task ?? null,
 		resume: r.resume ?? null,
 		fork: !!r.forkOf,
+		provider: r.provider ?? null,
+		readOnly: r.readOnly ?? false,
 	});
 }
 
-// Every cycle of the daemon: once the usage limit resets, or Claude Code is logged in again, a run
-// it stopped is asked again; a run whose runner died (a crash, a reboot) is journaled with why, once,
-// and gives its work back to the queue, twice at most; then every queue whose holder died starts its
-// next run.
+// Once a provider is available again, its queue resumes. An interrupted run is journaled and
+// retried at most twice. Then each free lock group starts its next run.
 export function kickQueues(now = Date.now(), { loggedIn = claudeLoggedIn } = {}) {
 	const hold = read(LIMIT, {});
 	if (hold.login) {
 		// `claude auth status` says when it is logged in again. When it does not answer, or said so
 		// and a run failed all the same (an API key it takes for a login), a run tries at the hold's time.
 		const back = hold.distrust ? null : loggedIn();
-		if (back === false || (back !== true && Date.parse(hold.until) > now)) return;
-		write(LIMIT, { lifted: new Date(now).toISOString() });
+		if (back !== false && (back === true || !(Date.parse(hold.until) > now)))
+			write(LIMIT, { lifted: new Date(now).toISOString() });
 	}
-	if (limitedUntil() > now) return;
+	const limits = { claude: limitedUntil("claude"), codex: limitedUntil("codex") };
 	for (const r of listRuns()) {
 		if (r.retriedBy) continue;
 		const due = r.state === "limited" && (r.login || Date.parse(r.retryAt) <= now);
 		const lost = r.state === "interrupted" && !r.endedAt; // its end set when it is journaled
 		if (!due && !lost) continue;
+		if (limits[r.provider ?? "claude"] > now) continue;
 		if (lost) releaseFiles(r).catch(() => {});
 		const again = due || (r.attempt ?? 1) < 3 ? askAgain(r) : null;
 		const settled = { ...r, ...(again && { retriedBy: again.id }) };
@@ -999,8 +1016,20 @@ function runEnv(id, project, workDir) {
 	return env;
 }
 
-// The runner: takes the run's lock group, builds its prompt and folder, runs claude, writes the run's
-// status. Resolves with the final status. `command` replaces the claude executable in tests.
+function codexWrapper(id) {
+	const dir = homePath(`runs/${id}`);
+	const file = path.join(dir, process.platform === "win32" ? "codex-guarded.cmd" : "codex-guarded");
+	const quote = (arg) => `'${arg.replace(/'/g, "'\\''")}'`;
+	const script =
+		process.platform === "win32"
+			? `@"${process.execPath}" "${BIN}" _codex-app-server %*\r\n`
+			: `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(BIN)} _codex-app-server "$@"\n`;
+	fs.writeFileSync(file, script, { mode: 0o755 });
+	return file;
+}
+
+// The runner takes the lock, builds the prompt and working folder, and records the agent's result.
+// `command` replaces the selected provider's executable in tests.
 export function executeRun(id, { config = loadConfig(), command } = {}) {
 	return new Promise((resolve, reject) => {
 		const s = read(statusName(id), null);
@@ -1008,13 +1037,16 @@ export function executeRun(id, { config = loadConfig(), command } = {}) {
 		if (s.state !== "queued") return resolve(s);
 		// Arguments first: a bad permission profile fails here, before the run holds its lock group.
 		const live = read(`projects/${s.project}/live.json`, {});
-		const args = permissionArgs(config.permissions, {
+		const provider = s.provider ?? (s.resume ? "claude" : providerOf(config));
+		const model = runModelOf(config, provider);
+		const guard = {
 			home: homeDir(),
 			defaultBranches: Object.values(live.repos ?? {}).map((r) => r.defaultBranch),
 			port: config.port,
 			pushHook: pushHookWorks(),
 			guard: config.machines?.some((m) => m.owner), // a desktop added later guards later runs
-		});
+		};
+		const args = provider === "claude" ? permissionArgs(config.permissions, guard) : [];
 		if (!takeLock(s.lock, id)) {
 			enqueue(s.lock, id);
 			return resolve(readRun(id));
@@ -1022,6 +1054,7 @@ export function executeRun(id, { config = loadConfig(), command } = {}) {
 		const startedAt = new Date().toISOString();
 		const status = {
 			...s,
+			provider,
 			state: "running",
 			step: null, // what it waited for, if anything
 			startedAt,
@@ -1062,8 +1095,8 @@ export function executeRun(id, { config = loadConfig(), command } = {}) {
 		let prompt;
 		let pending = null;
 		try {
-			if (!config.model) throw new Error(NO_MODEL);
-			status.modelAsked = config.model;
+			if (!model) throw new Error(NO_MODEL);
+			status.modelAsked = model;
 			if (s.kind === "worker") {
 				const slug = slugOf(s);
 				status.worktree = prepareWorktree({
@@ -1078,12 +1111,12 @@ export function executeRun(id, { config = loadConfig(), command } = {}) {
 				fs.mkdirSync(status.workDir, { recursive: true });
 				if (process.platform === "win32") status.wslWork = `${WSL_WORK}/${id}`;
 			}
-			status.cwd ??= scratchOf(s.project);
+			status.cwd ??= s.readOnly ? homePath(`runs/${id}/scratch`) : scratchOf(s.project);
 			fs.mkdirSync(status.cwd, { recursive: true });
-			if (s.kind === "reply") {
+			if (s.kind === "reply" || s.readOnly) {
 				prompt = fs.readFileSync(homePath(`runs/${id}/mission.md`), "utf8");
 				fs.writeFileSync(homePath(`runs/${id}/prompt.md`), prompt);
-				throw REPLY;
+				throw DIRECT_PROMPT;
 			}
 			if (s.kind === "act") pending = pendingOf(s.project);
 			// A run asked for while another worked may find its work done: it ends without a session.
@@ -1118,7 +1151,7 @@ export function executeRun(id, { config = loadConfig(), command } = {}) {
 			});
 			fs.writeFileSync(homePath(`runs/${id}/prompt.md`), prompt);
 		} catch (e) {
-			if (e !== REPLY)
+			if (e !== DIRECT_PROMPT)
 				return end({ state: "failed", exitCode: -1, summary: `Could not start: ${firstLine(e)}` });
 		}
 		write(statusName(id), status);
@@ -1127,20 +1160,13 @@ export function executeRun(id, { config = loadConfig(), command } = {}) {
 			flushTimer = null;
 			if (status.state === "running") write(statusName(id), status);
 		};
-		runClaude({
+		const launch = {
 			prompt,
 			cwd: status.cwd,
 			logFile: homePath(`runs/${id}/${status.log}`),
-			model: config.model,
-			// A reply resumes its session, in place, or as a fork that leaves the original as it was.
-			args: [
-				...args,
-				...(status.workDir ? ["--add-dir", status.workDir] : []),
-				...(s.resume ? ["--resume", s.resume, ...(s.forkOf ? ["--fork-session"] : [])] : []),
-			],
+			model,
 			command,
 			maxMinutes: config.limits?.maxRunMinutes,
-			env: runEnv(id, s.project, status.workDir),
 			onSession: (session, model) => {
 				status.session = session;
 				status.model = model;
@@ -1185,9 +1211,9 @@ export function executeRun(id, { config = loadConfig(), command } = {}) {
 					});
 				}
 				if (limit) {
-					// The account is limited: this run is asked again at the reset, and every queue holds.
+					// The provider's queue holds while its account is limited.
 					const retryAt = limit.resetAt ?? new Date(Date.now() + wait * 60000).toISOString();
-					write(LIMIT, { until: retryAt, run: id });
+					write(limitFile(provider), { until: retryAt, run: id });
 					return end({ state: "limited", retryAt, exitCode: code, summary, denials });
 				}
 				const state = code === 0 ? "done" : "failed";
@@ -1202,6 +1228,49 @@ export function executeRun(id, { config = loadConfig(), command } = {}) {
 				}
 				end({ state, exitCode: code, summary, denials });
 			},
-		});
+		};
+		const failed = (error) =>
+			launch.onDone(-1, `Could not start: ${firstLine(error)}`, { denials: [], limit: null });
+		try {
+			launch.env = runEnv(id, s.project, status.workDir);
+			if (provider === "codex") {
+				if (status.workDir)
+					Object.assign(launch.env, {
+						TMP: status.workDir,
+						TEMP: status.workDir,
+						TMPDIR: status.workDir,
+					});
+				runCodex({
+					...launch,
+					resume: s.resume,
+					forkOf: s.forkOf,
+					workDir: status.workDir,
+					wrapper: codexWrapper(id),
+					policy: {
+						mode: s.readOnly ? "read-only" : config.permissions.mode,
+						allow: config.permissions.allow ?? [],
+						deny: [...builtInDeny(guard), ...(config.permissions.deny ?? [])],
+					},
+				}).then(
+					({ code, summary, denials, limited }) =>
+						launch.onDone(code, summary, {
+							denials,
+							limit: limited ? (usageLimitOf(summary) ?? { resetAt: null }) : null,
+						}),
+					failed,
+				);
+			} else {
+				runClaude({
+					...launch,
+					args: [
+						...args,
+						...(status.workDir ? ["--add-dir", status.workDir] : []),
+						...(s.resume ? ["--resume", s.resume, ...(s.forkOf ? ["--fork-session"] : [])] : []),
+					],
+				});
+			}
+		} catch (error) {
+			failed(error);
+		}
 	});
 }

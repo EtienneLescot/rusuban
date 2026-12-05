@@ -20,13 +20,20 @@ import {
 	OWNER_COMMANDS,
 	readRun,
 } from "../src/agents.mjs";
+import { codexCli, listCodexModels } from "../src/codex.mjs";
 import {
 	agentLog,
+	CODEX_MODEL,
+	homeDir,
 	homePath,
 	loadConfig,
 	MODEL,
+	PROVIDER_NAMES,
+	PROVIDERS,
+	providerOf,
 	read,
 	readJsonl,
+	runModelOf,
 	SLUG,
 	write,
 } from "../src/home.mjs";
@@ -140,7 +147,7 @@ const USAGE = `rusuban ${version}
   service install | service uninstall
                                 starts the daemon at logon and again when it stops, with a menu
                                 shortcut to the dashboard; or removes both
-  mcp                           Rusuban's MCP server on stdio, for Claude (every setting, the state)
+  mcp                           Rusuban's MCP server on stdio, for Claude Code and Codex
   project add <owner/repo> [--checkout <path>] [--to <project>]
                                 adds a repo, to a new project or to an existing one: its agents act
                                 on it as its rules say, and only read it until it has some
@@ -153,7 +160,9 @@ const USAGE = `rusuban ${version}
                                 check the base branch requires is green on the head
   permissions <bypass|allowlist>
                                 the host profile: what agents may run on this machine
-  model [<id>]                  the Claude model every run uses, its Claude Code id or alias, or
+  provider [claude|codex [<model>]]  choose the agent for new runs and its model
+  codex login | models | mcp    sign in, list model ids, or register Rusuban's MCP in Codex
+  model [<id> [claude|codex]]    the model each provider uses, or
                                 the one set; there is no default, and without one no run starts
   work-root [<path>]            where each worker gets its work folder, removed with it, or the
                                 one set (default: work/ in the Rusuban home)
@@ -421,11 +430,48 @@ async function channelCommand([sub, ...args]) {
 	throw new Error(CHANNEL_USAGE);
 }
 
-// The runs' model (FR-098): the owner's choice, never Claude Code's default; shown without an id.
-async function modelCommand([model, ...rest]) {
-	if (rest.length) throw new Error("usage: model [<id>]");
-	if (!model) return console.log(loadConfig().model ?? NO_MODEL);
-	return setting({ kind: "model", model }, model, (s) => s.runModel === model);
+async function modelCommand([model, provider = providerOf(loadConfig()), ...rest]) {
+	if (rest.length || !PROVIDERS.includes(provider))
+		throw new Error("usage: model [<id> [claude|codex]]");
+	const config = loadConfig();
+	if (!model) return console.log(runModelOf(config, provider) ?? NO_MODEL);
+	return setting(
+		{ kind: "model", model, provider },
+		model,
+		(s) => s.runProvider !== provider || s.runModel === model,
+	);
+}
+
+async function providerCommand([provider, model, ...rest]) {
+	if (rest.length || (provider && !PROVIDERS.includes(provider)))
+		throw new Error("usage: provider [claude|codex [<model>]]");
+	const config = loadConfig();
+	if (!provider) return console.log(providerOf(config));
+	return setting(
+		{ kind: "provider", provider, model },
+		provider,
+		(s) => s.runProvider === provider && s.runModel === (model ?? runModelOf(config, provider)),
+	);
+}
+
+function registerCodexMcp() {
+	codexCli(
+		[
+			"mcp",
+			"add",
+			"rusuban",
+			"--env",
+			`RUSUBAN_HOME=${homeDir()}`,
+			"--env",
+			"RUSUBAN_MCP_SOURCE=codex",
+			"--",
+			process.execPath,
+			fileURLToPath(import.meta.url),
+			"mcp",
+		],
+		{ stdio: "pipe" },
+	);
+	console.log("MCP server: rusuban, for Codex.");
 }
 
 // Where workers put what is not their worktree (FR-103); read as each worker starts.
@@ -514,7 +560,17 @@ const commands = {
 	project: projectCommand,
 	machine: machineCommand,
 	permissions: permissionsCommand,
+	provider: providerCommand,
 	model: modelCommand,
+	async codex([sub, ...rest]) {
+		if (sub === "login") return void codexCli(["login", ...rest]);
+		if (!rest.length && sub === "models") {
+			for (const { id } of await listCodexModels()) console.log(id);
+			return;
+		}
+		if (!rest.length && sub === "mcp") return registerCodexMcp();
+		throw new Error("usage: codex login | models | mcp");
+	},
 	"work-root": workRootCommand,
 	channel: channelCommand,
 	// Remote access (T076): Tailscale Serve, never Funnel. On widens where the dashboard answers.
@@ -762,13 +818,13 @@ const commands = {
 		const t = readTask(id, config);
 		if (!t) throw new Error(`no task "${id}": write ${homePath(`tasks/${id}.md`)}`);
 		if (t.error) throw new Error(`task ${id}: ${t.error}`);
-		if (!config.model) throw new Error(NO_MODEL);
+		if (!runModelOf(config)) throw new Error(NO_MODEL);
 		const busy = busyRun(id);
 		if (busy) throw new Error(`task ${id} already waits or works (run ${busy.id}, ${busy.state})`);
 		const r = startTask(t, "manual");
 		console.log(`task ${id} ${r.state} (run ${r.id})`);
 	},
-	// Rusuban's MCP server on stdio, started by Claude Code (contracts/mcp.md).
+	// Rusuban's settings MCP server, started by the owner's agent.
 	async mcp() {
 		const { serveMcp } = await import("../src/mcp.mjs");
 		await serveMcp();
@@ -828,7 +884,8 @@ const commands = {
 					? [`rusuban ${latest} is out: npm i -g rusuban, then rusuban service install to restart`]
 					: []),
 				`merges ${state.armed ? "armed" : "paused"}; projects: ${projects.join(", ") || "none"}`,
-				config.model ? `model of the runs: ${config.model}` : NO_MODEL,
+				...(providerOf(config) === "codex" ? ["agent provider: Codex (ACP)"] : []),
+				runModelOf(config) ? `model of the runs: ${runModelOf(config)}` : NO_MODEL,
 				`agents at work: ${runs.map((r) => `${r.title ?? r.kind} in ${r.project}, ${ago(r.startedAt)}`).join("; ") || "none"}`,
 				`log: ${log}`,
 			].join("\n"),
@@ -841,7 +898,7 @@ const commands = {
 		console.log(url);
 	},
 	// The first setup (T073, T124): what has no default is asked, then the service, Rusuban's MCP server
-	// for Claude, and the dashboard.
+	// for the selected provider, and the dashboard.
 	async init(args) {
 		if (args.length) throw new Error("usage: init");
 		const bin = fileURLToPath(import.meta.url);
@@ -863,11 +920,6 @@ const commands = {
 			["api", "user", "--jq", ".login"],
 			"gh is not logged in: gh auth login",
 		);
-		const login = claudeLoggedIn();
-		if (login === null)
-			throw new Error("Claude Code does not answer: install it, then rusuban init again");
-		if (!login)
-			throw new Error("Claude Code is not logged in: claude auth login, then rusuban init again");
 		console.log(`Owner: @${owner}, from gh.`);
 		const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
 		const ask = async (q, ok) => {
@@ -878,14 +930,37 @@ const commands = {
 		};
 		let answers;
 		try {
+			const provider = await ask("Which agent runs your projects? claude or codex: ", (a) =>
+				PROVIDERS.includes(a),
+			);
+			if (provider === "claude") {
+				const login = claudeLoggedIn();
+				if (login === null)
+					throw new Error("Claude Code does not answer: install it, then rusuban init again");
+				if (!login)
+					throw new Error(
+						"Claude Code is not logged in: claude auth login, then rusuban init again",
+					);
+			} else {
+				try {
+					codexCli(["login", "status"], { stdio: "pipe" });
+				} catch (error) {
+					throw new Error(
+						error.status == null
+							? error.message
+							: "Codex is not signed in: rusuban codex login, then rusuban init again",
+					);
+				}
+			}
 			answers = {
+				provider,
 				mode: await ask(
 					"What may agents run on this machine? bypass (anything the deny rules allow) or allowlist (what you list): ",
 					(a) => ["bypass", "allowlist"].includes(a),
 				),
 				model: await ask(
-					"Which Claude model do the runs use? Its Claude Code id or alias; there is no default: ",
-					(a) => MODEL.test(a),
+					`Which ${PROVIDER_NAMES[provider]} model do the runs use? Enter its id: `,
+					(a) => a.length <= 100 && (provider === "codex" ? CODEX_MODEL : MODEL).test(a),
 				),
 				armed:
 					(await ask(
@@ -911,16 +986,20 @@ const commands = {
 		);
 		const { service } = installService({ port: config.port });
 		console.log(`Service: ${service}, started.`);
-		// T124: Claude can set Rusuban up through its MCP server, what widens waiting for the owner.
-		try {
-			execFileSync("claude", ["mcp", "remove", "--scope", "user", "rusuban"], { stdio: "ignore" });
-		} catch {}
-		execFileSync(
-			"claude",
-			["mcp", "add", "--scope", "user", "rusuban", "--", process.execPath, bin, "mcp"],
-			{ stdio: "ignore", windowsHide: true },
-		);
-		console.log("MCP server: rusuban, for Claude Code.");
+		if (providerOf(config) === "codex") registerCodexMcp();
+		else {
+			try {
+				execFileSync("claude", ["mcp", "remove", "--scope", "user", "rusuban"], {
+					stdio: "ignore",
+				});
+			} catch {}
+			execFileSync(
+				"claude",
+				["mcp", "add", "--scope", "user", "rusuban", "--", process.execPath, bin, "mcp"],
+				{ stdio: "ignore", windowsHide: true },
+			);
+			console.log("MCP server: rusuban, for Claude Code.");
+		}
 		const url = serviceUrl(config.port);
 		console.log(`Rusuban runs: ${url}`);
 		openUrl(url);
@@ -948,6 +1027,14 @@ const commands = {
 			process.exit(1);
 		});
 		await executeRun(id);
+	},
+	async "_codex-app-server"(args) {
+		const { serveGuardedCodex } = await import("../src/codex-app-server.mjs");
+		await serveGuardedCodex(args);
+	},
+	async "_codex-guard"() {
+		const { codexGuard } = await import("../src/codex-policy.mjs");
+		await codexGuard();
 	},
 };
 

@@ -1,9 +1,9 @@
-// Rusuban's MCP server (US9, contracts/mcp.md): every setting from Claude, through the same settings
+// Rusuban's MCP server (US9, contracts/mcp.md): every setting through the same settings
 // module as the owner's commands, and the state to read. It speaks JSON-RPC on stdio, one message a
 // line. It never runs inside a Rusuban run (FR-095), and none of its tools answers a card (FR-091).
 import fs from "node:fs";
 import readline from "node:readline";
-import { loadConfig, read, readJournal } from "./home.mjs";
+import { loadConfig, PROVIDERS, providerOf, read, readJournal, runModelOf } from "./home.mjs";
 import { runsOf, stateOf } from "./server.mjs";
 import { changeSetting, maskTarget, pendingRequests } from "./settings.mjs";
 import { tasksState } from "./tasks.mjs";
@@ -12,14 +12,15 @@ const { version } = JSON.parse(
 	fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"),
 );
 const INSTRUCTIONS =
-	"Rusuban minds the owner's projects. These tools read its state and change its settings. A change that widens what agents may do (a project live, the approval bypass, armed merges, the bypass host profile, a task, a new owner, higher limits) does not apply here: it waits as a card the owner allows in Rusuban's dashboard. Say so to the owner when a tool answers `pending`.";
+	"Rusuban minds the owner's projects. These tools read its state and change its settings. A change that widens what agents may do or where project context goes waits as a card the owner allows in Rusuban's dashboard. Say so to the owner when a tool answers `pending`.";
 
 const text = { type: "string" };
 const obj = (properties = {}, required = []) => ({ type: "object", properties, required });
 // A setting through the module, from the MCP: what widens comes back `pending`, with its card's id.
 const set = (change) => {
 	const config = loadConfig();
-	return changeSetting(change, { origin: "mcp", by: config.owner.login });
+	const origin = process.env.RUSUBAN_MCP_SOURCE === "codex" ? "mcp-codex" : "mcp";
+	return changeSetting(change, { origin, by: config.owner.login });
 };
 const frontMatter = ({ title, project, schedule, lock, cwd, prompt }) =>
 	`---\n${Object.entries({ title, project, schedule, lock, cwd })
@@ -41,7 +42,8 @@ export const TOOLS = [
 				hostProfile: c.permissions.mode,
 				remoteAccess: !!c.owner.tailscaleLogin,
 				limits: c.limits,
-				model: c.model ?? null,
+				provider: providerOf(c),
+				model: runModelOf(c) ?? null,
 				mergesArmed: read("automerge.json", { armed: false }).armed === true,
 				channels: c.channels.map((ch) => ({
 					id: ch.id,
@@ -158,11 +160,18 @@ export const TOOLS = [
 		run: ({ maxWorkers, maxRunMinutes }) => set({ kind: "limits", maxWorkers, maxRunMinutes }),
 	},
 	{
+		name: "provider",
+		description:
+			"Chooses Claude Code or Codex via ACP for new runs. A provider change waits for the owner.",
+		inputSchema: obj({ provider: { type: "string", enum: PROVIDERS }, model: text }, ["provider"]),
+		run: ({ provider, model }) => set({ kind: "provider", provider, model }),
+	},
+	{
 		name: "model",
 		description:
-			"The Claude model every run uses, its Claude Code id or alias. There is no default: without one no run starts. A change applies at once.",
-		inputSchema: obj({ model: text }, ["model"]),
-		run: ({ model }) => set({ kind: "model", model }),
+			"Sets the model for the selected provider. You can also name Claude Code or Codex explicitly. A change applies at once.",
+		inputSchema: obj({ model: text, provider: { type: "string", enum: PROVIDERS } }, ["model"]),
+		run: ({ model, provider }) => set({ kind: "model", model, provider }),
 	},
 	{
 		name: "work_root",
@@ -253,7 +262,7 @@ function handle({ method, params = {} }) {
 	throw rpcError(-32601, `no method "${method}"`);
 }
 
-// Started by Claude Code as `rusuban mcp`. The command itself refuses inside a run (FR-095).
+// The command refuses inside a run (FR-095).
 export async function serveMcp({ input = process.stdin, output = process.stdout } = {}) {
 	const send = (message) => output.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
 	for await (const line of readline.createInterface({ input })) {

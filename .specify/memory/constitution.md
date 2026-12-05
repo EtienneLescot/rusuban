@@ -1,4 +1,8 @@
 <!--
+Sync Impact Report, 1.4.0 (2026-12-05)
+- Principle IV extends the owner-facing settings MCP to Codex.
+- Principle VI supports Codex through ACP alongside Claude Code.
+
 Sync Impact Report, 1.3.0 (2026-11-08)
 - Principle IV: every setting can be made from Claude; a change that widens what agents may do, or
   where data goes, takes effect only once a person confirms it outside Claude
@@ -28,8 +32,8 @@ Sync Impact Report, 1.0.0
 # Rusuban Constitution
 
 Rusuban minds a software project while its owner is away. It watches the project's GitHub repos, runs
-headless Claude Code agents under rules written as text in the project's own repo, gathers every Claude
-Code conversation of the project, and calls a person only when the rules say a person decides. The
+headless Claude Code or Codex agents under rules written as text in the project's own repo, gathers
+the project's conversations, and calls a person when the rules give that person a decision. The
 owner sees only the decisions that are theirs and the state of everything else. Each person runs their
 own instance, on their own machine.
 
@@ -76,8 +80,8 @@ own instance, on their own machine.
 - Every agent run carries the built-in deny rules (no merge, no push to a default branch, no edit to
   the instance's state), whatever the host's permission profile.
 - What agents may run on a host belongs to the host's owner, chosen at init, never to a repo's rules.
-- Every setting can be made from Claude. A change that widens what agents may do, or where data goes,
-  takes effect only once a person confirms it outside Claude.
+- Every setting can be made from Claude Code or Codex. A change that widens what agents may do or
+  where data goes takes effect once the owner confirms it.
 - A merge the server did not perform is flagged.
 - Every lock is proven by a test that tries to break it.
 - Every autonomous action is journaled, with its link.
@@ -94,7 +98,8 @@ own instance, on their own machine.
 
 - A local page with no build step. A Node server with no dependency where the standard library is
   enough; a third-party library only when it replaces a lot of code, with the reason in the plan.
-- Claude Code (`claude -p`) is the only agent engine. No home-made agent loop.
+- The configured provider owns the agent loop. Rusuban starts Claude Code with `claude -p` and
+  connects to Codex through the Agent Client Protocol.
 
 ## Constraints
 
@@ -122,4 +127,4 @@ own instance, on their own machine.
 - Every plan checks its compliance with the six principles before implementation; a justified
   exception goes in its Complexity Tracking table.
 
-**Version**: 1.3.0 | **Ratified**: 2026-11-07 | **Last Amended**: 2026-11-08
+**Version**: 1.4.0 | **Ratified**: 2026-11-07 | **Last Amended**: 2026-12-05

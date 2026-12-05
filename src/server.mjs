@@ -22,6 +22,7 @@ import {
 	stopRun,
 	withRunsListed,
 } from "./agents.mjs";
+import { conversationId } from "./codex-history.mjs";
 import { branchRules, headChecks, mergePr, poll, readProject } from "./github.mjs";
 import {
 	append,
@@ -29,11 +30,13 @@ import {
 	journal,
 	loadConfig,
 	memo,
+	providerOf,
 	read,
 	readJournal,
 	readJsonl,
 	readJsonlShared,
 	readShared,
+	runModelOf,
 	sealMatches,
 	validateConfig,
 	write,
@@ -251,7 +254,8 @@ export function stateOf(ctx, projectId) {
 		dry: ctx.dry,
 		me,
 		armed,
-		runModel: config.model ?? null,
+		runProvider: providerOf(config),
+		runModel: runModelOf(config) ?? null,
 		projects: config.projects.map(({ id, title }) => ({ id, title })),
 	};
 	const empty = { prs: [], issues: [], merged: [] };
@@ -719,7 +723,7 @@ export async function runCycle(ctx, p, liveFile, rules, deps = DEPS) {
 	if (!ctx.dry) await mergeOne(ctx, p, { live, judgment, answers, rules }, deps);
 	flagOutsiders(p, liveFile);
 	// Without a model no run starts (FR-098): the page says why, nothing piles up failed runs.
-	if (!ctx.dry && ctx.config.model) triggerRuns(p, { live, judgment, rules, answers }, deps);
+	if (!ctx.dry && runModelOf(ctx.config)) triggerRuns(p, { live, judgment, rules, answers }, deps);
 }
 
 // ── Recurring tasks (T041, T043) ──────────────────────────────────────────────────────────────
@@ -778,7 +782,7 @@ function runTaskNow(ctx, id, res) {
 	if (t.error) return json(res, 400, { error: t.error });
 	if (busyRun(t.id)) return json(res, 409, { error: "this task already waits or works" });
 	if (ctx.dry) return json(res, 200, { run: null, state: "dry" });
-	if (!ctx.config.model) return json(res, 409, { error: NO_MODEL });
+	if (!runModelOf(ctx.config)) return json(res, 409, { error: NO_MODEL });
 	const r = startTaskRun(ctx, t, "button");
 	ctx.broadcast(true);
 	return json(res, 200, { run: r.id, state: r.state });
@@ -990,7 +994,9 @@ export const runsOf = (project = null) =>
 			retryAt: r.retryAt ?? null,
 			login: r.login ?? false, // waits for Claude Code's login, not for a reset
 			summary: r.summary ?? null,
-			conversation: r.session ?? null,
+			conversation: r.session ? conversationId(r.session, r.provider) : null,
+			provider: r.provider ?? "claude",
+			...(r.readOnly && { readOnly: true }),
 			// The model asked for, and the one the session said it runs on (FR-098).
 			model: r.model ?? null,
 			modelAsked: r.modelAsked ?? null,
@@ -1099,7 +1105,8 @@ export const agentsState = (ctx, project) => {
 	const p = ctx.config.projects.find((x) => x.id === project);
 	return {
 		dry: ctx.dry,
-		runModel: ctx.config.model ?? null,
+		runProvider: providerOf(ctx.config),
+		runModel: runModelOf(ctx.config) ?? null,
 		runs: runsOf(project).slice(0, 40),
 		tasks: tasksState(ctx.config).filter(
 			(t) => t.project === project || !known.includes(t.project),
@@ -1133,7 +1140,7 @@ const depsOf = (ctx) => ({ ...DEPS, ...ctx.deps });
 const startCoordinator = (ctx, project, trigger) =>
 	ctx.dry
 		? "dry"
-		: !ctx.config.model
+		: !runModelOf(ctx.config)
 			? "no model"
 			: (depsOf(ctx).requestCoordinator(project, trigger)?.state ?? "queued");
 
@@ -1161,7 +1168,7 @@ function conversationsOf(ctx, q = new URLSearchParams()) {
 	};
 	const list = () => ({
 		...hubState(ctx.hubIndex, ctx.config, filters),
-		error: ctx.hubError ?? null,
+		error: ctx.hubError ?? ctx.hubIndex?.codexError ?? null,
 	});
 	if (filters.item || filters.origin || filters.q) return list();
 	const runs = listRuns()
@@ -1183,11 +1190,10 @@ function converse(ctx, id, what, body, res, req) {
 			if (!localHosts(ctx.port).includes(String(req.headers.host ?? "").toLowerCase()))
 				return json(res, 403, { error: "a terminal opens only from this machine" });
 			// An unknown conversation is 404, then without a model it is 409, said by openTerminal.
-			return json(res, 200, depsOf(ctx).openTerminal(ctx.hubIndex, id, ctx.config.model));
+			return json(res, 200, depsOf(ctx).openTerminal(ctx.hubIndex, id, ctx.config));
 		}
 		if (ctx.dry) return json(res, 200, { run: null, forked: false, state: "dry" });
-		if (!ctx.config.model) return json(res, 409, { error: NO_MODEL });
-		const r = replyTo(ctx.hubIndex, id, body.text, depsOf(ctx).requestRun);
+		const r = replyTo(ctx.hubIndex, id, body.text, depsOf(ctx).requestRun, ctx.config);
 		journal(r.project, {
 			kind: "reply",
 			item: null,
@@ -1618,9 +1624,9 @@ export async function startServer({
 	// Recurring tasks: their slots are looked at every 30 s, and once at start for those missed. The
 	// queues are tended on the same clock, every project's, with a repo or not.
 	const schedule = () => {
-		if (!ctx.config.model) return; // no run starts: nothing to start nor ask again
 		try {
-			for (const r of runSchedule(ctx)) ctx.say(`task ${r.task}: started (${r.id})`);
+			if (runModelOf(ctx.config))
+				for (const r of runSchedule(ctx)) ctx.say(`task ${r.task}: started (${r.id})`);
 			kickQueues();
 		} catch (e) {
 			ctx.say(`tasks: ${firstLine(e)}`);
@@ -1633,7 +1639,7 @@ export async function startServer({
 	ctx.say(
 		`rusuban ${version} on http://127.0.0.1:${ctx.port}/${dry ? " (dry: no GitHub write, no agent)" : ""}`,
 	);
-	if (!config.model) ctx.say(NO_MODEL);
+	if (!runModelOf(config)) ctx.say(NO_MODEL);
 	return {
 		port: ctx.port,
 		ctx,

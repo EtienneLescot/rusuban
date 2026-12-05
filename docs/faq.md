@@ -68,18 +68,18 @@ after it checks the branch's other rules.
 
 ### What runs on my machine, and where?
 
-Headless `claude -p` sessions, on the model and under the [host profile](security.md#the-host-profile)
-you chose. The judge, the coordinator and tasks work in `~/.rusuban/scratch/<project>/`, unless a
+The provider you choose runs headless sessions on your model under the
+[host profile](security.md#the-host-profile). The judge, the coordinator and tasks work in
+`~/.rusuban/scratch/<project>/`, unless a
 task names its own folder. Each worker gets a worktree of Rusuban's own clone of the repo, never your
 checkout. Anything else it makes goes in a work folder of its own, in `~/.rusuban/work/` unless
 `rusuban work-root` names another. Both are removed when it ends or stops.
 
-### Whose Claude plan do the agents use?
+### Whose account do the agents use?
 
-Yours: they run on your `claude` login, within its usage limits. A run that hits a limit waits for the
-reset, and the dashboard says until when. If that login expires, no run starts until you run
-`claude auth login` again on the host: the dashboard says so once, and the waiting runs start by
-themselves when you are logged in.
+They use your Claude Code or Codex credentials. A run that hits a usage limit waits for that
+provider's reset and the dashboard says when it can retry. If your Claude login expires, the
+dashboard reports it and the Claude queue resumes after `claude auth login`.
 
 ### Who do the agents act as on GitHub?
 
@@ -103,9 +103,9 @@ them where a graph would be. Nothing is read, judged or merged on GitHub for it.
 Each project's page shows only its own tasks, runs and conversations; the inbox gathers every
 project's cards.
 
-### Can I use another forge, or another agent?
+### Which forge and agents are supported?
 
-No. GitHub only, through `gh`, and Claude Code only.
+Rusuban works with GitHub through `gh`. It supports Claude Code and Codex via ACP.
 
 ### In what language do the agents write?
 

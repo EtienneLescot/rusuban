@@ -47,23 +47,23 @@
 <div class="wrap page doc">
 <nav class="doc-nav" aria-label="Docs"><ul><li><a href="/docs/install/">Install</a></li><li><a href="/docs/how-it-works/">How it works</a></li><li><a href="/docs/rules/">Writing rules</a></li><li><a href="/docs/locks/">Locks</a></li><li><a href="/docs/security/">Security model</a></li><li><a href="/docs/faq/">FAQ</a></li><li><a href="/docs/claude/" aria-current="page">Set up from Claude</a></li><li><a href="/docs/test-machines/">Test machines</a></li></ul></nav>
 <article class="prose">
-<h1 id="setting-rusuban-up-from-claude">Setting Rusuban up from Claude</h1>
-<p>Everything you can set with <code>rusuban</code> commands, you can ask Claude Code to set. <code>rusuban init</code>
-registers Rusuban&#39;s MCP server for your user; any Claude Code session on this machine then has its
-tools.</p>
-<h2 id="what-claude-can-do">What Claude can do</h2>
+<h1 id="setting-rusuban-up-from-claude-code-or-codex">Setting Rusuban up from Claude Code or Codex</h1>
+<p>Claude Code and Codex can read Rusuban&#39;s state and change settings through its MCP server.
+<code>rusuban init</code> registers it for the provider you choose. To add it to an existing Codex setup,
+run <code>rusuban codex mcp</code> and start a new Codex session.</p>
+<h2 id="what-the-mcp-server-provides">What the MCP server provides</h2>
 <ul>
 <li><strong>Read the instance</strong>: projects, their items and cards, runs, tasks, the journal.</li>
 <li><strong>Change a setting</strong>: add a repo, create or remove a project, a project&#39;s approval bypass, the
-host profile, the merge switch, the limits, the runs&#39; model, the work root, the owner, a task, a
+host profile, the merge switch, the limits, the runs&#39; provider and model, the work root, the owner, a task, a
 channel, remote access.</li>
 </ul>
 <p>Ask in your own words: &quot;watch acme/widgets in Rusuban&quot;, &quot;pause the merges&quot;, &quot;write a task that drafts
 the release notes every morning&quot;.</p>
 <h2 id="what-waits-for-you">What waits for you</h2>
-<p>A change that widens what agents may do, or where data goes, never applies from Claude. It waits as a
-card in the dashboard&#39;s inbox, under <strong>Rules &amp; settings</strong>, marked <strong>Setting</strong>, with two answers:
-<strong>Allow it</strong> or <strong>Don&#39;t allow it</strong>. Claude tells you it is pending.</p>
+<p>A change that widens what agents may do or where data goes waits in the dashboard&#39;s
+<strong>Rules &amp; settings</strong> inbox. A <strong>Setting</strong> card offers <strong>Allow it</strong> and <strong>Don&#39;t allow it</strong>.
+The agent tells you when a change is pending.</p>
 <p>What widens:</p>
 <ul>
 <li>a project added, or a repo added to one: agents act on a repo as its rules say;</li>
@@ -73,16 +73,17 @@ card in the dashboard&#39;s inbox, under <strong>Rules &amp; settings</strong>, 
 <li>the limits raised, a new owner;</li>
 <li>a task written or changed: its card shows the task, or the diff of its file;</li>
 <li>a channel added, since cards leave for its target;</li>
+<li>a different provider chosen for new runs, since their project context goes to that provider;</li>
 <li>remote access turned on.</li>
 </ul>
 <p>What narrows applies at once: the bypass off, the switch paused, the host profile set to <code>allowlist</code>,
 the limits lowered, a project, a channel or a task removed, remote access off. So does a project
 without a repo created: it starts nothing by itself, and each of its tasks waits for you. So does the
-runs&#39; model: every run uses the one you chose, never Claude Code&#39;s default, and without one no run
-starts. So does the work root: the next workers get their work folders there.</p>
-<p>In a terminal, <code>rusuban</code> asks you to type the change&#39;s target instead of making a card. Claude&#39;s own
-shell has no terminal: there, the change waits for the card too.</p>
-<h2 id="what-claude-never-does">What Claude never does</h2>
+runs&#39; model. Each provider needs a model you chose before its runs can start. The next workers get
+their work folders under the currently configured work root.</p>
+<p>In an interactive terminal, <code>rusuban</code> asks you to type the change&#39;s target. A command in an
+agent&#39;s shell asks through a card.</p>
+<h2 id="owner-actions">Owner actions</h2>
 <ul>
 <li><strong>Answer a card.</strong> Cards are for you: an agent would otherwise approve its own proposals.</li>
 <li><strong>Reach the settings from a Rusuban run.</strong> The agents Rusuban starts have the MCP server and the
@@ -92,8 +93,8 @@ owner&#39;s commands denied, and both refuse to run inside a run.</li>
 <a href="/docs/security/#residual-risks">security model</a> says how far they go.</p>
 <h2 id="every-change-is-journaled">Every change is journaled</h2>
 <p>Each setting goes to the journal with where it came from: a terminal, a command without a terminal,
-Claude through the MCP, or your answer in the dashboard. Ask Claude for the journal, or open it in
-the dashboard.</p>
+Claude Code or Codex through the MCP, or your answer in the dashboard. Ask your agent for the
+journal or open it in the dashboard.</p>
 </article>
 </div>
 </main>

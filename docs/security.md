@@ -1,6 +1,6 @@
 # Security model
 
-Rusuban runs Claude Code agents on your machine, with your logins, on repos where anyone can open an
+Rusuban runs Claude Code or Codex agents on your machine, with your logins, on repos where anyone can open an
 issue or a PR. This page says what holds the agents, how the dashboard checks who is asking, and what
 stays at risk.
 
@@ -22,8 +22,9 @@ stays at risk.
 
 ## The built-in deny rules
 
-Every run (judge, coordinator, worker, task, reply) gets them as `--disallowedTools`, under either
-host profile. Your own `permissions.deny` adds to them; nothing removes them.
+Every run (judge, coordinator, worker, task, reply) gets these rules under either host profile.
+Claude Code applies them with `--disallowedTools`. Rusuban registers its own Codex PreToolUse hook
+and checks its trust state before an ACP prompt. Your `permissions.deny` adds rules.
 
 | What | Denied |
 |---|---|
@@ -51,11 +52,17 @@ name, a URL, a refspec, an alias or a script cannot hide where a push goes.
 
 ## Only your settings reach a run
 
-Runs load Claude Code's user settings only (`--setting-sources user`). A repo's `.claude/` settings,
+Claude Code runs load user settings only (`--setting-sources user`). A repo's `.claude/` settings,
 with their hooks and permissions, never load: a hook or an allow rule merged into a repo does nothing
 on your machine. Your own user settings do load: their allow rules add to an allowlist run, and their
 deny rules and hooks apply. With a person's desktop registered, Rusuban adds one hook of its own:
 `rusuban guard` refuses that desktop to a run that does not hold its lease.
+
+Codex runs use your Codex profile and open their ACP sessions with project configuration
+untrusted. Rusuban records trust for the exact command and hash of its own hook in the Codex
+profile. The hook checks shell commands and native file edits and consults the desktop lease
+before a shell command can reach that desktop. The owner-facing `rusuban` MCP server is disabled
+in the sessions Rusuban starts.
 
 ## The host profile
 
@@ -64,8 +71,12 @@ changes it. `permissions.mode` has no default: the config does not load without 
 
 | `permissions.mode` | Agents may run |
 |---|---|
-| `allowlist` | What `permissions.allow` lists, plus `rusuban` itself. Anything that would ask for approval is refused (`--permission-mode dontAsk`). |
-| `bypass` | Anything, without asking (`--dangerously-skip-permissions`), except what a deny rule matches. |
+| `allowlist` | What `permissions.allow` lists, plus the agent commands in `rusuban`. Claude Code uses `dontAsk`. Codex uses workspace-write and can receive a one-time approval for a shell command already on the host's allowlist. |
+| `bypass` | The agent has full access to the host. The built-in rules and the owner's denies still apply. |
+
+With Codex, write shell rules as `Bash(command …)` and native file edit rules as `Edit(path)`
+or `Write(path)`. A shell allowlist entry matches a single command. For MCP tools, use their
+`mcp__server__tool` names. Codex reports file reads done through the shell as shell commands.
 
 **Under `bypass`, an agent has your shell.** What your account can do on this machine, an agent can
 do: read and write your files, use your SSH keys, your `gh` login and every other tool you are logged

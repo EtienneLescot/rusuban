@@ -1,7 +1,7 @@
 {
 	"name": "rusuban",
 	"version": "0.1.0",
-	"description": "Minds your project while you're away, follows the rules you write, keeps every Claude conversation, and calls you only when your rules say so.",
+	"description": "Minds your GitHub projects with Claude Code or Codex, follows the rules you write, and calls you when your rules say so.",
 	"license": "MIT",
 	"author": "Etienne Lescot",
 	"repository": {
@@ -15,6 +15,8 @@
 	"keywords": [
 		"claude",
 		"claude-code",
+		"codex",
+		"acp",
 		"github",
 		"maintainer",
 		"agents",
@@ -47,5 +49,8 @@
 	},
 	"dependencies": {
 		"nodemailer": "10.2.1"
+	},
+	"optionalDependencies": {
+		"@agentclientprotocol/codex-acp": "2.13.0"
 	}
 }

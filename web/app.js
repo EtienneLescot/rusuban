@@ -178,13 +178,20 @@ const T = {
 	indexedAgo: (n, age) => `${n} · indexed ${age} ago`,
 	notIndexed: "not indexed yet",
 	startedFrom: "Started from",
-	origins: { all: "All", desktop: "Desktop", terminal: "Terminal", rusuban: "Rusuban" },
+	origins: {
+		all: "All",
+		desktop: "Desktop",
+		terminal: "Terminal",
+		codex: "Codex",
+		rusuban: "Rusuban",
+	},
 	notLinked: "Not linked to an item",
 	forkOf: (time) => `Fork: your answer of ${time}`,
 	convStates: { live: "live", running: "running", done: "done", ended: "ended", failed: "failed" },
 	liveIn: {
 		desktop: "Live in Claude Desktop",
 		terminal: "Live in a terminal",
+		codex: "Live in Codex",
 		rusuban: "At work in Rusuban",
 	},
 	endedAgo: (age) => `Ended ${age} ago`,
@@ -211,7 +218,7 @@ const T = {
 	seenOn: "Seen on",
 	ownWordsRule: "Or change the rule in your own words",
 	// A request about an item, from its card: it goes to the coordinator.
-	askAbout: "Ask Claude about this item",
+	askAbout: (provider) => `Ask ${provider === "codex" ? "Codex" : "Claude"} about this item`,
 	askSent: "Sent to the coordinator",
 	askFailed: (error) => `Not sent: ${error}`,
 	rulesPrs: "Rules PRs",
@@ -538,7 +545,7 @@ function itemCardHtml(n) {
 		: "";
 	if (c && !c.answer) return answer;
 	const key = `ask:${n.id}`;
-	return `${answer}<div class="ask" data-ask="${esc(n.id)}"><label for="${esc(key)}" class="cv-free-label">${T.askAbout}</label>
+	return `${answer}<div class="ask" data-ask="${esc(n.id)}"><label for="${esc(key)}" class="cv-free-label">${T.askAbout(S.runProvider)}</label>
 		<div class="cv-free"><textarea id="${esc(key)}" data-free="${esc(key)}" rows="2"></textarea><button type="button" class="send" data-send-ask="${esc(n.id)}" aria-label="${T.send}">${ARROW}</button></div></div>`;
 }
 
@@ -1483,7 +1490,7 @@ function renderAgents() {
 }
 
 // ── Conversations (T061, the validated mockups) ──────────────────────────────────────────────
-// The project's Claude conversations by item, then the one open in the reader, a page at a time.
+// The project's conversations by item, then the one open in the reader, a page at a time.
 const CONV_DOT = { live: "#34b27b", running: "#d97757" };
 const convState = (c) =>
 	c.live
@@ -1497,7 +1504,12 @@ const convState = (c) =>
 					: "ended";
 const convOrigin = (c) =>
 	c.origin === "rusuban"
-		? [T.origins.rusuban, T.roles[ROLE[c.runKind]], T.runKinds[c.runKind] ?? c.runKind]
+		? [
+				T.origins.rusuban,
+				c.provider === "codex" && T.origins.codex,
+				T.roles[ROLE[c.runKind]],
+				T.runKinds[c.runKind] ?? c.runKind,
+			]
 				.filter(Boolean)
 				.join(" · ")
 		: (T.origins[c.origin] ?? c.origin);
@@ -1531,6 +1543,12 @@ function convListHtml() {
 	const list = HUB.conversations.filter((c) => ui.origin === "all" || c.origin === ui.origin);
 	const age = HUB.indexedAt ? span(Date.now() - Date.parse(HUB.indexedAt)) : null;
 	const chips = Object.entries(T.origins)
+		.filter(
+			([id]) =>
+				id !== "codex" ||
+				S.runProvider === "codex" ||
+				HUB.conversations.some((c) => c.origin === id),
+		)
 		.map(
 			([id, label]) =>
 				`<button type="button" class="chip" data-origin="${id}" aria-pressed="${ui.origin === id}">${esc(label)}</button>`,
@@ -1563,6 +1581,7 @@ function convListHtml() {
 		.join("");
 	return `<div class="cl-head"><h2>${T.conversations}</h2><span>${esc(age ? T.indexedAgo(list.length, age) : T.notIndexed)}</span></div>
 		<div class="cl-chips" role="group" aria-label="${T.startedFrom}">${chips}</div>
+		${HUB.error ? `<p class="ag-empty">${esc(HUB.error)}</p>` : ""}
 		<div class="cl-groups">${groupHtml || `<p class="ag-empty">${T.noConversations}</p>`}</div>`;
 }
 
@@ -1632,7 +1651,11 @@ function renderConversations() {
 		const body = $("cr-body");
 		if (body && !READER?.earlier) body.scrollTop = body.scrollHeight;
 	}
-	if (c && (READER?.id !== c.id || READER.lastAt !== c.lastAt) && !READER?.loading)
+	if (
+		c &&
+		(READER?.id !== c.id || READER.lastAt !== c.lastAt || READER.revision !== c.revision) &&
+		!READER?.loading
+	)
 		loadConversation(c.id);
 }
 
@@ -1647,8 +1670,14 @@ async function loadConversation(id, before = null) {
 		const page = await res.json();
 		const c = HUB.conversations.find((x) => x.id === id);
 		READER = keep
-			? { ...page, entries: [...page.entries, ...keep.entries], earlier: true, lastAt: keep.lastAt }
-			: { ...page, lastAt: c?.lastAt ?? null };
+			? {
+					...page,
+					entries: [...page.entries, ...keep.entries],
+					earlier: true,
+					lastAt: keep.lastAt,
+					revision: keep.revision,
+				}
+			: { ...page, lastAt: c?.lastAt ?? null, revision: c?.revision };
 	} catch {
 		READER = { id, before: null, entries: [], lastAt: null };
 	}

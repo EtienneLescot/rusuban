@@ -161,8 +161,14 @@ export const PROJECT_ID = /^[a-z0-9][a-z0-9-]{0,39}$/;
 export const SLUG = /^[\w.-]+\/[\w.-]+$/;
 const MODES = ["bypass", "allowlist"];
 export const CHANNEL_TYPES = ["ntfy", "slack", "discord", "teams", "email"];
-// A Claude Code model id or alias, `claude-opus-5-5` or `opus`; it never starts with a dash.
+// Model IDs can include an effort suffix such as `gpt-5.4[high]`.
 export const MODEL = /^[A-Za-z0-9][\w.:/@[\]-]{0,99}$/;
+export const CODEX_MODEL = /^[A-Za-z0-9][\w.:/@-]{0,98}(?:\[[a-z][\w-]*\])?$/;
+export const PROVIDERS = ["claude", "codex"];
+export const providerOf = (config) => config.provider ?? "claude";
+export const modelKey = (provider) => (provider === "codex" ? "codexModel" : "model");
+export const runModelOf = (config, provider = providerOf(config)) => config[modelKey(provider)];
+export const PROVIDER_NAMES = { claude: "Claude Code", codex: "Codex" };
 
 const isStrings = (v) => Array.isArray(v) && v.every((x) => typeof x === "string" && x.length > 0);
 
@@ -200,10 +206,19 @@ export function validateConfig(raw) {
 			errors.push(`permissions.${k} must be a list of tool rules`);
 	for (const k of ["maxWorkers", "maxRunMinutes"])
 		if (!isCount(c.limits?.[k])) errors.push(`limits.${k} must be a positive integer`);
-	if (c.model != null && !MODEL.test(c.model))
+	if (c.provider !== undefined && !PROVIDERS.includes(c.provider))
+		errors.push("provider must be claude or codex");
+	if (c.model != null && (typeof c.model !== "string" || !MODEL.test(c.model)))
 		errors.push(
 			"model must be a Claude Code model id or alias, such as the one `claude --model` takes",
 		);
+	if (
+		c.codexModel != null &&
+		(typeof c.codexModel !== "string" ||
+			c.codexModel.length > 100 ||
+			!CODEX_MODEL.test(c.codexModel))
+	)
+		errors.push("codexModel must be a Codex model id, optionally with its reasoning effort");
 	if (c.workRoot != null && !(typeof c.workRoot === "string" && path.isAbsolute(c.workRoot)))
 		errors.push("workRoot must be an absolute path");
 	const projects = c.projects ?? [];
@@ -278,7 +293,9 @@ export function validateConfig(raw) {
 		port,
 		permissions: { mode: perm.mode, allow: perm.allow ?? [], deny: perm.deny ?? [] },
 		limits: { maxWorkers: c.limits.maxWorkers, maxRunMinutes: c.limits.maxRunMinutes },
+		...(c.provider ? { provider: c.provider } : {}),
 		...(c.model ? { model: c.model } : {}),
+		...(c.codexModel ? { codexModel: c.codexModel } : {}),
 		...(c.workRoot ? { workRoot: c.workRoot } : {}),
 		projects: projects.map((p) => ({
 			id: p.id,
