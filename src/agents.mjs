@@ -750,7 +750,8 @@ export function startNext(lock) {
 	if (!q.length || holder(lock)) return;
 	const next = readRun(q[0]);
 	const provider =
-		next?.provider ?? (next?.resume ? "claude" : providerOf(read("config.json", {})));
+		next?.provider ??
+		(next?.resume ? "claude" : providerOf(read("config.json", {}), next?.project));
 	if (limitedUntil(provider) > Date.now()) return;
 	if (next?.kind === "worker") {
 		const config = loadConfig();
@@ -1037,7 +1038,7 @@ export function executeRun(id, { config = loadConfig(), command } = {}) {
 		if (s.state !== "queued") return resolve(s);
 		// Arguments first: a bad permission profile fails here, before the run holds its lock group.
 		const live = read(`projects/${s.project}/live.json`, {});
-		const provider = s.provider ?? (s.resume ? "claude" : providerOf(config));
+		const provider = s.provider ?? (s.resume ? "claude" : providerOf(config, s.project));
 		const model = runModelOf(config, provider);
 		const guard = {
 			home: homeDir(),

@@ -19,6 +19,7 @@ import {
 	write,
 } from "../src/home.mjs";
 import { hubState, readPage, replyTo, scanHub } from "../src/hub.mjs";
+import { agentsState, stateOf } from "../src/server.mjs";
 import { changeSetting, confirmRequest } from "../src/settings.mjs";
 
 const command = [
@@ -89,6 +90,30 @@ test("a run uses ACP, confirms the exact model and permits only the allowed comm
 		calls.filter((m) => m.result?.outcome).map((m) => m.result.outcome.optionId),
 		["decline", "allow_once"],
 	);
+});
+
+test("a project's provider change routes its runs to ACP and leaves other projects on Claude", async () => {
+	saveConfig({ ...config, provider: "claude", projects: [...config.projects, { id: "other" }] });
+	const choice = { kind: "project.provider", project: "demo", provider: "codex" };
+	const requested = changeSetting(choice, { origin: "cli", by: "alice" });
+	assert.equal(requested.state, "pending");
+	assert.equal(providerOf(loadConfig(), "demo"), "claude");
+	confirmRequest(requested.id, { allow: true, by: "alice" });
+	const ctx = { config: loadConfig(), dry: false, errors: new Map(), loops: new Map() };
+	const state = stateOf(ctx, "demo");
+	assert.deepEqual(
+		[state.runProvider, state.runModel, state.defaultRunProvider],
+		["codex", "codex-test[high]", "claude"],
+	);
+	const other = agentsState(ctx, "other");
+	assert.deepEqual([other.runProvider, other.runModel], ["claude", "claude-test"]);
+
+	process.env.FAKE_ACP_LIMIT = "1";
+	const run = requestRun({ kind: "task", project: "demo", cwd, trigger: "schedule" });
+	const limited = await executeRun(run.id, { command });
+	assert.deepEqual([limited.state, limited.provider], ["limited", "codex"]);
+	assert.equal(requestRun({ kind: "task", project: "demo", cwd }).state, "queued");
+	assert.equal(requestRun({ kind: "task", project: "other", cwd }).state, "started");
 });
 
 test("missing permissions or a rejected model fail before prompting", async () => {

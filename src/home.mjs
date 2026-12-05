@@ -165,9 +165,11 @@ export const CHANNEL_TYPES = ["ntfy", "slack", "discord", "teams", "email"];
 export const MODEL = /^[A-Za-z0-9][\w.:/@[\]-]{0,99}$/;
 export const CODEX_MODEL = /^[A-Za-z0-9][\w.:/@-]{0,98}(?:\[[a-z][\w-]*\])?$/;
 export const PROVIDERS = ["claude", "codex"];
-export const providerOf = (config) => config.provider ?? "claude";
+export const providerOf = (config, project) =>
+	config.projects?.find((p) => p?.id === project)?.provider ?? config.provider ?? "claude";
 export const modelKey = (provider) => (provider === "codex" ? "codexModel" : "model");
 export const runModelOf = (config, provider = providerOf(config)) => config[modelKey(provider)];
+export const projectModelOf = (config, project) => runModelOf(config, providerOf(config, project));
 export const PROVIDER_NAMES = { claude: "Claude Code", codex: "Codex" };
 
 const isStrings = (v) => Array.isArray(v) && v.every((x) => typeof x === "string" && x.length > 0);
@@ -239,6 +241,8 @@ export function validateConfig(raw) {
 			);
 		if (p?.bypassApproval !== undefined && typeof p.bypassApproval !== "boolean")
 			errors.push(`${at}.bypassApproval must be true or false`);
+		if (p?.provider !== undefined && !PROVIDERS.includes(p.provider))
+			errors.push(`${at}.provider must be claude or codex`);
 		// A project without a repo holds tasks, their runs and conversations: nothing on GitHub.
 		if (p?.repos !== undefined && !Array.isArray(p.repos))
 			errors.push(`${at}.repos must be a list of repos`);
@@ -300,6 +304,7 @@ export function validateConfig(raw) {
 		projects: projects.map((p) => ({
 			id: p.id,
 			title: p.title || p.id,
+			...(p.provider && { provider: p.provider }),
 			// FR-029: off unless the owner's `project bypass` turned it on.
 			bypassApproval: p.bypassApproval === true,
 			repos: (p.repos ?? []).map((r) => ({ slug: r.slug, checkout: r.checkout ?? null })),

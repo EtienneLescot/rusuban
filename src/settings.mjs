@@ -235,6 +235,34 @@ export function planOf(config, change) {
 				},
 			};
 		}
+		case "project.provider": {
+			const p = find(change.project);
+			const provider = change.provider === "default" ? undefined : change.provider;
+			if (change.provider !== "default" && !PROVIDERS.includes(provider))
+				throw new Error("the project provider is claude, codex or default");
+			const next = provider ?? providerOf(config);
+			const name = PROVIDER_NAMES[next];
+			if (p.provider === provider)
+				return { project: p.id, same: `${p.id} already uses ${name} for new runs.` };
+			const model = runModelOf(config, next);
+			if (!model) throw new Error(`choose a model first: rusuban model <id> ${next}`);
+			return {
+				project: p.id,
+				widens: next !== providerOf(config, p.id),
+				apply: (c) => {
+					const p = project(c, change.project);
+					if (provider) p.provider = provider;
+					else delete p.provider;
+				},
+				said: `${p.id} uses ${name} (${model}) for new runs${provider ? "" : ", from the instance default"}.`,
+				card: {
+					q: `Use ${name} for ${p.id}?`,
+					ctx: `New runs of ${p.id} will send their prompts and project context to ${name} using ${model}.`,
+					allow: `New runs of ${p.id} use ${name}.`,
+					deny: `The current provider for ${p.id} stays.`,
+				},
+			};
+		}
 		case "permissions.mode": {
 			if (!["bypass", "allowlist"].includes(change.mode))
 				throw new Error("the host profile is bypass or allowlist");
@@ -270,6 +298,7 @@ export function planOf(config, change) {
 			const before = textOf(file);
 			if (before === text) return { project: t.project, same: `task ${id} is already so.` };
 			const when = t.schedule ? `It runs ${t.schedule}` : "It runs on a click";
+			const agent = providerOf(config, t.project) === "codex" ? "Codex" : "Claude";
 			return {
 				project: t.project,
 				widens: true,
@@ -283,7 +312,7 @@ export function planOf(config, change) {
 					before === null
 						? {
 								q: `Add the task “${t.title}” to ${t.project}?`,
-								ctx: `${when}, as a ${providerOf(config) === "codex" ? "Codex" : "Claude"} session of ${t.project}. Its prompt:\n\n${t.prompt}`,
+								ctx: `${when}, as a ${agent} session of ${t.project}. Its prompt:\n\n${t.prompt}`,
 								allow: `The task is added. ${when}.`,
 								deny: "Nothing changes.",
 							}

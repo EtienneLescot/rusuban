@@ -231,6 +231,23 @@ test("a task that failed is journaled for the owner", () => {
 	);
 });
 
+test("the scheduler starts tasks only in projects with a model for their own provider", () => {
+	config = saveConfig({
+		...config,
+		model: undefined,
+		codexModel: "codex-test",
+		projects: [{ ...config.projects[0], provider: "codex" }, { id: "other" }],
+	});
+	const d = new Date(Date.now() - 60_000);
+	const schedule = `daily ${d.getHours()}:${String(d.getMinutes()).padStart(2, "0")}`;
+	taskFile("codex-digest", `title: Digest\nproject: sandbox\nschedule: ${schedule}`);
+	taskFile("claude-digest", `title: Digest\nproject: other\nschedule: ${schedule}`);
+	assert.deepEqual(
+		runSchedule({ config, dry: false }).map((r) => r.task),
+		["codex-digest"],
+	);
+});
+
 // ── The daemon's routes and the command line ──────────────────────────────────────────────────
 function call(port, method, urlPath, headers = {}) {
 	return new Promise((resolve, reject) => {

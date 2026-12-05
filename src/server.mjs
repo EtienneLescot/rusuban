@@ -30,6 +30,8 @@ import {
 	journal,
 	loadConfig,
 	memo,
+	PROVIDERS,
+	projectModelOf,
 	providerOf,
 	read,
 	readJournal,
@@ -248,14 +250,19 @@ export function stateOf(ctx, projectId) {
 	const me = config.owner.login;
 	const armed = isArmed();
 	const p = config.projects.find((x) => x.id === projectId) ?? config.projects[0] ?? null;
+	const runProvider = providerOf(config, p?.id);
 	const base = {
 		version,
 		startedAt: ctx.startedAt,
 		dry: ctx.dry,
 		me,
 		armed,
-		runProvider: providerOf(config),
-		runModel: runModelOf(config) ?? null,
+		runProvider,
+		runModel: runModelOf(config, runProvider) ?? null,
+		defaultRunProvider: providerOf(config),
+		runModels: Object.fromEntries(
+			PROVIDERS.map((name) => [name, runModelOf(config, name) ?? null]),
+		),
 		projects: config.projects.map(({ id, title }) => ({ id, title })),
 	};
 	const empty = { prs: [], issues: [], merged: [] };
@@ -723,7 +730,8 @@ export async function runCycle(ctx, p, liveFile, rules, deps = DEPS) {
 	if (!ctx.dry) await mergeOne(ctx, p, { live, judgment, answers, rules }, deps);
 	flagOutsiders(p, liveFile);
 	// Without a model no run starts (FR-098): the page says why, nothing piles up failed runs.
-	if (!ctx.dry && runModelOf(ctx.config)) triggerRuns(p, { live, judgment, rules, answers }, deps);
+	if (!ctx.dry && projectModelOf(ctx.config, p.id))
+		triggerRuns(p, { live, judgment, rules, answers }, deps);
 }
 
 // ── Recurring tasks (T041, T043) ──────────────────────────────────────────────────────────────
@@ -747,7 +755,8 @@ function startTaskRun(ctx, t, trigger) {
 export function runSchedule(ctx, now = Date.now()) {
 	if (ctx.dry) return [];
 	const runs = listRuns();
-	const started = dueTasks({ tasks: listTasks(ctx.config), runs, now }).map(({ task }) =>
+	const tasks = listTasks(ctx.config).filter((task) => projectModelOf(ctx.config, task.project));
+	const started = dueTasks({ tasks, runs, now }).map(({ task }) =>
 		startTaskRun(ctx, task, "schedule"),
 	);
 	const said = new Map();
@@ -782,7 +791,7 @@ function runTaskNow(ctx, id, res) {
 	if (t.error) return json(res, 400, { error: t.error });
 	if (busyRun(t.id)) return json(res, 409, { error: "this task already waits or works" });
 	if (ctx.dry) return json(res, 200, { run: null, state: "dry" });
-	if (!runModelOf(ctx.config)) return json(res, 409, { error: NO_MODEL });
+	if (!projectModelOf(ctx.config, t.project)) return json(res, 409, { error: NO_MODEL });
 	const r = startTaskRun(ctx, t, "button");
 	ctx.broadcast(true);
 	return json(res, 200, { run: r.id, state: r.state });
@@ -1105,8 +1114,8 @@ export const agentsState = (ctx, project) => {
 	const p = ctx.config.projects.find((x) => x.id === project);
 	return {
 		dry: ctx.dry,
-		runProvider: providerOf(ctx.config),
-		runModel: runModelOf(ctx.config) ?? null,
+		runProvider: providerOf(ctx.config, project),
+		runModel: projectModelOf(ctx.config, project) ?? null,
 		runs: runsOf(project).slice(0, 40),
 		tasks: tasksState(ctx.config).filter(
 			(t) => t.project === project || !known.includes(t.project),
@@ -1140,7 +1149,7 @@ const depsOf = (ctx) => ({ ...DEPS, ...ctx.deps });
 const startCoordinator = (ctx, project, trigger) =>
 	ctx.dry
 		? "dry"
-		: !runModelOf(ctx.config)
+		: !projectModelOf(ctx.config, project)
 			? "no model"
 			: (depsOf(ctx).requestCoordinator(project, trigger)?.state ?? "queued");
 
@@ -1625,8 +1634,7 @@ export async function startServer({
 	// queues are tended on the same clock, every project's, with a repo or not.
 	const schedule = () => {
 		try {
-			if (runModelOf(ctx.config))
-				for (const r of runSchedule(ctx)) ctx.say(`task ${r.task}: started (${r.id})`);
+			for (const r of runSchedule(ctx)) ctx.say(`task ${r.task}: started (${r.id})`);
 			kickQueues();
 		} catch (e) {
 			ctx.say(`tasks: ${firstLine(e)}`);
@@ -1639,7 +1647,8 @@ export async function startServer({
 	ctx.say(
 		`rusuban ${version} on http://127.0.0.1:${ctx.port}/${dry ? " (dry: no GitHub write, no agent)" : ""}`,
 	);
-	if (!runModelOf(config)) ctx.say(NO_MODEL);
+	if (!runModelOf(config) && !config.projects.some((p) => projectModelOf(config, p.id)))
+		ctx.say(NO_MODEL);
 	return {
 		port: ctx.port,
 		ctx,

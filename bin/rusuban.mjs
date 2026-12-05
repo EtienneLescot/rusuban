@@ -30,6 +30,7 @@ import {
 	MODEL,
 	PROVIDER_NAMES,
 	PROVIDERS,
+	projectModelOf,
 	providerOf,
 	read,
 	readJsonl,
@@ -156,6 +157,8 @@ const USAGE = `rusuban ${version}
                                 their runs and conversations, nothing read on GitHub
   project list | project remove <id>
                                 the projects; one removed, its files kept
+  project provider <id> [claude|codex|default]
+                                the agent for new runs in one project; default follows the instance
   project bypass <id> <on|off>  merges with --admin what the server merges anyway, once every
                                 check the base branch requires is green on the head
   permissions <bypass|allowlist>
@@ -252,7 +255,7 @@ const TASK_USAGE = "usage: task list | task run <id> | task add <file.md> | task
 
 // ── Projects and the host profile (the owner's) ───────────────────────────────────────────────
 const PROJECT_USAGE =
-	"usage: project add <owner/repo> [--checkout <path>] [--to <project>] | project create <id> [--title <text>] | project list | project remove <id> | project bypass <id> <on|off>";
+	"usage: project add <owner/repo> [--checkout <path>] [--to <project>] | project create <id> [--title <text>] | project list | project remove <id> | project provider <id> [claude|codex|default] | project bypass <id> <on|off>";
 
 // The daemon reads config.json again when it changes. Whether the one running applied the change is
 // asked on its own port, so the command says it rather than promise it.
@@ -355,6 +358,19 @@ async function projectCommand([sub, ...args]) {
 			);
 		return;
 	}
+	if (sub === "provider" && args[0] && args.length <= 2) {
+		const [id, provider] = args;
+		const config = loadConfig();
+		if (!config.projects.some((p) => p.id === id)) throw new Error(`no project "${id}"`);
+		if (!provider) return console.log(providerOf(config, id));
+		return setting(
+			{ kind: "project.provider", project: id, provider },
+			id,
+			(s) =>
+				s.project?.id === id &&
+				s.runProvider === (provider === "default" ? s.defaultRunProvider : provider),
+		);
+	}
 	// FR-029: the owner's, here only; never in a repo, never by an agent.
 	if (sub === "bypass" && args.length === 2 && ["on", "off"].includes(args[1])) {
 		const [id, state] = args;
@@ -435,10 +451,10 @@ async function modelCommand([model, provider = providerOf(loadConfig()), ...rest
 		throw new Error("usage: model [<id> [claude|codex]]");
 	const config = loadConfig();
 	if (!model) return console.log(runModelOf(config, provider) ?? NO_MODEL);
-	return setting(
-		{ kind: "model", model, provider },
-		model,
-		(s) => s.runProvider !== provider || s.runModel === model,
+	return setting({ kind: "model", model, provider }, model, (s) =>
+		s.runModels
+			? s.runModels[provider] === model
+			: s.runProvider !== provider || s.runModel === model,
 	);
 }
 
@@ -450,7 +466,9 @@ async function providerCommand([provider, model, ...rest]) {
 	return setting(
 		{ kind: "provider", provider, model },
 		provider,
-		(s) => s.runProvider === provider && s.runModel === (model ?? runModelOf(config, provider)),
+		(s) =>
+			(s.defaultRunProvider ?? s.runProvider) === provider &&
+			(s.runModels?.[provider] ?? s.runModel) === (model ?? runModelOf(config, provider)),
 	);
 }
 
@@ -818,7 +836,7 @@ const commands = {
 		const t = readTask(id, config);
 		if (!t) throw new Error(`no task "${id}": write ${homePath(`tasks/${id}.md`)}`);
 		if (t.error) throw new Error(`task ${id}: ${t.error}`);
-		if (!runModelOf(config)) throw new Error(NO_MODEL);
+		if (!projectModelOf(config, t.project)) throw new Error(NO_MODEL);
 		const busy = busyRun(id);
 		if (busy) throw new Error(`task ${id} already waits or works (run ${busy.id}, ${busy.state})`);
 		const r = startTask(t, "manual");
@@ -871,7 +889,8 @@ const commands = {
 		const ago = (at) => minutes(Date.now() - Date.parse(at));
 		const runs = listRuns().filter((r) => r.state === "running");
 		const projects = config.projects.map(
-			(p) => `${p.id}${p.bypassApproval ? " (approval bypass on)" : ""}`,
+			(p) =>
+				`${p.id}${p.provider ? ` (${PROVIDER_NAMES[p.provider]})` : ""}${p.bypassApproval ? " (approval bypass on)" : ""}`,
 		);
 		console.log(
 			[

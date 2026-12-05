@@ -48,6 +48,8 @@ arm automatic merges. It adds your first repo, installs the service and opens th
 For an existing instance, `rusuban codex models` lists the model IDs. Use
 `rusuban provider codex <model>` to switch new runs to Codex. You can append a reasoning effort
 such as `[high]` to the model ID. `rusuban provider claude` selects the saved Claude model.
+For one project, set the Codex model with `rusuban model <model> codex` and run
+`rusuban project provider <project> codex`. Use `default` to follow the instance provider again.
 Answers to an existing conversation use its original agent and that agent's saved model.
 
 Then write your rules in `.rusuban/rules/` in your repo, or start from an
