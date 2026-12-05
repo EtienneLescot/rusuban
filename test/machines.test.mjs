@@ -585,6 +585,30 @@ const hasSh = spawnSync("sh", ["-c", "exit 0"]).status === 0;
 test("the sh scripts hold a lease in a real folder", { skip: !hasSh && "no sh here" }, () =>
 	holdInFolder("linux"),
 );
+test("an expired Linux lease is reclaimed when its worktree cannot be removed", {
+	skip:
+		(!hasSh || process.platform === "win32" || process.getuid?.() === 0) &&
+		"needs POSIX file permissions",
+}, async () => {
+	const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "rusuban-expired-lease-"));
+	const protectedFolder = path.join(workspace, "demo", "worker-1", "trash");
+	fs.mkdirSync(protectedFolder, { recursive: true });
+	fs.writeFileSync(path.join(protectedFolder, "leftover"), "not writable");
+	fs.chmodSync(protectedFolder, 0o500);
+	const [m] = validateMachines([{ name: "here", os: "linux", ssh: null, workspace }]);
+	const lease = { run: "worker-1", project: "demo", since: iso(T0), expires: iso(T0 + MIN) };
+	try {
+		assert.equal((await sshExec(m, { op: "take", lease })).code, 0);
+		assert.deepEqual(await tendLeases(config(m), { now: () => T0 + 2 * MIN }), [
+			{ machine: "here", run: "worker-1", why: "expired" },
+		]);
+		assert.equal(fs.existsSync(path.join(workspace, ".lease")), false);
+		assert.ok(fs.existsSync(protectedFolder));
+		assert.ok(readJournal("demo").some((e) => /Could not remove the worktree/.test(e.text)));
+	} finally {
+		fs.chmodSync(protectedFolder, 0o700);
+	}
+});
 test(
 	"the PowerShell scripts hold a lease in a real folder",
 	{ skip: process.platform !== "win32" && "Windows PowerShell is on Windows only" },
