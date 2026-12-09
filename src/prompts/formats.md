@@ -62,6 +62,11 @@ A card reads in three voices, with no doubt about who speaks:
   lock, a CI approval you may not give, a merge GitHub refused). A card on a PR judged `auto: true`
   goes there whatever you write: the rules already let it merge.
 
+For projects that send product notifications only, a feature card about its item is a product
+choice by default. Set `decision.product: true` only when a card on another item asks for a real
+product choice, such as a new UI behavior or a backend capability. Use `false` if a feature card is
+purely operational. Rules and locks stay in their own queue.
+
 **Tests are yours.** Never ask a person to test, check or reproduce anything, in a card or an option.
 When a check truly needs a person (hardware you cannot reach, someone's desktop), say so in `done`,
 with what you tried, and offer actions you will take.
@@ -96,6 +101,10 @@ Long work goes to a worker you do not wait for: a fix, a proof, a rebase, a deep
 mission in a file of your working folder (context, what to do, what not to do, what to report), then:
 
 `rusuban worker start <name> <item> <mission.md>`
+
+For an isolated Linux X11 QA mission on a dedicated machine enrolled as `desktop-qa`, append
+`--desktop-qa <machine>` when using Codex. Rusuban acquires the machine lease before starting the
+session.
 
 `<name>` is lowercase letters, digits and dashes. `rusuban worker list` shows the workers; at most the
 configured number run at once. Past it, a worker you start waits its turn and starts by itself when one

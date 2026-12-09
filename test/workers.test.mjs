@@ -6,8 +6,17 @@ import os from "node:os";
 import path from "node:path";
 import { beforeEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { executeRun, kickQueues, listRuns, readRun, runner } from "../src/agents.mjs";
+import {
+	executeRun,
+	holder,
+	kickQueues,
+	listRuns,
+	queued,
+	readRun,
+	runner,
+} from "../src/agents.mjs";
 import { homePath, readJsonl, saveConfig, write } from "../src/home.mjs";
+import { queueOf, saveProbes, waitLease } from "../src/machines.mjs";
 import {
 	cloneOf,
 	disk,
@@ -75,6 +84,138 @@ beforeEach(() => {
 
 const start = (name, item, mission = "Fix it.") =>
 	startWorker({ project: "demo", name, item, mission });
+const desktopConfig = {
+	...config,
+	provider: "codex",
+	codexModel: "codex-test",
+	machines: ["vivo", "other"].map((name) => ({
+		name,
+		os: "linux",
+		ssh: name,
+		caps: ["desktop-qa"],
+	})),
+};
+const startDesktop = (name, item, desktopQa = "vivo") =>
+	startWorker({ project: "demo", name, item, desktopQa, mission: "Check it in the desktop app." });
+const updateRun = (id, fields) => write(`runs/${id}/status.json`, { ...readRun(id), ...fields });
+
+test("dispatch reserves a desktop for its oldest worker while another machine can start", () => {
+	saveConfig(desktopConfig);
+	const first = startDesktop("first-vivo", "o/r#1");
+	const second = startDesktop("second-vivo", "o/r#2");
+	updateRun(second.id, { createdAt: "2000-01-01T00:00:00.000Z" });
+	const third = startDesktop("third-vivo", "o/r#3");
+	const other = startDesktop("on-other", "o/r#4", "other");
+	assert.deepEqual(launched, [first.id, other.id]);
+	assert.equal(readRun(first.id).state, "queued"); // no session or visible running state yet
+	for (const run of [second, third]) {
+		const status = readRun(run.id);
+		assert.deepEqual([status.state, status.step], ["queued", "Waits for desktop: vivo"]);
+		assert.deepEqual(queued(status.lock), [run.id]);
+	}
+	stopWorker("demo", "first-vivo");
+	assert.deepEqual(launched, [first.id, other.id, second.id]);
+});
+
+test("a recently observed external lease holds back matching desktop work only", () => {
+	saveConfig(desktopConfig);
+	const lease = {
+		run: "another-run",
+		instance: "another-host",
+		expires: "2999-01-01T00:00:00.000Z",
+	};
+	saveProbes([{ name: "vivo", lease }]);
+	const waiting = startDesktop("wait-vivo", "o/r#1");
+	const other = startDesktop("on-other", "o/r#2", "other");
+	assert.deepEqual(launched, [other.id]);
+	assert.equal(readRun(waiting.id).step, "Waits for desktop: vivo");
+	saveProbes([{ name: "vivo", lease: null }]);
+	kickQueues();
+	assert.deepEqual(launched, [other.id, waiting.id]);
+});
+
+test("a busy desktop requeues the same run with a backoff and preserves its work", async () => {
+	saveConfig(desktopConfig);
+	const { id } = startDesktop("wait-vivo", "o/r#1");
+	updateRun(id, { createdAt: "2000-01-01T00:00:00.000Z", attempt: 2 });
+	const work = workDirOf(id, desktopConfig);
+	fs.mkdirSync(work, { recursive: true });
+	fs.writeFileSync(path.join(work, "proof.txt"), "previous work");
+	const remoteLease = {
+		machine: "vivo",
+		run: "another-run",
+		instance: "another-host",
+		since: new Date().toISOString(),
+		expires: "2999-01-01T00:00:00.000Z",
+	};
+	const operations = [];
+	const waiting = await executeRun(id, {
+		config: desktopConfig,
+		reserveDesktop: async (config, request) => {
+			assert.equal(config, desktopConfig);
+			assert.deepEqual(
+				[request.run, request.machine, request.pid, request.waitMs],
+				[id, "vivo", process.pid, 0],
+			);
+			assert.deepEqual([readRun(id).state, readRun(id).session], ["queued", null]);
+			assert.ok(holder(readRun(id).lock));
+			return waitLease(config, request, {
+				exec: async (machine, action) => {
+					operations.push([machine.name, action.op]);
+					return { code: 0, stdout: JSON.stringify(remoteLease) };
+				},
+			});
+		},
+	});
+	assert.deepEqual(
+		[waiting.id, waiting.attempt, waiting.state, waiting.step],
+		[id, 2, "queued", "Waits for desktop: vivo"],
+	);
+	assert.ok(Date.parse(waiting.desktopRetryAt) > Date.now());
+	assert.deepEqual(queued(waiting.lock), [id]);
+	assert.equal(holder(waiting.lock), null);
+	assert.deepEqual(operations, [["vivo", "read"]]);
+	assert.deepEqual(queueOf(), {});
+	assert.equal(fs.readFileSync(path.join(work, "proof.txt"), "utf8"), "previous work");
+	assert.ok(!fs.existsSync(worktreeOf("demo", id)));
+	assert.deepEqual(readJsonl("projects/demo/reports.jsonl"), []);
+	const younger = startDesktop("younger-vivo", "o/r#2");
+	const other = startDesktop("on-other", "o/r#3", "other");
+	kickQueues();
+	assert.deepEqual(launched, [id, other.id]);
+	updateRun(id, { desktopRetryAt: "2000-01-01T00:00:00.000Z" });
+	kickQueues();
+	assert.deepEqual(launched, [id, other.id, id]);
+	assert.deepEqual(queued(readRun(younger.id).lock), [younger.id]);
+});
+
+test("stopping during preflight releases the newly acquired lease only once", async () => {
+	saveConfig(desktopConfig);
+	const { id } = startDesktop("stop-vivo", "o/r#1");
+	const release = [];
+	const running = executeRun(id, {
+		config: desktopConfig,
+		reserveDesktop: async () => {
+			stopWorker("demo", "stop-vivo");
+			return { state: "held" };
+		},
+		releaseDesktop: async (_config, machine, run) => release.push([machine, run]),
+	});
+	assert.equal((await running).state, "stopped");
+	assert.deepEqual(release, [["vivo", id]]);
+	assert.equal(holder(readRun(id).lock), null);
+	assert.deepEqual(queued(readRun(id).lock), []);
+	assert.ok(!fs.existsSync(worktreeOf("demo", id)));
+});
+
+test("a runner lost before it can reserve a desktop gives back its slot", () => {
+	saveConfig(desktopConfig);
+	const { id } = startDesktop("lost-vivo", "o/r#1");
+	updateRun(id, { desktopDispatchedAt: "2000-01-01T00:00:00.000Z" });
+	kickQueues();
+	assert.deepEqual(launched, [id, id]);
+	assert.equal(readRun(id).attempt, 1);
+});
 
 test("one worker per item, each under its own name; past the limit one waits its turn", async () => {
 	const first = start("fix-1", "o/r#1");

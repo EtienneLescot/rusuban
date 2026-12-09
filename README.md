@@ -5,7 +5,7 @@
 <h1 align="center">Rusuban</h1>
 
 <p align="center">
-  Claude Code agents mind your GitHub projects by the rules you write, and call you only when those rules say so.
+  Claude Code or Codex agents mind your GitHub projects by the rules you write and call you when those rules say so.
 </p>
 
 <p align="center">
@@ -33,16 +33,24 @@
 
 ## Get started
 
-You need Node 22 or later, with `gh` and `claude` logged in. Rusuban runs on Windows, macOS and
-Linux.
+You need Node 22 or later and `gh` logged in. Rusuban runs on Windows, macOS and Linux. Sign in
+to Claude Code with `claude auth login`, or to the bundled Codex with `rusuban codex login`
+after installation. Rusuban connects to Codex through the Agent Client Protocol (ACP).
 
 ```bash
 npm install -g rusuban
 rusuban init
 ```
 
-`init` asks which Claude model the runs use, what agents may run on this machine, and whether to
+`init` asks for the agent and its model, what agents may run on this machine, and whether to
 arm automatic merges. It adds your first repo, installs the service and opens the dashboard.
+
+For an existing instance, `rusuban codex models` lists the model IDs. Use
+`rusuban provider codex <model>` to switch new runs to Codex. You can append a reasoning effort
+such as `[high]` to the model ID. `rusuban provider claude` selects the saved Claude model.
+For one project, set the Codex model with `rusuban model <model> codex` and run
+`rusuban project provider <project> codex`. Use `default` to follow the instance provider again.
+Answers to an existing conversation use its original agent and that agent's saved model.
 
 Then write your rules in `.rusuban/rules/` in your repo, or start from an
 [example](examples/rules/). Until then, Rusuban only watches. The
@@ -57,7 +65,7 @@ compares with other tools.
 - [Writing rules](docs/writing-rules.md): where rules live and what to write
 - [Locks](docs/locks.md): what the server checks before it merges
 - [Security model](docs/security.md): read it before agents run commands on your machine
-- [Setting Rusuban up from Claude](docs/claude.md): its MCP server
+- [Setting Rusuban up from Claude Code or Codex](docs/claude.md): its MCP server
 - [Test machines](docs/machines/README.md): what a machine needs, a setup script per system
 - [FAQ](docs/faq.md), [changelog](CHANGELOG.md) and the
   [design](specs/001-autopilot/spec.md)

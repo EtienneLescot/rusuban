@@ -11,13 +11,19 @@ import { listRuns } from "./agents.mjs";
 import {
 	append,
 	CHANNEL_TYPES,
+	CODEX_MODEL,
 	CONFIG_VERSION,
 	homePath,
 	loadConfig,
 	MODEL,
+	modelKey,
 	PROJECT_ID,
+	PROVIDER_NAMES,
+	PROVIDERS,
+	providerOf,
 	read,
 	readJsonl,
+	runModelOf,
 	SLUG,
 	saveConfig,
 	sealConfig,
@@ -34,6 +40,7 @@ export const ORIGINS = {
 	terminal: "a terminal",
 	cli: "the command line, without a terminal",
 	mcp: "Claude, through the MCP",
+	"mcp-codex": "Codex, through the MCP",
 	dashboard: "the dashboard",
 };
 const TASK_ID = /^[a-z0-9][a-z0-9-]{0,39}$/;
@@ -47,6 +54,20 @@ const textOf = (file) => {
 	}
 };
 const isArmedNow = () => read("automerge.json", { armed: false }).armed === true;
+
+function checkModel(model, provider) {
+	if (
+		typeof model === "string" &&
+		model.length <= 100 &&
+		(provider === "codex" ? CODEX_MODEL : MODEL).test(model)
+	)
+		return;
+	throw new Error(
+		provider === "codex"
+			? "a model is a Codex model id, optionally with its reasoning effort"
+			: "a model is a Claude Code model id or alias, such as `claude --model` takes",
+	);
+}
 
 // Remote access (T076) goes through Tailscale Serve, never Funnel: the dashboard on this machine's
 // tailnet name, for the owner's devices. Tests replace `run`.
@@ -188,6 +209,31 @@ export function planOf(config, change) {
 				said: `project ${p.id} removed.`,
 			};
 		}
+		case "project.pings": {
+			const p = find(change.project);
+			if (!["product", "all"].includes(change.scope))
+				throw new Error("project pings takes product or all");
+			const productOnly = change.scope === "product";
+			if ((p.productPingsOnly === true) === productOnly)
+				return {
+					project: p.id,
+					same: `project ${p.id}: notifications already set to ${change.scope}.`,
+				};
+			return {
+				project: p.id,
+				widens: !productOnly,
+				apply: (c) => {
+					project(c, p.id).productPingsOnly = productOnly;
+				},
+				said: `project ${p.id}: notifications set to ${change.scope}.`,
+				card: {
+					q: `Send all project notifications for ${p.id}?`,
+					ctx: "Operational cards and flags will also go to your existing notification channels.",
+					allow: "Send all project notifications.",
+					deny: "Keep notifications limited to product decisions.",
+				},
+			};
+		}
 		case "project.bypass": {
 			const p = find(change.project);
 			const on = change.on === true;
@@ -211,6 +257,34 @@ export function planOf(config, change) {
 					allow:
 						"The server merges what passes every lock, without the approval. Each such merge is journaled.",
 					deny: "Nothing changes.",
+				},
+			};
+		}
+		case "project.provider": {
+			const p = find(change.project);
+			const provider = change.provider === "default" ? undefined : change.provider;
+			if (change.provider !== "default" && !PROVIDERS.includes(provider))
+				throw new Error("the project provider is claude, codex or default");
+			const next = provider ?? providerOf(config);
+			const name = PROVIDER_NAMES[next];
+			if (p.provider === provider)
+				return { project: p.id, same: `${p.id} already uses ${name} for new runs.` };
+			const model = runModelOf(config, next);
+			if (!model) throw new Error(`choose a model first: rusuban model <id> ${next}`);
+			return {
+				project: p.id,
+				widens: next !== providerOf(config, p.id),
+				apply: (c) => {
+					const p = project(c, change.project);
+					if (provider) p.provider = provider;
+					else delete p.provider;
+				},
+				said: `${p.id} uses ${name} (${model}) for new runs${provider ? "" : ", from the instance default"}.`,
+				card: {
+					q: `Use ${name} for ${p.id}?`,
+					ctx: `New runs of ${p.id} will send their prompts and project context to ${name} using ${model}.`,
+					allow: `New runs of ${p.id} use ${name}.`,
+					deny: `The current provider for ${p.id} stays.`,
 				},
 			};
 		}
@@ -249,6 +323,7 @@ export function planOf(config, change) {
 			const before = textOf(file);
 			if (before === text) return { project: t.project, same: `task ${id} is already so.` };
 			const when = t.schedule ? `It runs ${t.schedule}` : "It runs on a click";
+			const agent = providerOf(config, t.project) === "codex" ? "Codex" : "Claude";
 			return {
 				project: t.project,
 				widens: true,
@@ -262,7 +337,7 @@ export function planOf(config, change) {
 					before === null
 						? {
 								q: `Add the task “${t.title}” to ${t.project}?`,
-								ctx: `${when}, as a Claude session of ${t.project}. Its prompt:\n\n${t.prompt}`,
+								ctx: `${when}, as a ${agent} session of ${t.project}. Its prompt:\n\n${t.prompt}`,
 								allow: `The task is added. ${when}.`,
 								deny: "Nothing changes.",
 							}
@@ -305,22 +380,49 @@ export function planOf(config, change) {
 				},
 			};
 		}
-		// The owner's choice, never Claude Code's default (FR-098). It widens neither what agents
-		// may do nor where data goes: it applies at once, journaled.
+		// The owner chooses each provider's model (FR-098).
+		case "provider": {
+			const { provider } = change;
+			if (!PROVIDERS.includes(provider)) throw new Error("the provider is claude or codex");
+			const model = change.model ?? runModelOf(config, provider);
+			if (!model)
+				throw new Error(
+					`choose a model for ${PROVIDER_NAMES[provider]}: rusuban provider ${provider} <model>`,
+				);
+			checkModel(model, provider);
+			if (provider === providerOf(config))
+				return planOf(config, { kind: "model", model, provider });
+			const name = PROVIDER_NAMES[provider];
+			return {
+				project: null,
+				widens: true,
+				apply: (c) => {
+					c.provider = provider;
+					c[modelKey(provider)] = model;
+				},
+				said: `agent provider: ${name} (${model}), from the next run.`,
+				card: {
+					q: `Use ${name} for Rusuban's runs?`,
+					ctx: `New runs will send their prompts and project context to ${name} using ${model}.`,
+					allow: `New runs use ${name}.`,
+					deny: "The current agent provider stays.",
+				},
+			};
+		}
 		case "model": {
 			const { model } = change;
-			if (!MODEL.test(model ?? ""))
-				throw new Error(
-					"a model is a Claude Code model id or alias, such as `claude --model` takes",
-				);
-			if (config.model === model) return { project: null, same: `the runs use ${model} already.` };
+			const provider = change.provider ?? providerOf(config);
+			if (!PROVIDERS.includes(provider)) throw new Error("the provider is claude or codex");
+			checkModel(model, provider);
+			if (runModelOf(config, provider) === model)
+				return { project: null, same: `the runs use ${model} already.` };
 			return {
 				project: null,
 				widens: false,
 				apply: (c) => {
-					c.model = model;
+					c[modelKey(provider)] = model;
 				},
-				said: `model: ${model}, for every run from the next one.`,
+				said: `model: ${model}, for new ${PROVIDER_NAMES[provider]} runs.`,
 			};
 		}
 		// Where workers put what is not their worktree (FR-103): each gets its own folder there, made
@@ -360,7 +462,7 @@ export function planOf(config, change) {
 				said: `limits: ${next.maxWorkers} workers at most, ${next.maxRunMinutes} minutes a run.`,
 				card: {
 					q: `Raise the limits to ${next.maxWorkers} workers and ${next.maxRunMinutes} minutes a run?`,
-					ctx: `They are ${was.maxWorkers} workers and ${was.maxRunMinutes} minutes now. More agents at once, or longer runs, spend more of your Claude usage.`,
+					ctx: `They are ${was.maxWorkers} workers and ${was.maxRunMinutes} minutes now. More agents at once, or longer runs, spend more of your agent usage.`,
 					allow: "The new limits apply to the next runs.",
 					deny: "The limits stay.",
 				},
@@ -610,7 +712,7 @@ export function changeSetting(change, { origin, by, confirmed = false }) {
 // in it (the host profile, the switch, the first project) is the person's own word. The limits are
 // written out, for the owner to see and change.
 export const FIRST_LIMITS = { maxWorkers: 3, maxRunMinutes: 150 };
-export function initInstance({ owner, mode, armed, model, port, slug, checkout = null }) {
+export function initInstance({ owner, mode, armed, model, provider, port, slug, checkout = null }) {
 	return withLock(() => {
 		if (fs.existsSync(homePath("config.json")))
 			throw new Error(`this instance is set up already: ${homePath("config.json")}`);
@@ -620,10 +722,11 @@ export function initInstance({ owner, mode, armed, model, port, slug, checkout =
 			port,
 			permissions: { mode, allow: [], deny: [] },
 			limits: { ...FIRST_LIMITS },
-			model,
+			provider,
+			[modelKey(provider)]: model,
 			projects: [],
 		});
-		if (!config.model) throw new Error("the runs' model has no default: choose one");
+		if (!runModelOf(config)) throw new Error("the runs' model has no default: choose one");
 		const plan = planOf(config, { kind: "project.add", slug, checkout });
 		plan.apply(config, { by: owner });
 		saveConfig(config);
@@ -634,7 +737,7 @@ export function initInstance({ owner, mode, armed, model, port, slug, checkout =
 			origin: "terminal",
 			by: owner,
 			state: "applied",
-			text: `Set up by @${owner}: host profile ${mode}, merges ${armed ? "armed" : "paused"}, model ${model}; ${plan.said}`,
+			text: `Set up by @${owner}: host profile ${mode}, merges ${armed ? "armed" : "paused"}, model ${model} (${PROVIDER_NAMES[providerOf(config)]}); ${plan.said}`,
 			...(mode === "bypass" || armed ? { notify: true } : {}),
 		});
 		return loadConfig();
@@ -714,7 +817,12 @@ export function settingsCards(config) {
 				{
 					id: "deny",
 					label: "Don't allow it",
-					effect: r.origin === "mcp" ? `${r.card.deny} Claude is told.` : r.card.deny,
+					effect:
+						r.origin === "mcp"
+							? `${r.card.deny} Claude is told.`
+							: r.origin === "mcp-codex"
+								? `${r.card.deny} Codex is told.`
+								: r.card.deny,
 				},
 			],
 			createdAt: r.at,

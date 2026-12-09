@@ -83,12 +83,27 @@ export function validateMachines(raw) {
 	return machines;
 }
 
+// The pilot exposes only an isolated display on a dedicated Linux account over SSH.
+export const desktopQaMachine = (config, name) =>
+	config.machines?.find(
+		(m) =>
+			m.name === name && m.os === "linux" && m.ssh && !m.owner && m.caps?.includes("desktop-qa"),
+	);
+
+export function desktopQaCommand(machine, run) {
+	if (!RUN.test(run)) throw new Error("Invalid desktop QA run ID.");
+	const start = shAt(machine.workspace, "desktop-qa/start-mcp.sh");
+	const options = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-l", machine.agentUser];
+	return ["ssh", "-T", ...options, "--", machine.ssh, `exec ${start} ${shq(run)}`];
+}
+
 // ── Commands on a machine ─────────────────────────────────────────────────────────────────────
 // A command is `{ op, ...args }`, written as one script in the machine's shell. A script exits 3
 // when the lease is not the caller's to take, renew or clear; ssh itself exits 255 when it cannot
 // reach the machine or log in.
 const REFUSED = 3;
 const UNREACHABLE = 255;
+const WORKTREE_REMAINS = "worktree remains";
 const shq = (s) => `'${String(s).replaceAll("'", "'\\''")}'`;
 const psq = (s) => `'${String(s).replaceAll("'", "''")}'`;
 // A path under the workspace, in each shell; ~ is the agent account's home.
@@ -126,8 +141,10 @@ function shScript(m, c) {
 		renew: [holds, `printf '%s\\n' ${json} > "$F"`],
 		clear: [
 			holds,
-			c.project && `rm -rf ${shAt(m.workspace, `${c.project}/${c.run}`)}`,
+			// An old build can leave directories the agent cannot remove. It must still give up the lease.
 			`rm -rf "$L"`,
+			c.project &&
+				`rm -rf ${shAt(m.workspace, `${c.project}/${c.run}`)} || echo '${WORKTREE_REMAINS}'`,
 		],
 		check: [
 			`echo "user=$(id -un)"`,
@@ -413,7 +430,7 @@ const INSTANCE = os.hostname();
 const RENEW_MIN = 5;
 const iso = (t) => new Date(t).toISOString();
 
-const isAlive = (pid) => {
+export const isAlive = (pid) => {
 	if (!Number.isInteger(pid) || pid < 1) return false;
 	try {
 		process.kill(pid, 0);
@@ -507,11 +524,10 @@ const projectOf = (config, lease) =>
 	config.projects?.some((p) => p.id === lease?.project) ? lease.project : null;
 const note = (machine, run, text) => ({ kind: "lease", item: null, text, machine, run });
 
-// Clears a lease just read: only while it still holds the run read (exit 3 otherwise), with that
-// run's worktree; an unreadable one as it stands. A project read from a machine names a folder only
-// once it passes the project id check.
-const clearLease = (m, lease, exec) =>
-	exec(
+// Clears a lease just read, only while it still holds the run read (exit 3 otherwise). An old
+// worktree can remain for cleanup. A project read from a machine names a folder only once its id is checked.
+async function clearLease(config, m, lease, exec, log) {
+	const result = await exec(
 		m,
 		lease.unreadable
 			? { op: "clear", run: null }
@@ -521,6 +537,15 @@ const clearLease = (m, lease, exec) =>
 					project: PROJECT_ID.test(lease.project ?? "") ? lease.project : null,
 				},
 	);
+	if (result.code !== 0) return false;
+	const project = projectOf(config, lease);
+	if (project && result.stdout?.trim() === WORKTREE_REMAINS)
+		log(
+			project,
+			note(m.name, lease.run, `Could not remove the worktree of run ${lease.run} on ${m.name}.`),
+		);
+	return true;
+}
 
 // One try at a lease (FR-062). `request`: `{ run, project, reason, machine }` or `{ run, project,
 // reason, os, caps }`, plus `slug`, a repo of the project to give the run a worktree of. The run
@@ -592,7 +617,7 @@ export async function takeLease(config, request, deps = {}) {
 			const st = standing(was, m, t, alive);
 			if (st === "held") continue;
 			if (st !== "free") {
-				if ((await clearLease(m, was, exec)).code !== 0) continue;
+				if (!(await clearLease(config, m, was, exec, log))) continue;
 				log(project, note(m.name, was.run ?? null, `${m.name} is free again: ${FREED[st](was)}.`));
 			}
 			const lease = {
@@ -663,7 +688,7 @@ export async function releaseLease(config, name, run, deps = {}) {
 		if (!r.ok) throw new Error(`cannot read the lease of ${name}: ${r.said}`);
 		const lease = r.lease;
 		if (!lease || (run && lease.run !== run)) return false;
-		if ((await clearLease(m, lease, exec)).code !== 0) return false;
+		if (!(await clearLease(config, m, lease, exec, log))) return false;
 		const p = projectOf(config, lease);
 		const by = run ? "" : `, held by run ${lease.run ?? "unknown"}`;
 		if (p) log(p, note(name, lease.run ?? null, `Released ${name}${by}`));
@@ -680,7 +705,7 @@ export async function releaseRun(config, run, deps = {}) {
 		const given = await Promise.all(
 			machines.map(async (m) => {
 				const r = await readLease(m, exec);
-				if (r.lease?.run !== run || (await clearLease(m, r.lease, exec)).code !== 0) return null;
+				if (r.lease?.run !== run || !(await clearLease(config, m, r.lease, exec, log))) return null;
 				const p = projectOf(config, r.lease);
 				if (p) log(p, note(m.name, run, `Released ${m.name}: the run ended`));
 				return m.name;
@@ -712,7 +737,7 @@ export async function tendLeases(config, deps = {}) {
 						});
 					return null;
 				}
-				if ((await clearLease(m, lease, exec)).code !== 0) return null;
+				if (!(await clearLease(config, m, lease, exec, log))) return null;
 				const p = projectOf(config, lease);
 				if (p)
 					log(p, note(m.name, lease.run ?? null, `${m.name} is free again: ${FREED[st](lease)}.`));
