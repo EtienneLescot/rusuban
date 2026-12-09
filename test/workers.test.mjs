@@ -211,8 +211,7 @@ test("stopping during preflight releases the newly acquired lease only once", as
 test("a runner lost before it can reserve a desktop gives back its slot", () => {
 	saveConfig(desktopConfig);
 	const { id } = startDesktop("lost-vivo", "o/r#1");
-	updateRun(id, { desktopDispatchedAt: "2000-01-01T00:00:00.000Z" });
-	kickQueues();
+	kickQueues(Date.parse(readRun(id).desktopDispatchedAt) + 60_001);
 	assert.deepEqual(launched, [id, id]);
 	assert.equal(readRun(id).attempt, 1);
 });

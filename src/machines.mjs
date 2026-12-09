@@ -616,8 +616,11 @@ export async function takeLease(config, request, deps = {}) {
 		if (own >= 0) {
 			const m = usable[own];
 			const was = leases[own].lease;
-			held = { ...was, machine: m.name, expires: expiry(was.since, m, t) };
-			await exec(m, { op: "renew", run, lease: held });
+			const lease = { ...was, machine: m.name, expires: expiry(was.since, m, t) };
+			const result = await exec(m, { op: "renew", run, lease });
+			if (result.code !== 0)
+				throw new Error(`could not renew the lease of ${m.name}: ${said(result)}`);
+			held = lease;
 		}
 		for (const [i, m] of usable.entries()) {
 			if (held) break;
