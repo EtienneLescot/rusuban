@@ -71,6 +71,29 @@ test("what widens agents' rights, and what narrows them", () => {
 	assert.throws(() => widens({ kind: "owner.change" }), /unknown setting/);
 });
 
+test("desktop QA needs owner approval and cannot target a personal or local desktop", () => {
+	const config = loadConfig();
+	const mac = { name: "mac", os: "macos", ssh: "qa-mac", caps: ["desktop"] };
+	config.machines = [
+		mac,
+		{ ...mac, name: "personal", ssh: "pc", owner: "alice" },
+		{ ...mac, name: "local", ssh: null },
+	];
+	saveConfig(config);
+	const enable = { kind: "machine.desktop-qa", name: "mac", on: true };
+	assert.equal(changeSetting(enable, as).state, "pending");
+	assert.deepEqual(loadConfig().machines[0].caps, ["desktop"]);
+	assert.equal(
+		changeSetting(enable, { ...as, origin: "terminal", confirmed: true }).state,
+		"applied",
+	);
+	assert.deepEqual(loadConfig().machines[0].caps, ["desktop", "desktop-qa"]);
+	assert.equal(changeSetting({ ...enable, on: false }, as).state, "applied");
+	assert.deepEqual(loadConfig().machines[0].caps, ["desktop"]);
+	assert.throws(() => planOf(loadConfig(), { ...enable, name: "personal" }), /dedicated account/);
+	assert.throws(() => planOf(loadConfig(), { ...enable, name: "local" }), /dedicated account/);
+});
+
 test("the work root applies at once, and stays in config.json", () => {
 	const root = path.resolve("/rusuban-work");
 	assert.equal(changeSetting({ kind: "workRoot", path: root }, as).state, "applied");

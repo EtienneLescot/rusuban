@@ -525,6 +525,31 @@ export function planOf(config, change) {
 				},
 			};
 		}
+		case "machine.desktop-qa": {
+			const machine = config.machines.find((item) => item.name === change.name);
+			if (!machine?.ssh || machine.owner)
+				throw new Error("Desktop QA needs an enrolled remote machine with a dedicated account.");
+			if (typeof change.on !== "boolean") throw new Error("Desktop QA must be on or off.");
+			const on = change.on;
+			return {
+				project: null,
+				same: machine.caps.includes("desktop-qa") === on,
+				widens: on,
+				apply: (next) => {
+					const entry = next.machines.find((item) => item.name === machine.name);
+					entry.caps = on
+						? [...entry.caps, "desktop-qa"]
+						: entry.caps.filter((cap) => cap !== "desktop-qa");
+				},
+				said: `Desktop QA on ${machine.name} is ${on ? "enabled" : "disabled"}.`,
+				card: {
+					q: `Allow desktop input and screenshots on ${machine.name}?`,
+					ctx: `A Codex worker must hold a live lease. It uses only the approved driver in ${machine.agentUser}'s dedicated graphical session.`,
+					allow: "The dedicated machine can receive desktop QA jobs.",
+					deny: "Nothing changes.",
+				},
+			};
+		}
 		case "channel.remove": {
 			if (!config.channels.some((c) => c.id === change.id))
 				throw new Error(`no channel "${change.id}"`);

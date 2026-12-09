@@ -65,18 +65,39 @@ For graphical QA, provide an interactive test session for the authorized account
 project's computer-use tools for that session. An online SSH probe checks reachability. Verify that
 the test tool can see the actual app and send input before recording desktop evidence.
 
-### Isolated Linux desktop pilot
+### Dedicated graphical sessions
 
 A Codex worker started with `rusuban worker start <name> <item> <mission.md> --desktop-qa <machine>`
-can use an isolated Linux X11 test display. Enroll the dedicated SSH machine with the `desktop-qa`
-capability after provisioning an owner-approved launcher at `<workspace>/desktop-qa/start-mcp.sh`.
-The launcher accepts the run ID, validates its lease, provides the desktop driver over stdio, and
-cleans up the test session when it exits. No server listens on the network.
+can use the desktop tools on an enrolled SSH machine with a dedicated account. After validating the
+driver in its session, enable the capability with `rusuban machine desktop-qa <machine> on`. Use
+`off` to revoke it. An owner's desktop and the local host cannot be enabled through this command.
 
-Rusuban acquires the named machine before starting the worker's Codex session. The desktop tools
-check its current lease. Screenshots and coordinate input work on the Vivo's isolated Xvfb display.
-Window discovery and focus require window-manager support. Record the virtual display in
-the test results. Physical displays, Wayland and hardware acceleration need their own tests.
+The launcher accepts the worker ID and connects the scoped desktop driver over stdio. The driver
+must verify the machine lease and the target session before providing screenshots or input.
+Rusuban also checks the worker's lease before each tool call. Use a private, account-local connection
+between the launcher and the GUI process.
+
+- **Linux X11**. Provision the approved launcher at `<workspace>/desktop-qa/start-mcp.sh`. On the
+  Vivo, its Xvfb display provides screenshots and coordinate input. Window discovery and focus
+  require a window manager. Report the virtual display in the results. Physical Wayland, hardware
+  displays and hardware acceleration require a corresponding test session.
+- **macOS**. Install [the macOS driver](macos-desktop-qa/) over SSH as the standard `rusuban` account
+  using `sh install.sh`. An administrator arranges a dedicated graphical login. Sign into that
+  account at the graphical console and open **Rusuban Desktop QA** in its Applications folder.
+  Allow Screen & System Audio Recording and Accessibility for that app, then start a small
+  worker to verify screenshot and input under a lease. The launch agent uses a private Unix socket
+  in `~/rusuban/desktop-qa` and refuses calls when another account owns the console. On a
+  Mac dedicated to QA, an administrator can use an existing Aqua account for the driver and
+  keep the SSH worker account separate. Pin that console account in the app bundle, and give
+  only the worker account access to the private socket. The driver needs read access to the lease.
+  On OpenScreen, the macOS driver can launch the verified installed app with
+  `OPENSCREEN_MAC_SOURCE_PICKER=legacy`. The app and the driver keep their own macOS grants.
+  Tests of Apple's picker still use the corresponding native checklist.
+- **Windows**. Enroll a dedicated guest with its own standard account using
+  `setup-windows.ps1`, then use [the guest installer](windows-desktop-qa/install.ps1).
+  It starts the driver at logon in the guest's interactive test session. Its private named pipe
+  connects the driver to `<workspace>/desktop-qa/start-mcp.ps1` from the account's SSH session.
+  Keep the guest console unlocked for the test. Validate the driver before enabling the capability.
 
 ## Your own desktop
 

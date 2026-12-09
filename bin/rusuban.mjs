@@ -180,6 +180,7 @@ const USAGE = `rusuban ${version}
                                 the dashboard on your tailnet, through Tailscale Serve, so a phone
                                 can answer cards; or this machine only
   machine add <alias> [--os <os>] [--caps a,b] [--workspace <path>] [--owner <login>]
+  machine desktop-qa <name> <on|off>
           | machine list | machine probe [<machine>] | machine doctor <machine>
                                 the test machines agents lease, reached over SSH as their own
                                 account; add checks one and makes its bare mirrors (it widens)
@@ -536,7 +537,7 @@ const checked = (checks) => {
 };
 
 const MACHINE_USAGE =
-	"usage: machine add <alias> [--os <os>] [--caps a,b] [--workspace <path>] [--owner <login>] | machine list | machine probe [<machine>] | machine doctor <machine>";
+	"usage: machine add <alias> [--os <os>] [--caps a,b] [--workspace <path>] [--owner <login>] | machine list | machine probe [<machine>] | machine doctor <machine> | machine desktop-qa <name> <on|off>";
 // The owner's test machines (T066, T109). Adding one widens where agents run: it is checked over SSH
 // first, then confirmed like any widening setting.
 async function machineCommand([sub, ...args]) {
@@ -554,6 +555,14 @@ async function machineCommand([sub, ...args]) {
 	if (sub === "doctor" && args.length === 1) {
 		if (!checked(await checkMachine(named(args[0])))) process.exitCode = 1;
 		return;
+	}
+	if (sub === "desktop-qa" && args.length === 2 && ["on", "off"].includes(args[1])) {
+		const machine = named(args[0]);
+		return setting(
+			{ kind: "machine.desktop-qa", name: machine.name, on: args[1] === "on" },
+			machine.name,
+			() => true,
+		);
 	}
 	if (sub !== "add") throw new Error(MACHINE_USAGE);
 	const { values, positionals } = parseArgs({
@@ -818,7 +827,7 @@ const commands = {
 			const mission = fs.readFileSync(file, "utf8");
 			const desktopQa = values["desktop-qa"];
 			if (desktopQa && !desktopQaMachine(loadConfig(), desktopQa))
-				throw new Error("Choose a dedicated Linux machine enrolled for desktop-qa.");
+				throw new Error("Choose a dedicated machine enrolled for desktop-qa.");
 			const r = startWorker({ project: p.id, name, item, mission, desktopQa });
 			console.log(
 				r.state === "queued"

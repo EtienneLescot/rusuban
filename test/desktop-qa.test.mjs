@@ -71,8 +71,35 @@ test("the desktop descriptor pins the worker and the machine in stdio arguments"
 		`exec "$HOME"'/rusuban-qa/desktop-qa/start-mcp.sh' '${run}'`,
 	]);
 	assert.equal(desktopQaMachine({ machines: [{ ...machine, owner: "alice" }] }, "vivo"), undefined);
-	assert.equal(desktopQaMachine({ machines: [{ ...machine, os: "macos" }] }, "vivo"), undefined);
+	assert.equal(desktopQaMachine({ machines: [{ ...machine, ssh: null }] }, "vivo"), undefined);
+	assert.equal(desktopQaMachine({ machines: [{ ...machine, os: "freebsd" }] }, "vivo"), undefined);
 	assert.equal(desktopQaMachine({ machines: [{ ...machine, caps: [] }] }, "vivo"), undefined);
+});
+
+test("dedicated native drivers use the configured SSH account and platform launcher", () => {
+	const mac = { ...machine, name: "mac", os: "macos", ssh: "qa-mac" };
+	const windows = { ...machine, name: "win-qa", os: "windows", ssh: "qa-win" };
+	const config = { machines: [mac, windows] };
+	assert.equal(desktopQaMachine(config, mac.name), mac);
+	assert.equal(desktopQaMachine(config, windows.name), windows);
+	assert.deepEqual(desktopQaCommand(mac, run).slice(-3), [
+		"--",
+		"qa-mac",
+		`exec "$HOME"'/rusuban-qa/desktop-qa/start-mcp.sh' '${run}'`,
+	]);
+	const [ssh, noTTY, ...args] = desktopQaCommand(windows, run);
+	assert.equal(ssh, "ssh");
+	assert.equal(noTTY, "-T");
+	assert.ok(args.includes(windows.agentUser));
+	assert.equal(args.at(-2), windows.ssh);
+	const encoded = args
+		.at(-1)
+		.match(/^powershell -NoProfile -NonInteractive -EncodedCommand (\S+)$/);
+	assert.ok(encoded);
+	assert.equal(
+		Buffer.from(encoded[1], "base64").toString("utf16le"),
+		String.raw`& (Join-Path $HOME 'rusuban-qa\desktop-qa\start-mcp.ps1') '${run}'; exit $LASTEXITCODE`,
+	);
 });
 
 test("advertising tools needs no SSH; the proxy checks the worker lease before driver actions", async () => {
