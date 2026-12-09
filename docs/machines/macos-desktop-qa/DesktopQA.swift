@@ -151,15 +151,12 @@ private func invoke(_ name: String, _ args: [String: Any]) async throws -> [[Str
         try check.run()
         check.waitUntilExit()
         guard check.terminationStatus == 0 else { throw DriverError("The installed OpenScreen signature did not match.") }
-        let app = Process()
-        app.executableURL = URL(fileURLWithPath: bundle + "/Contents/MacOS/Openscreen")
-        var environment = ProcessInfo.processInfo.environment
-        environment["OPENSCREEN_MAC_SOURCE_PICKER"] = "legacy"
-        app.environment = environment
-        app.standardInput = FileHandle.nullDevice
-        app.standardOutput = FileHandle.nullDevice
-        app.standardError = FileHandle.nullDevice
-        try app.run()
+        // Launch Services makes OpenScreen responsible for its own macOS privacy requests.
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.createsNewApplicationInstance = true
+        configuration.environment = ["OPENSCREEN_MAC_SOURCE_PICKER": "legacy"]
+        _ = try await NSWorkspace.shared.openApplication(
+            at: URL(fileURLWithPath: bundle, isDirectory: true), configuration: configuration)
         return [text("Started the installed signed OpenScreen with its legacy source picker.")]
     }
     if name == "screenshot" { return try await screenshot(args) }
