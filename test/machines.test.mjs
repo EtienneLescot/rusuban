@@ -613,6 +613,20 @@ test("a failed sh renewal leaves the existing lease intact", {
 		fs.chmodSync(lock, 0o700);
 	}
 });
+test("asking for a held machine reports a failed renewal", async () => {
+	const f = fleet("mac");
+	const c = config(mac("mac"));
+	const request = ask(1, { machine: "mac" });
+	await takeLease(c, request, deps(f));
+	const original = f.lease("mac");
+	clock.t = T0 + MIN;
+	const exec = (machine, command) =>
+		command.op === "renew"
+			? Promise.resolve({ code: 1, stderr: "No space left on device" })
+			: f.exec(machine, command);
+	await assert.rejects(takeLease(c, request, deps(f, { exec })), /could not renew.*No space left/);
+	assert.deepEqual(f.lease("mac"), original);
+});
 test("an expired Linux lease is reclaimed when its worktree cannot be removed", {
 	skip:
 		(!hasSh || process.platform === "win32" || process.getuid?.() === 0) &&
