@@ -391,6 +391,7 @@ function projectState({
 			id: p.id,
 			title: p.title,
 			bypassApproval: p.bypassApproval,
+			productPingsOnly: p.productPingsOnly === true,
 			repos,
 			// Without a repo there is nothing to observe: its page shows its tasks and runs.
 			observeOnly: repos.length > 0 && repos.every((s) => rules[s]?.observeOnly !== false),
@@ -1255,11 +1256,22 @@ export async function pingOnce(ctx) {
 	try {
 		const fallback = ctx.config.projects[0]?.id;
 		const inbox = inboxState(ctx);
+		const productOnly = new Set(
+			ctx.config.projects
+				.filter((project) => project.productPingsOnly)
+				.map((project) => project.id),
+		);
+		const cards = inbox.cards.filter(
+			(entry) =>
+				!productOnly.has(entry.project) ||
+				(entry.itemOpen && !entry.about && (entry.card.product ?? entry.kind === "feature")),
+		);
+		const flags = inbox.flags.filter((entry) => !productOnly.has(entry.project));
 		const base = dashboardUrl({ owner: ctx.config.owner, port: ctx.port, tailnet: ctx.tailnet });
 		const state = await depsOf(ctx).dispatch(
 			{
 				config: ctx.config,
-				cards: [...inbox.cards, ...flagsToPing(inbox.flags, ctx.config.owner.login, base)],
+				cards: [...cards, ...flagsToPing(flags, ctx.config.owner.login, base)],
 				state: read("pings.json", {}),
 				port: ctx.port,
 				tailnet: ctx.tailnet,

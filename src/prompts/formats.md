@@ -62,6 +62,11 @@ A card reads in three voices, with no doubt about who speaks:
   lock, a CI approval you may not give, a merge GitHub refused). A card on a PR judged `auto: true`
   goes there whatever you write: the rules already let it merge.
 
+For projects that send product notifications only, a feature card about its item is a product
+choice by default. Set `decision.product: true` only when a card on another item asks for a real
+product choice, such as a new UI behavior or a backend capability. Use `false` if a feature card is
+purely operational. Rules and locks stay in their own queue.
+
 **Tests are yours.** Never ask a person to test, check or reproduce anything, in a card or an option.
 When a check truly needs a person (hardware you cannot reach, someone's desktop), say so in `done`,
 with what you tried, and offer actions you will take.

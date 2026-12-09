@@ -209,6 +209,31 @@ export function planOf(config, change) {
 				said: `project ${p.id} removed.`,
 			};
 		}
+		case "project.pings": {
+			const p = find(change.project);
+			if (!["product", "all"].includes(change.scope))
+				throw new Error("project pings takes product or all");
+			const productOnly = change.scope === "product";
+			if ((p.productPingsOnly === true) === productOnly)
+				return {
+					project: p.id,
+					same: `project ${p.id}: notifications already set to ${change.scope}.`,
+				};
+			return {
+				project: p.id,
+				widens: !productOnly,
+				apply: (c) => {
+					project(c, p.id).productPingsOnly = productOnly;
+				},
+				said: `project ${p.id}: notifications set to ${change.scope}.`,
+				card: {
+					q: `Send all project notifications for ${p.id}?`,
+					ctx: "Operational cards and flags will also go to your existing notification channels.",
+					allow: "Send all project notifications.",
+					deny: "Keep notifications limited to product decisions.",
+				},
+			};
+		}
 		case "project.bypass": {
 			const p = find(change.project);
 			const on = change.on === true;

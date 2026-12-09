@@ -33,6 +33,12 @@ Keep the merge switch paused: agents act as the rules say, and nothing merges un
 without rules is only read. `rusuban start --dry` goes further: the dashboard reads and shows, and
 starts no agent.
 
+### Can a project send notifications only for product decisions?
+
+Run `rusuban project pings <id> product` to send notifications for that project's product decisions.
+Its operational cards and flags stay in the dashboard. Other projects keep their notification
+settings. `rusuban project pings <id>` shows the current scope.
+
 ## Merges
 
 ### Can an agent merge?

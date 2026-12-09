@@ -10,7 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { beforeEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { loadConfig, read, saveConfig, validateConfig, write } from "../src/home.mjs";
+import { append, loadConfig, read, saveConfig, validateConfig, write } from "../src/home.mjs";
 import { applyJudgment } from "../src/model.mjs";
 import { cardUrl } from "../src/pings.mjs";
 import { flagsToPing, pingBase, pingOnce, reloadConfig, startServer } from "../src/server.mjs";
@@ -193,4 +193,113 @@ test("the daemon pings a new card once, by its urgency, linked on the tailnet, a
 	} finally {
 		await srv.close();
 	}
+});
+
+test("product-only projects notify choices and keep operational cards and flags in the inbox", async () => {
+	const projects = [
+		{ id: "demo", productPingsOnly: true, repos: [{ slug: "o/r" }] },
+		{ id: "other", repos: [{ slug: "o/other" }] },
+	];
+	const channels = [
+		{ id: "ntfy", type: "ntfy", target: "https://ntfy.example/t", urgency: ["now", "digest"] },
+	];
+	saveConfig(config({ projects, channels }));
+	const sent = [];
+	const srv = await startServer({
+		port: 0,
+		polling: false,
+		quiet: true,
+		tailnet: null,
+		deps: { sendPing: async (_channel, message) => sent.push(message) },
+	});
+	const rows = [
+		{ n: 1, kind: "feature", q: "Add the clipboard control?" },
+		{ n: 2, kind: "bug", q: "Offer a new auto-recovery mode?", product: true },
+		{ n: 3, kind: "bug", q: "Retry the unavailable desktop?" },
+		{ n: 4, kind: "maintenance", q: "Reschedule performance proof?" },
+		{ n: 5, kind: "feature", q: "Approve a stalled workflow?", about: "lock" },
+		{ n: 6, kind: "feature", q: "Change the worker queue?", about: "rule" },
+		{ n: 7, kind: "feature", q: "Use another QA machine?", product: false },
+		{ n: 8, kind: "feature", q: "Review this closed request?", closed: true },
+	];
+	function add(project, repo, entries, flag) {
+		const live = {
+			prs: [],
+			issues: entries.map(({ n, q }) => ({ repo, n, title: q })),
+		};
+		const judgment = { items: {} };
+		for (const { n, kind, q, product, about } of entries)
+			applyJudgment(
+				{
+					item: `#${n}`,
+					label: q,
+					kind,
+					owner: "alice",
+					next: "Alice decides.",
+					decision: {
+						urgency: "now",
+						done: "I read it.",
+						ctx: "It needs a choice.",
+						q,
+						...(product !== undefined && { product }),
+						...(about && { about }),
+						options: [
+							{ id: "yes", label: "Proceed", effect: "I proceed." },
+							{ id: "no", label: "Defer", effect: "I defer." },
+						],
+					},
+				},
+				live,
+				judgment,
+				{ repos: [repo] },
+			);
+		write(`projects/${project}/judgment.json`, judgment);
+		const issues = live.issues.filter(
+			(issue) => !entries.find((entry) => entry.n === issue.n).closed,
+		);
+		write(`projects/${project}/live.json`, { repos: { [repo]: { prs: [], issues } } });
+		append(`projects/${project}/journal.jsonl`, {
+			kind: "rules",
+			text: flag,
+			at: new Date().toISOString(),
+			notify: true,
+		});
+	}
+	try {
+		await pingOnce(srv.ctx);
+		add("demo", "o/r", rows, "OpenScreen rules changed");
+		add(
+			"other",
+			"o/other",
+			[{ n: 1, kind: "bug", q: "Other project needs QA?" }],
+			"Other rules changed",
+		);
+		await pingOnce(srv.ctx);
+		await pingOnce(srv.ctx);
+		assert.equal(sent.length, 1);
+		const message = JSON.stringify(sent[0]);
+		for (const text of [rows[0].q, rows[1].q, "Other project needs QA?", "Other rules changed"])
+			assert.ok(message.includes(text), text);
+		for (const text of [...rows.slice(2).map((row) => row.q), "OpenScreen rules changed"])
+			assert.ok(!message.includes(text), text);
+		const inbox = await fetch(`http://127.0.0.1:${srv.port}/api/inbox`).then((res) => res.json());
+		assert.ok(rows.every((row) => inbox.cards.some((entry) => entry.card.q === row.q)));
+		assert.ok(inbox.flags.some((entry) => entry.text === "OpenScreen rules changed"));
+	} finally {
+		await srv.close();
+	}
+});
+
+test("project pings is opt-in and its CLI updates only the selected project", async () => {
+	assert.throws(
+		() => validateConfig(config({ projects: [{ id: "demo", productPingsOnly: "yes" }] })),
+		/productPingsOnly must be true or false/,
+	);
+	assert.match((await cli("project", "pings", "demo")).stdout, /^all/);
+	assert.match(
+		(await cli("project", "pings", "demo", "product")).stdout,
+		/notifications set to product/,
+	);
+	assert.equal(loadConfig().projects[0].productPingsOnly, true);
+	assert.match((await cli("project", "pings", "demo")).stdout, /^product/);
 });

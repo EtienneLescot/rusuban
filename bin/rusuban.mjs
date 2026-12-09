@@ -159,6 +159,8 @@ const USAGE = `rusuban ${version}
                                 their runs and conversations, nothing read on GitHub
   project list | project remove <id>
                                 the projects; one removed, its files kept
+  project pings <id> [product|all]
+                                chooses which project decisions go to notification channels
   project provider <id> [claude|codex|default]
                                 the agent for new runs in one project; default follows the instance
   project bypass <id> <on|off>  merges with --admin what the server merges anyway, once every
@@ -259,7 +261,7 @@ const TASK_USAGE = "usage: task list | task run <id> | task add <file.md> | task
 
 // ── Projects and the host profile (the owner's) ───────────────────────────────────────────────
 const PROJECT_USAGE =
-	"usage: project add <owner/repo> [--checkout <path>] [--to <project>] | project create <id> [--title <text>] | project list | project remove <id> | project provider <id> [claude|codex|default] | project bypass <id> <on|off>";
+	"usage: project add <owner/repo> [--checkout <path>] [--to <project>] | project create <id> [--title <text>] | project list | project remove <id> | project provider <id> [claude|codex|default] | project bypass <id> <on|off> | project pings <id> [product|all]";
 
 // The daemon reads config.json again when it changes. Whether the one running applied the change is
 // asked on its own port, so the command says it rather than promise it.
@@ -373,6 +375,17 @@ async function projectCommand([sub, ...args]) {
 			(s) =>
 				s.project?.id === id &&
 				s.runProvider === (provider === "default" ? s.defaultRunProvider : provider),
+		);
+	}
+	if (sub === "pings" && args[0] && args.length <= 2) {
+		const [id, scope] = args;
+		const p = loadConfig().projects.find((project) => project.id === id);
+		if (!p) throw new Error(`no project "${id}"`);
+		if (!scope) return console.log(p.productPingsOnly ? "product" : "all");
+		return setting(
+			{ kind: "project.pings", project: id, scope },
+			id,
+			(s) => s.project?.id === id && s.project.productPingsOnly === (scope === "product"),
 		);
 	}
 	// FR-029: the owner's, here only; never in a repo, never by an agent.

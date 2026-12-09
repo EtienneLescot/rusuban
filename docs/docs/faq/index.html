@@ -68,6 +68,10 @@ them, under <strong>Rules &amp; settings</strong>. See <a href="/docs/rules/#whe
 <p>Keep the merge switch paused: agents act as the rules say, and nothing merges until you arm it. A repo
 without rules is only read. <code>rusuban start --dry</code> goes further: the dashboard reads and shows, and
 starts no agent.</p>
+<h3 id="can-a-project-send-notifications-only-for-product-decisions">Can a project send notifications only for product decisions?</h3>
+<p>Run <code>rusuban project pings &lt;id&gt; product</code> to send notifications for that project&#39;s product decisions.
+Its operational cards and flags stay in the dashboard. Other projects keep their notification
+settings. <code>rusuban project pings &lt;id&gt;</code> shows the current scope.</p>
 <h2 id="merges">Merges</h2>
 <h3 id="can-an-agent-merge">Can an agent merge?</h3>
 <p>No. Only the server merges, after its <a href="/docs/locks/">gates</a>, on the exact head it checked.</p>

@@ -241,6 +241,8 @@ export function validateConfig(raw) {
 			);
 		if (p?.bypassApproval !== undefined && typeof p.bypassApproval !== "boolean")
 			errors.push(`${at}.bypassApproval must be true or false`);
+		if (p?.productPingsOnly !== undefined && typeof p.productPingsOnly !== "boolean")
+			errors.push(`${at}.productPingsOnly must be true or false`);
 		if (p?.provider !== undefined && !PROVIDERS.includes(p.provider))
 			errors.push(`${at}.provider must be claude or codex`);
 		// A project without a repo holds tasks, their runs and conversations: nothing on GitHub.
@@ -307,6 +309,7 @@ export function validateConfig(raw) {
 			...(p.provider && { provider: p.provider }),
 			// FR-029: off unless the owner's `project bypass` turned it on.
 			bypassApproval: p.bypassApproval === true,
+			...(p.productPingsOnly && { productPingsOnly: true }),
 			repos: (p.repos ?? []).map((r) => ({ slug: r.slug, checkout: r.checkout ?? null })),
 			folders: p.folders ?? [],
 			refreshSec: p.refreshSec ?? 90,
