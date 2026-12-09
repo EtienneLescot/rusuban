@@ -25,6 +25,7 @@ const worker = {
 };
 const now = Date.parse("2026-12-09T10:00:00Z");
 const lease = {
+	machine: "vivo",
 	run,
 	project: "demo",
 	pid: 127,
@@ -53,6 +54,7 @@ async function runProxy(requests, over = {}) {
 		output: { write: (line) => responses.push(JSON.parse(line)) },
 		probe: async () => ({ lease }),
 		now: () => now,
+		alive: () => true,
 		connect: () => client,
 		...over,
 	});
@@ -102,6 +104,8 @@ test("desktop tools reject invalid arguments, another project, expired leases an
 		{ probe: async () => ({ lease: { ...lease, project: "wrong" } }) },
 		{ probe: async () => ({ lease: { ...lease, expires: "2026-12-09T09:00:00Z" } }) },
 		{ status: () => ({ ...worker, kind: "judge" }) },
+		{ probe: async () => ({ lease: { ...lease, machine: "wrong-machine" } }) },
+		{ alive: () => false },
 	];
 	for (const [index, deps] of invalid.entries()) {
 		const args = index ? { x: 10, y: 20 } : { x: 10, y: 20, terminal_command: "unexpected" };

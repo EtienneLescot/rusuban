@@ -85,6 +85,17 @@ function canonical(file) {
 	}
 }
 
+function canonicalRule(file) {
+	const globStart = file.indexOf("*");
+	if (globStart === -1) return canonical(file).replaceAll("\\", "/");
+	// Resolve the literal directory prefix and retain the wildcard path as written.
+	const slash = file.lastIndexOf("/", globStart);
+	const directory = canonical(file.slice(0, slash + 1)).replaceAll("\\", "/");
+	return directory.endsWith("/")
+		? directory + file.slice(slash + 1)
+		: `${directory}/${file.slice(slash + 1)}`;
+}
+
 function editDenial(policy, input, cwd) {
 	const files = [
 		...String(input ?? "").matchAll(
@@ -95,13 +106,12 @@ function editDenial(policy, input, cwd) {
 	const names = ["Edit", "Write", "apply_patch"];
 	const rules = (list) =>
 		toolRules(list, names).map((rule) => {
-			if (/^\/\/[a-z]\//i.test(rule)) return `${rule[2]}:${rule.slice(3)}`;
-			if (rule.startsWith("//")) return rule.slice(1);
-			if (rule.startsWith("~/"))
-				return path.join(policy.userHome, rule.slice(2)).replaceAll("\\", "/");
-			return rule.startsWith("/") || /^[a-z]:\//i.test(rule)
-				? rule
-				: path.resolve(cwd, rule).replaceAll("\\", "/");
+			if (rule === "*") return rule;
+			let file = rule;
+			if (/^\/\/[a-z]\//i.test(rule)) file = `${rule[2]}:${rule.slice(3)}`;
+			else if (rule.startsWith("//")) file = rule.slice(1);
+			else if (rule.startsWith("~/")) file = path.join(policy.userHome, rule.slice(2));
+			return canonicalRule(path.resolve(cwd, file).replaceAll("\\", "/"));
 		});
 	const deny =
 		policy.deny.includes("Edit") ||

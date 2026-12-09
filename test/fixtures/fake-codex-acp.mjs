@@ -19,13 +19,16 @@ const update = (kind, fields) =>
 	});
 const message = (role, text, messageId) =>
 	update(`${role}_message_chunk`, { messageId, content: { type: "text", text } });
-const approval = (id, command) =>
+const approval = (id, command, additionalPermissions) =>
 	send({
 		id,
 		method: "session/request_permission",
 		params: {
 			sessionId,
-			toolCall: { toolCallId: id, ...(command && { rawInput: { command } }) },
+			toolCall: {
+				toolCallId: id,
+				...((command || additionalPermissions) && { rawInput: { command, additionalPermissions } }),
+			},
 			options: [
 				{ kind: "allow_once", optionId: "allow_once" },
 				{ kind: "allow_always", optionId: "always" },
@@ -34,7 +37,7 @@ const approval = (id, command) =>
 			],
 		},
 	});
-const desktopCall = (id, server) => {
+const desktopCall = (id, server, additionalPermissions) => {
 	update("tool_call", {
 		toolCallId: id,
 		kind: "execute",
@@ -42,7 +45,7 @@ const desktopCall = (id, server) => {
 		rawInput: { server, tool: "screenshot", arguments: {} },
 		_meta: { is_mcp_tool_call: true },
 	});
-	approval(id);
+	approval(id, null, additionalPermissions);
 };
 for await (const line of readline.createInterface({ input: process.stdin })) {
 	const req = JSON.parse(line);
@@ -137,7 +140,9 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
 		default:
 			if (req.id === "permission-1") approval("permission-2", "gh issue view 7");
 			if (req.id === "desktop-1") desktopCall("desktop-2", "another_server");
-			if (req.id === "permission-2" || req.id === "desktop-2") {
+			if (req.id === "desktop-2")
+				desktopCall("desktop-3", "rusuban_desktop_qa", { network: { enabled: true } });
+			if (req.id === "permission-2" || req.id === "desktop-3") {
 				update("agent_message_chunk", {
 					content: { type: "text", text: "Codex completed the run ✓." },
 					_meta: { jetbrains: { air: { phase: "final_answer" } } },

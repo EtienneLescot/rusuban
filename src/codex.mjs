@@ -253,7 +253,13 @@ export async function runCodex({
 				// An allowed shell command may need networking. Never grant a persistent approval,
 				// a broader permission request, or an approval from another session.
 				let why = "Rusuban does not grant this permission.";
-				if (prompting && request.sessionId === sessionId && allowed && desktopTool) {
+				if (
+					prompting &&
+					request.sessionId === sessionId &&
+					allowed &&
+					desktopTool &&
+					!input?.additionalPermissions
+				) {
 					desktopQaCalls.delete(call.toolCallId);
 					why = await codexDenial(
 						policy,

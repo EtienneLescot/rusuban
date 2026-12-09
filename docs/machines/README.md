@@ -74,7 +74,8 @@ The launcher accepts the run ID, validates its lease, provides the desktop drive
 cleans up the test session when it exits. No server listens on the network.
 
 Rusuban acquires the named machine before starting the worker's Codex session. The desktop tools
-check its current lease and expose X11 window discovery, screenshots and input. Record the virtual display in
+check its current lease. Screenshots and coordinate input work on the Vivo's isolated Xvfb display.
+Window discovery and focus require window-manager support. Record the virtual display in
 the test results. Physical displays, Wayland and hardware acceleration need their own tests.
 
 ## Your own desktop

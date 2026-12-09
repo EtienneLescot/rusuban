@@ -430,7 +430,7 @@ const INSTANCE = os.hostname();
 const RENEW_MIN = 5;
 const iso = (t) => new Date(t).toISOString();
 
-const isAlive = (pid) => {
+export const isAlive = (pid) => {
 	if (!Number.isInteger(pid) || pid < 1) return false;
 	try {
 		process.kill(pid, 0);

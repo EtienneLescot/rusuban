@@ -117,6 +117,7 @@ test("ACP permission allows only the configured desktop tool once, correlated by
 		[
 			["desktop-1", "allow_once"],
 			["desktop-2", "decline"],
+			["desktop-3", "decline"],
 		],
 	);
 });
@@ -262,4 +263,11 @@ test("Codex runs keep project configuration out and reject writes to the instanc
 		/file rules/,
 	);
 	assert.equal(await codexDenial(policy, "apply_patch", patch("notes.txt"), cwd), null);
+	const link = path.join(root, "alias");
+	fs.symlinkSync(homeDir(), link, process.platform === "win32" ? "junction" : "dir");
+	const aliasPolicy = { mode: "bypass", deny: builtInDeny({ home: link }), allow: [] };
+	assert.match(
+		await codexDenial(aliasPolicy, "apply_patch", patch(homePath("projects/demo/state.json")), cwd),
+		/file rules/,
+	);
 });

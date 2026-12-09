@@ -3,7 +3,7 @@ import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import { connectCodex } from "./acp.mjs";
 import { homeDir, loadConfig, read } from "./home.mjs";
-import { desktopQaCommand, desktopQaMachine, probeMachine } from "./machines.mjs";
+import { desktopQaCommand, desktopQaMachine, isAlive, probeMachine } from "./machines.mjs";
 
 export const DESKTOP_QA_MCP = "rusuban_desktop_qa";
 const MCP_PROTOCOL = "2024-11-05";
@@ -61,6 +61,7 @@ const tools = [
 export function desktopQaToolOf(update) {
 	const call = update.rawInput;
 	return update._meta?.is_mcp_tool_call === true &&
+		!call?.additionalPermissions &&
 		call?.server === DESKTOP_QA_MCP &&
 		tools.some(({ name }) => name === call.tool)
 		? call.tool
@@ -76,7 +77,7 @@ export function desktopQaServer(run, machine) {
 	};
 }
 
-async function currentLease(run, machineName, { config, status, probe, now }) {
+async function currentLease(run, machineName, { config, status, probe, now, alive }) {
 	const machine = desktopQaMachine(config(), machineName);
 	const worker = status(run);
 	if (
@@ -84,13 +85,17 @@ async function currentLease(run, machineName, { config, status, probe, now }) {
 		worker?.id !== run ||
 		worker.kind !== "worker" ||
 		worker.state !== "running" ||
-		worker.desktopQa !== machineName
+		worker.desktopQa !== machineName ||
+		!Number.isInteger(worker.pid) ||
+		worker.pid <= 0 ||
+		!alive(worker.pid)
 	)
 		throw new Error("This run has no authorized Linux desktop QA machine.");
 	const { lease } = await probe(machine);
 	const expires = Date.parse(lease?.expires);
 	if (
 		lease?.instance !== os.hostname() ||
+		lease.machine !== machineName ||
 		lease?.run !== run ||
 		lease.project !== worker.project ||
 		lease.pid !== worker.pid ||
@@ -129,6 +134,7 @@ export async function serveDesktopQa(
 		status = (id) => read(`runs/${id}/status.json`, null),
 		probe = probeMachine,
 		now = Date.now,
+		alive = isAlive,
 		connect = (machine) => connectCodex({ command: desktopQaCommand(machine, run) }),
 	} = {},
 ) {
@@ -138,7 +144,7 @@ export async function serveDesktopQa(
 	)
 		throw new Error("Invalid desktop QA worker or machine.");
 	const send = (payload) => output.write(`${JSON.stringify({ jsonrpc: "2.0", ...payload })}\n`);
-	const deps = { config, status, probe, now };
+	const deps = { config, status, probe, now, alive };
 	let client;
 	let since;
 	try {
