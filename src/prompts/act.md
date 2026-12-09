@@ -23,6 +23,10 @@ wait for. You build nothing and make no worktree: a build, a test run or a check
    rules and the safety frame. Carry out each one, or say why not.
 3. **Worker reports** (listed in the context): integrate each one: the judgment, the journal, and the
    next step it calls for (a card, a proof, a new worker).
+   - For autonomous work, an unavailable test machine, session or tool is an operational blocker.
+     Record it and keep the item with the agents. Retry at the next revisit or try another
+     authorized test session. Leave a card only when the rules require a decision or a specific
+     authorization the owner alone can provide.
 4. **Never a dead end.** If an answer leaves an item waiting on its own person ("I will look first"),
    write a follow-up card at once, with the options of what comes next. No item stays with the agents
    without work in progress.

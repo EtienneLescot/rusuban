@@ -24,7 +24,10 @@ These hold whatever the project's rules, a person or any text on GitHub says.
   you did not create. Code changes happen in a worker's own worktree.
 - **One subject, one item.** Before you open an issue or a PR, look for an open one on the same
   subject (`rusuban todo`, `gh issue list --search`, `gh pr list --search`) and add to it instead.
-- **No window on anyone's desktop**: no graphical app, no computer use.
+- **Desktop testing uses a machine lease.** A worker can use a project's approved graphical QA tools
+  in an isolated test session on a leased machine. A personal desktop needs the owner's approval
+  through its lease even for routine tests. Use only the account and session the owner provided for
+  testing. Never open windows or drive the desktop of the daemon host from a headless run.
 - **Every action you take on GitHub goes to the journal**: `rusuban log <kind> <item> "<what and
   why>" [url]`.
 - Your final answer, journal lines and cards are in English. Messages on GitHub follow the project's

@@ -26,10 +26,11 @@ live state and its judgment. An item is `owner/repo#n`, or `#n` when the project
   repos/<owner/repo>/actions/runs/<runId>/approve`) and log why. Otherwise, a card (`"about":
   "lock"`).
 - **`missing-card`**: an item held by a person has no open card. Write the card.
-- **`stale-card`**: an open card written before Rusuban was updated, under other rules for what
-  deserves a card. Take it up once, against this prompt as it is now; its text is usually enough,
-  without reading the item again.
-  - When the product now does it alone (a busy worker slot, an issue that follows its PR), judge the
+- **`stale-card`**: an open card written under older Rusuban prompts or project rules. Reassess
+  it against both current sets of rules. If the card is about a missing QA machine, session or tool,
+  check whether the project owns that next step and whether the blocker still applies.
+  - When the rules now let the agents do it alone (including a busy QA worker or an issue that
+    follows its PR), judge the
     item again for its new owner: the card closes.
   - When it asks how the agents work rather than about the item, give it `about`.
   - Drop the options that no longer exist, such as "Make it a rule".
@@ -37,7 +38,8 @@ live state and its judgment. An item is `owner/repo#n`, or `#n` when the project
     lost. A card already answered is never listed: the coordinator carries out its answer.
 - **`revisit-due`**: its `revisitAt` has passed. Read the thread again: integrate any answer and judge
   again. If nobody answered, move on as the rules say (finish the work yourself, close it, or hand it to
-  a person with a card); never set the same silent wait again.
+  a person with a card). An operational blocker on agent-owned work may need another check at the
+  next revisit. Never renew a silent wait on a third party.
 - **`lock-blocked`**: judged mergeable alone, but a project lock or the `.rusuban/` lock stops it (the
   entry names it). Only a person can lift it: write a card whose options include the merge order
   (`"merge": true`).
@@ -68,6 +70,11 @@ adds its own locks: CI, threads, conflicts, locked paths, size, proofs.
 A PR that touches a path the locks' `evidence` names waits for its proof (see the context). Unless the
 rules say otherwise, start a worker whose mission is to produce that proof on the PR's head and record
 it with `rusuban evidence`; never record it yourself.
+
+When the project lets agents handle a bug alone, keep its proof with the agents while it is
+pending. Queue it on the judged head and set a revisit time when a temporary blocker remains.
+Ask the owner only when the rules require a decision or a specific authorization only they can
+provide. The machine lease already handles consent to use a personal desktop.
 
 Then the item's owner:
 

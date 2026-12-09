@@ -3,6 +3,9 @@
 // `.rusuban/locks.json`. Cached by the tree sha of `.rusuban/`. No rules: the repo is only observed.
 import { gh } from "./github.mjs";
 
+export const ruleTreesOf = (rules) =>
+	Object.fromEntries(Object.entries(rules).map(([repo, rule]) => [repo, rule.treeSha ?? null]));
+
 const getJson = async (endpoint) => JSON.parse(await gh(["api", endpoint]));
 const byName = (a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
 const decode = (file) => Buffer.from(file.content ?? "", "base64").toString("utf8");

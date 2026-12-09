@@ -25,6 +25,7 @@ import {
 } from "./home.mjs";
 import { lastProbes, releaseRun } from "./machines.mjs";
 import { flatten, pendingAnswers, refusedOf, todoOf } from "./model.mjs";
+import { ruleTreesOf } from "./rules.mjs";
 import { lowOnRoom, prepareWorktree, ROOM, releaseFiles, WSL_WORK, workDirOf } from "./workers.mjs";
 
 const BIN = fileURLToPath(new URL("../bin/rusuban.mjs", import.meta.url));
@@ -431,10 +432,10 @@ export function assemblePrompt({
 	run,
 	pending = null,
 	task = null,
+	rules = read(`projects/${project}/rules.json`, {}),
 }) {
 	const p = config.projects.find((x) => x.id === project);
 	if (!p) throw new Error(`unknown project "${project}"`);
-	const rules = read(`projects/${project}/rules.json`, {});
 	const parts = [...PARTS[kind].map(promptOf), promptOf("frame")];
 	const ruled = p.repos.map((r) => r.slug).filter((s) => rules[s]?.files?.length);
 	for (const slug of ruled)
@@ -1088,6 +1089,7 @@ export function executeRun(id, { config = loadConfig(), command } = {}) {
 			if (s.kind === "act") pending = pendingOf(s.project);
 			// A run asked for while another worked may find its work done: it ends without a session.
 			const dir = `projects/${s.project}`;
+			const rules = read(`${dir}/rules.json`, {});
 			const idle =
 				s.kind === "act"
 					? !(pending.answers.length || pending.asks.length || pending.reports.length)
@@ -1095,7 +1097,7 @@ export function executeRun(id, { config = loadConfig(), command } = {}) {
 						!todoOf({
 							live: flatten(live),
 							judgment: read(`${dir}/judgment.json`, { items: {} }),
-							rules: read(`${dir}/rules.json`, {}),
+							rules,
 							refused: refusedOf(readJsonl(`${dir}/journal.jsonl`)),
 							examined: read(`${dir}/triggers.json`, {}).examined,
 							answers: readJsonl(`${dir}/answers.jsonl`),
@@ -1107,6 +1109,7 @@ export function executeRun(id, { config = loadConfig(), command } = {}) {
 					exitCode: 0,
 					summary: `Nothing ${s.kind === "act" ? "waited" : "to judge"} when the run started.`,
 				});
+			status.ruleTrees = ruleTreesOf(rules);
 			prompt = assemblePrompt({
 				kind: s.kind,
 				project: s.project,
@@ -1114,6 +1117,7 @@ export function executeRun(id, { config = loadConfig(), command } = {}) {
 				config,
 				run: id,
 				pending,
+				rules,
 				task: s.task ? { id: s.task, title: s.title, trigger: s.trigger } : null,
 			});
 			fs.writeFileSync(homePath(`runs/${id}/prompt.md`), prompt);

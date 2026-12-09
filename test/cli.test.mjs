@@ -213,7 +213,8 @@ test("the agent commands read and write a project's files", () => {
 			},
 		},
 	});
-	put("projects/demo/rules.json", { "o/r": { observeOnly: false, locks: null, errors: [] } });
+	const rules = (treeSha) => ({ "o/r": { observeOnly: false, treeSha, locks: null, errors: [] } });
+	put("projects/demo/rules.json", rules("old-tree"));
 	const runAs = (runId, ...args) =>
 		spawnSync(process.execPath, [BIN, ...args], {
 			encoding: "utf8",
@@ -282,16 +283,15 @@ test("the agent commands read and write a project's files", () => {
 	const judgmentFile = path.join(home, "projects/demo/judgment.json");
 	const written = JSON.parse(fs.readFileSync(judgmentFile, "utf8"));
 	const before = written.items["o/r#10"].decision;
-	assert.equal(before.writtenUnder, CARD_RULES);
+	assert.equal(before.writtenUnder, `${CARD_RULES}:old-tree`);
 	assert.ok(!todo().includes("o/r#10:stale-card"));
-	written.items["o/r#10"].decision.writtenUnder = "an-older-rusuban";
-	put("projects/demo/judgment.json", written);
+	put("projects/demo/rules.json", rules("new-tree"));
 	assert.ok(todo().includes("o/r#10:stale-card"));
 	fs.writeFileSync(file, JSON.stringify(issueJ({ decision: card({ q: "Build this one?" }) })));
 	assert.equal(run("judge", file).status, 0);
 	assert.ok(!todo().includes("o/r#10:stale-card"));
 	const after = JSON.parse(fs.readFileSync(judgmentFile, "utf8")).items["o/r#10"].decision;
-	assert.deepEqual([after.id, after.writtenUnder], [before.id, CARD_RULES]);
+	assert.deepEqual([after.id, after.writtenUnder], [before.id, `${CARD_RULES}:new-tree`]);
 	fs.writeFileSync(
 		file,
 		JSON.stringify({
