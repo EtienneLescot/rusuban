@@ -27,7 +27,7 @@ import {
 	runModelOf,
 	write,
 } from "./home.mjs";
-import { desktopQaMachine, lastProbes, releaseRun, waitLease } from "./machines.mjs";
+import { desktopQaMachine, lastProbes, releaseLease, releaseRun, waitLease } from "./machines.mjs";
 import { flatten, pendingAnswers, refusedOf, todoOf } from "./model.mjs";
 import { ruleTreesOf } from "./rules.mjs";
 import { lowOnRoom, prepareWorktree, ROOM, releaseFiles, WSL_WORK, workDirOf } from "./workers.mjs";
@@ -744,13 +744,34 @@ const enqueue = (lock, id) => {
 	if (!q.includes(id)) write(queueName(lock), [...q, id]);
 };
 
-// The instance's workers at work: running, or out of their queue and starting.
-const workersAtWork = () =>
-	listRuns().filter(
-		(r) =>
-			r.kind === "worker" &&
-			(r.state === "running" || (r.state === "queued" && !queued(r.lock).includes(r.id))),
-	).length;
+// A dequeued worker is already starting, even before its runner writes its status.
+const inFlight = (run) =>
+	run.state === "running" || (run.state === "queued" && !queued(run.lock).includes(run.id));
+const DESKTOP_WAIT = "Waits for desktop";
+const DESKTOP_RETRY_MS = 30_000;
+const DESKTOP_DISPATCH_GRACE_MS = 60_000;
+const DESKTOP_PROBE_MAX_AGE_MS = 120_000;
+const oldestFirst = (a, b) =>
+	(a.createdAt ?? "").localeCompare(b.createdAt ?? "") || a.id.localeCompare(b.id);
+
+function desktopWait(next, workers, now = Date.now()) {
+	const machine = next.desktopQa;
+	if (!machine) return null;
+	const wait = `${DESKTOP_WAIT}: ${machine}`;
+	if (Date.parse(next.desktopRetryAt) > now) return wait;
+	for (const worker of workers) {
+		if (worker.id === next.id || worker.desktopQa !== machine) continue;
+		if (inFlight(worker) || (worker.state === "queued" && oldestFirst(worker, next) < 0))
+			return wait;
+	}
+	const probes = lastProbes();
+	// A stale probe cannot keep the worker in its queue. The live lease remains authoritative.
+	if (!(Date.parse(probes?.at) > now - DESKTOP_PROBE_MAX_AGE_MS)) return null;
+	const lease = probes.probes?.find((probe) => probe.name === machine)?.lease;
+	if (!lease || lease.run === next.id || !(Date.parse(lease.expires) > now)) return null;
+	const local = lease.instance === os.hostname() ? readRun(lease.run) : null;
+	return !local || inFlight(local) ? wait : null;
+}
 
 export function startNext(lock) {
 	const q = queued(lock);
@@ -764,15 +785,26 @@ export function startNext(lock) {
 		const config = loadConfig();
 		// Short of room on a disk, a worker waits in its queue, its status saying why; the queues are
 		// tended every 30 s, so it starts once there is room (FR-103).
-		const low = lowOnRoom(config);
-		if (next.step !== low && (low || next.step?.startsWith(ROOM)))
-			write(statusName(next.id), { ...read(statusName(next.id)), step: low });
-		if (low) return;
+		const workers = listRuns().filter((run) => run.kind === "worker");
+		const wait = lowOnRoom(config) ?? desktopWait(next, workers);
+		if (
+			next.step !== wait &&
+			(wait || next.step?.startsWith(ROOM) || next.step?.startsWith(DESKTOP_WAIT))
+		)
+			write(statusName(next.id), { ...read(statusName(next.id)), step: wait });
+		if (wait) return;
 		// A worker past the limit waits in its queue, without a card, for a worker to end (FR-031).
-		if (workersAtWork() >= config.limits.maxWorkers) return;
+		if (workers.filter(inFlight).length >= config.limits.maxWorkers) return;
+		if (next.desktopQa)
+			write(statusName(next.id), {
+				...next,
+				step: null,
+				desktopDispatchedAt: new Date().toISOString(),
+			});
 	}
 	write(queueName(lock), q.slice(1));
 	runner.launch(q[0]);
+	return true;
 }
 
 // As a worker ends or stops, the one that has waited longest starts.
@@ -781,7 +813,8 @@ function startWaitingWorker() {
 	const waiting = listRuns().filter(
 		(r) => r.kind === "worker" && r.state === "queued" && queued(r.lock).includes(r.id),
 	);
-	if (waiting.length) startNext(waiting.at(-1).lock); // listRuns is newest first
+	// A desktop blocked on its lease cannot hold up an eligible worker on another machine.
+	for (const worker of waiting.sort(oldestFirst)) if (startNext(worker.lock)) break;
 }
 
 // Asks for a run: started at once if its group is free and nobody waits, queued otherwise. A worker's
@@ -965,6 +998,15 @@ export function kickQueues(now = Date.now(), { loggedIn = claudeLoggedIn } = {})
 	}
 	const limits = { claude: limitedUntil("claude"), codex: limitedUntil("codex") };
 	for (const r of listRuns()) {
+		// A runner that died during desktop preflight never became running. Restore its queue entry.
+		if (
+			r.desktopQa &&
+			r.state === "queued" &&
+			Date.parse(r.desktopDispatchedAt) <= now - DESKTOP_DISPATCH_GRACE_MS &&
+			!queued(r.lock).includes(r.id) &&
+			!holder(r.lock)
+		)
+			enqueue(r.lock, r.id);
 		if (r.retriedBy) continue;
 		const due = r.state === "limited" && (r.login || Date.parse(r.retryAt) <= now);
 		const lost = r.state === "interrupted" && !r.endedAt; // its end set when it is journaled
@@ -1041,9 +1083,73 @@ function codexWrapper(id) {
 	return file;
 }
 
-// The runner takes the lock, builds the prompt and working folder, and records the agent's result.
+// A desktop worker checks the lease before opening any working folder or starting a session.
+export async function executeRun(
+	id,
+	{
+		config = loadConfig(),
+		command,
+		reserveDesktop = waitLease,
+		releaseDesktop = releaseLease,
+	} = {},
+) {
+	const run = readRun(id);
+	if (!run?.desktopQa || run.state !== "queued") return launchRun(id, { config, command });
+	if (!takeLock(run.lock, id)) {
+		enqueue(run.lock, id);
+		return readRun(id);
+	}
+	const options = { config, command, lockHeld: true };
+	let held;
+	let waiting;
+	try {
+		const provider = run.provider ?? (run.resume ? "claude" : providerOf(config, run.project));
+		if (
+			provider !== "codex" ||
+			!desktopQaMachine(config, run.desktopQa) ||
+			!runModelOf(config, provider)
+		)
+			return await launchRun(id, options);
+
+		held = await reserveDesktop(config, {
+			run: id,
+			project: run.project,
+			machine: run.desktopQa,
+			reason: `Isolated X11 QA for ${run.items[0]}`,
+			pid: process.pid,
+			waitMs: 0,
+		}).catch((error) => ({ state: "error", error }));
+		const current = readRun(id);
+		if (current?.state !== "queued") {
+			if (held.state === "held") {
+				await releaseDesktop(config, run.desktopQa, id).catch(() => {});
+			}
+			return current;
+		}
+		if (held.state === "error") return await launchRun(id, { ...options, setupError: held.error });
+		if (held.state === "held") return await launchRun(id, options);
+		if (held.state !== "queued")
+			return await launchRun(id, { ...options, setupError: new Error("Desktop QA lease denied.") });
+		waiting = {
+			...current,
+			step: `${DESKTOP_WAIT}: ${run.desktopQa}`,
+			desktopRetryAt: new Date(Date.now() + DESKTOP_RETRY_MS).toISOString(),
+		};
+		write(statusName(id), waiting);
+		enqueue(run.lock, id);
+	} catch (error) {
+		if (held?.state === "held") await releaseDesktop(config, run.desktopQa, id).catch(() => {});
+		throw error;
+	} finally {
+		releaseLock(run.lock, id);
+	}
+	startWaitingWorker();
+	return waiting;
+}
+
+// The runner takes the remaining lock, builds the prompt and working folder, and records the result.
 // `command` replaces the selected provider's executable in tests.
-export function executeRun(id, { config = loadConfig(), command } = {}) {
+function launchRun(id, { config, command, lockHeld = false, setupError }) {
 	return new Promise((resolve, reject) => {
 		const s = read(statusName(id), null);
 		if (!s) return reject(new Error(`no run ${id}`));
@@ -1060,7 +1166,7 @@ export function executeRun(id, { config = loadConfig(), command } = {}) {
 			guard: config.machines?.some((m) => m.owner), // a desktop added later guards later runs
 		};
 		const args = provider === "claude" ? permissionArgs(config.permissions, guard) : [];
-		if (!takeLock(s.lock, id)) {
+		if (!lockHeld && !takeLock(s.lock, id)) {
 			enqueue(s.lock, id);
 			return resolve(readRun(id));
 		}
@@ -1108,7 +1214,10 @@ export function executeRun(id, { config = loadConfig(), command } = {}) {
 		let prompt;
 		let pending = null;
 		try {
+			if (setupError) throw setupError;
 			if (!model) throw new Error(NO_MODEL);
+			if (s.desktopQa && (provider !== "codex" || !desktopQaMachine(config, s.desktopQa)))
+				throw new Error("No approved Linux desktop QA machine is available to this Codex worker.");
 			status.modelAsked = model;
 			if (s.kind === "worker") {
 				const slug = slugOf(s);
@@ -1135,8 +1244,6 @@ export function executeRun(id, { config = loadConfig(), command } = {}) {
 			// A run asked for while another worked may find its work done: it ends without a session.
 			const dir = `projects/${s.project}`;
 			const rules = read(`${dir}/rules.json`, {});
-			if (s.desktopQa && (provider !== "codex" || !desktopQaMachine(config, s.desktopQa)))
-				throw new Error("No approved Linux desktop QA machine is available to this Codex worker.");
 			const idle =
 				s.kind === "act"
 					? !(pending.answers.length || pending.asks.length || pending.reports.length)
@@ -1251,17 +1358,6 @@ export function executeRun(id, { config = loadConfig(), command } = {}) {
 		const failed = (error) =>
 			launch.onDone(-1, `Could not start: ${firstLine(error)}`, { denials: [], limit: null });
 		async function startSession() {
-			if (s.desktopQa) {
-				const held = await waitLease(config, {
-					run: id,
-					project: s.project,
-					machine: s.desktopQa,
-					reason: `Isolated X11 QA for ${s.items[0]}`,
-					waitMs: 120_000,
-				});
-				if (held.state !== "held")
-					throw new Error(`${s.desktopQa} is busy or unreachable for desktop QA.`);
-			}
 			launch.env = runEnv(id, s.project, status.workDir);
 			if (provider === "codex") {
 				if (status.workDir)
