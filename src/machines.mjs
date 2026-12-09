@@ -138,7 +138,16 @@ function shScript(m, c) {
 			`mkdir "$L" 2>/dev/null || { [ -d "$L" ] && exit ${REFUSED}; echo "cannot create $L" >&2; exit 1; }`,
 			`printf '%s\\n' ${json} > "$F" || { rm -rf "$L"; exit 1; }`,
 		],
-		renew: [holds, `printf '%s\\n' ${json} > "$F"`],
+		renew: [
+			holds,
+			// The desktop driver reads this file concurrently. Keep the last complete lease on disk
+			// until its renewal has been written successfully.
+			`T=$(mktemp "$L/.renew.XXXXXX")`,
+			`trap 'rm -f "$T"' EXIT`,
+			`printf '%s\\n' ${json} > "$T"`,
+			holds,
+			`mv -f "$T" "$F"`,
+		],
 		clear: [
 			holds,
 			// An old build can leave directories the agent cannot remove. It must still give up the lease.

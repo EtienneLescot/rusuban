@@ -590,6 +590,29 @@ const hasSh = spawnSync("sh", ["-c", "exit 0"]).status === 0;
 test("the sh scripts hold a lease in a real folder", { skip: !hasSh && "no sh here" }, () =>
 	holdInFolder("linux"),
 );
+test("a failed sh renewal leaves the existing lease intact", {
+	skip:
+		(!hasSh || process.platform === "win32" || process.getuid?.() === 0) &&
+		"needs POSIX file permissions",
+}, async () => {
+	const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "rusuban-renew-lease-"));
+	const [machine] = validateMachines([{ name: "here", os: "linux", ssh: null, workspace }]);
+	const lease = { run: "worker-1", project: "demo", since: iso(T0), expires: iso(T0 + MIN) };
+	const lock = path.join(workspace, ".lease");
+	assert.equal((await sshExec(machine, { op: "take", lease })).code, 0);
+	fs.chmodSync(lock, 0o500);
+	try {
+		const renewed = await sshExec(machine, {
+			op: "renew",
+			run: lease.run,
+			lease: { ...lease, expires: iso(T0 + 2 * MIN) },
+		});
+		assert.notEqual(renewed.code, 0);
+		assert.deepEqual(JSON.parse((await sshExec(machine, { op: "read" })).stdout), lease);
+	} finally {
+		fs.chmodSync(lock, 0o700);
+	}
+});
 test("an expired Linux lease is reclaimed when its worktree cannot be removed", {
 	skip:
 		(!hasSh || process.platform === "win32" || process.getuid?.() === 0) &&
