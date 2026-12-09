@@ -155,7 +155,12 @@ const card = {
 function judge(project, slug, prN, issueN) {
 	const live = { prs: GITHUB[slug].prs, issues: GITHUB[slug].issues };
 	const judgment = { items: {} };
-	const at = { repos: [slug], now: NOW, stamp: CARD_RULES };
+	const at = {
+		repos: [slug],
+		now: NOW,
+		stamp: CARD_RULES,
+		ruleTrees: { [slug]: RULES[slug]?.treeSha },
+	};
 	applyJudgment(
 		{
 			n: prN,

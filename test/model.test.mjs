@@ -365,11 +365,11 @@ test("stale-card: a card written under other card rules comes back once, never o
 			writtenUnder,
 		},
 	});
-	const stale = (j, { stamp = "v2", answers = [] } = {}) =>
+	const stale = (j, { stamp = "v2", answers = [], treeSha } = {}) =>
 		todoOf({
 			live: { prs: [pr(1)], issues: [] },
 			judgment: { items: { [`${REPO}#1`]: j } },
-			rules: { [REPO]: RULES },
+			rules: { [REPO]: { ...RULES, treeSha } },
 			answers,
 			stamp,
 		})
@@ -378,9 +378,12 @@ test("stale-card: a card written under other card rules comes back once, never o
 	assert.deepEqual(stale(held("v1")), ["o/r#1"]);
 	assert.deepEqual(stale(held(undefined)), ["o/r#1"], "a card from before the stamps");
 	assert.deepEqual(stale(held("v2")), [], "written under the rules as they are");
+	assert.deepEqual(stale(held("v2:old"), { treeSha: "new" }), ["o/r#1"]);
+	assert.deepEqual(stale(held("v2:new"), { treeSha: "new" }), []);
 	assert.deepEqual(stale(held("v1"), { stamp: null }), [], "nothing to compare with");
 	const answer = { item: "o/r#1", card: "c", option: "x", at: "2026-11-08T00:00:00Z" };
 	assert.deepEqual(stale(held("v1"), { answers: [answer] }), [], "its answer is carried out");
+	assert.deepEqual(stale(held("v2:old"), { treeSha: "new", answers: [answer] }), []);
 });
 
 test("multi-repo: the same number in two repos is two items", () => {

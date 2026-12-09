@@ -348,6 +348,7 @@ test("a prompt is the product prompt, the frame, the rules with their source, th
 });
 
 test("a run builds its prompt when it starts, works in its folder with rusuban on its PATH, and records everything", async () => {
+	write("projects/demo/rules.json", RULES);
 	const { id, state } = request({ items: ["o/r#1"], mission: "Look at #1 first." });
 	assert.deepEqual([state, launched], ["started", [id]]);
 	assert.equal(readRun(id).state, "queued");
@@ -377,6 +378,7 @@ test("a run builds its prompt when it starts, works in its folder with rusuban o
 	assert.match(log, /→ Bash gh pr merge 1/);
 	assert.match(log, /denied: Bash gh pr merge 1/);
 	assert.deepEqual(readRun(id), done);
+	assert.deepEqual(done.ruleTrees, { "o/r": "tree123" });
 	assert.equal(holder("demo.coordinator"), null);
 });
 

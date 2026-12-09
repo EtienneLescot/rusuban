@@ -575,6 +575,11 @@ async function holdInFolder(osName) {
 	assert.equal((await run({ op: "clear", run: "worker-1", project: "demo" })).code, 0);
 	assert.equal(fs.existsSync(made), false);
 	assert.equal(fs.existsSync(`${ws}/.lease`), false);
+	assert.equal((await run({ op: "take", lease: { ...lease, run: "worker-2" } })).code, 0);
+	const next = await run({ ...worktree, run: "worker-2" });
+	assert.equal(next.code, 0, next.stderr);
+	assert.doesNotMatch(git(["worktree", "list", "--porcelain"], `${ws}/demo/r.git`), /worker-1/);
+	assert.equal((await run({ op: "clear", run: "worker-2", project: "demo" })).code, 0);
 	fs.mkdirSync(`${ws}/.lease`); // a take cut short
 	assert.equal((await run({ op: "read" })).stdout.trim(), "?");
 	assert.equal((await run({ op: "clear", run: null })).code, 0);

@@ -65,6 +65,7 @@ import {
 	todoOf,
 } from "../src/model.mjs";
 import { dashboardUrl, messageOf, sendPing } from "../src/pings.mjs";
+import { ruleTreesOf } from "../src/rules.mjs";
 import {
 	inNpxCache,
 	installService,
@@ -224,6 +225,7 @@ function project() {
 		repos: p.repos.map((r) => r.slug),
 		live: () => flatten(read(`${dir}/live.json`, {})),
 		judgment: () => read(`${dir}/judgment.json`, { items: {} }),
+		ruleTrees: () => run?.ruleTrees ?? ruleTreesOf(read(`${dir}/rules.json`, {})),
 		by: process.env.RUSUBAN_RUN ? `agent:${process.env.RUSUBAN_RUN}` : "agent",
 		owner: config.owner.login,
 	};
@@ -629,11 +631,13 @@ const commands = {
 		withLock(p, () => {
 			const judgment = p.judgment();
 			const live = p.live();
+			const ruleTrees = p.ruleTrees();
 			for (const j of list)
 				applyJudgment(j, live, judgment, {
 					repos: p.repos,
 					by: p.by,
 					stamp: CARD_RULES,
+					ruleTrees,
 					owner: p.owner,
 				});
 			write(`${p.dir}/judgment.json`, judgment);

@@ -693,7 +693,11 @@ function triggerRuns(p, { live, judgment, rules, answers }, deps) {
 			"judge",
 			hash(
 				todo
-					.map((x) => `${x.item}:${x.reason}:${x.head ?? ""}`)
+					.map((x) =>
+						[x.item, x.reason, x.head ?? "", x.rulesVersion ?? x.revisitAt]
+							.filter((part) => part != null)
+							.join(":"),
+					)
 					.sort()
 					.join(),
 			),

@@ -24,6 +24,11 @@ it.
   to reach it and your worktree there. Your Bash stops at 2 minutes: run a long wait in the
   background and read its output. Work in that worktree only, then `rusuban release <machine>`; your
   leases also end with your run. A person's desktop waits for their yes, and a no is final.
+- A machine probe checks SSH. Before graphical QA, check that the authorized account has an
+  interactive session and that the project's computer-use tool can see and control the actual app.
+  Record the platforms, tested head, results and any checks skipped. Report unavailable machines,
+  sessions, tools and permissions as blocked checks. Use `rusuban evidence <item> todo` for incomplete
+  proof, `fail` for a failed check and `ok` only when all required checks have passed.
 
 ## Your final answer
 

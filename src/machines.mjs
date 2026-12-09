@@ -141,7 +141,7 @@ function shScript(m, c) {
 		worktree: [
 			...(mirror ?? []),
 			`T=${shAt(m.workspace, `${c.project}/${c.run}`)}`,
-			`git -C "$M" worktree prune`,
+			`git -C "$M" worktree prune --expire=now`,
 			`[ -d "$T" ] || git -C "$M" worktree add --detach --quiet "$T"`,
 			`echo "$T"`,
 		],
@@ -186,7 +186,7 @@ function psScript(m, c) {
 		worktree: [
 			...(mirror ?? []),
 			worktree,
-			"git -C $M worktree prune",
+			"git -C $M worktree prune --expire=now",
 			"if (-not (Test-Path -LiteralPath $T)) { git -C $M worktree add --detach --quiet $T; if ($LASTEXITCODE) { exit 1 } }",
 			"$T",
 		],
