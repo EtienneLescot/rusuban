@@ -149,6 +149,8 @@ function shScript(m, c) {
 			// until its renewal has been written successfully.
 			`T=$(mktemp "$L/.renew.XXXXXX")`,
 			`trap 'rm -f "$T"' EXIT`,
+			// Keep the permissions that let the graphical session read the original lease.
+			`cp -p "$F" "$T"`,
 			`printf '%s\\n' ${json} > "$T"`,
 			holds,
 			`mv -f "$T" "$F"`,
