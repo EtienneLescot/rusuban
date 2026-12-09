@@ -19,8 +19,12 @@ const tool = (name, description, properties = {}, required = []) => ({
 	inputSchema: { type: "object", properties, required, additionalProperties: false },
 });
 const tools = [
-	tool("doctor", "Check the isolated X11 driver."),
-	tool("list_windows", "List windows in the isolated X11 display."),
+	tool("doctor", "Check the dedicated desktop driver."),
+	tool(
+		"launch_openscreen",
+		"Start the installed signed OpenScreen in the dedicated macOS desktop with the legacy source picker.",
+	),
+	tool("list_windows", "List windows in the dedicated test desktop."),
 	tool("activate_window", "Focus the test window by ID.", window, ["window_id"]),
 	tool(
 		"screenshot",
@@ -33,13 +37,13 @@ const tools = [
 	),
 	tool(
 		"click",
-		"Click at X11 screen coordinates.",
+		"Click at desktop screen coordinates.",
 		{ ...point, button: string, click_count: integer },
 		["x", "y"],
 	),
 	tool(
 		"drag",
-		"Drag between X11 screen coordinates.",
+		"Drag between desktop screen coordinates.",
 		{
 			start_x: integer,
 			start_y: integer,
@@ -50,7 +54,7 @@ const tools = [
 	),
 	tool(
 		"scroll",
-		"Scroll at X11 screen coordinates.",
+		"Scroll at desktop screen coordinates.",
 		{ ...point, direction: string, pages: number },
 		["direction"],
 	),
@@ -90,7 +94,7 @@ async function currentLease(run, machineName, { config, status, probe, now, aliv
 		worker.pid <= 0 ||
 		!alive(worker.pid)
 	)
-		throw new Error("This run has no authorized Linux desktop QA machine.");
+		throw new Error("This run has no authorized desktop QA machine.");
 	const { lease } = await probe(machine);
 	const expires = Date.parse(lease?.expires);
 	if (
@@ -167,12 +171,19 @@ export async function serveDesktopQa(
 						capabilities: { tools: {} },
 					},
 				});
-			} else if (method === "tools/list") send({ id, result: { tools } });
-			else if (method === "ping") send({ id, result: {} });
+			} else if (method === "tools/list") {
+				const machine = desktopQaMachine(config(), machineName);
+				const visible = tools.filter(
+					(entry) => entry.name !== "launch_openscreen" || machine?.os === "macos",
+				);
+				send({ id, result: { tools: visible } });
+			} else if (method === "ping") send({ id, result: {} });
 			else if (method === "tools/call") {
 				try {
 					const args = toolArgs(params);
 					let lease = await currentLease(run, machineName, deps);
+					if (args.name === "launch_openscreen" && lease.machine.os !== "macos")
+						throw new Error("The installed OpenScreen launcher is available on macOS only.");
 					if (client && since !== lease.since) {
 						await client.close();
 						client = undefined;

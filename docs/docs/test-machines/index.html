@@ -123,16 +123,38 @@ dashboard shows: online or offline, free or leased, and by which run.</p>
 <p>For graphical QA, provide an interactive test session for the authorized account and configure the
 project&#39;s computer-use tools for that session. An online SSH probe checks reachability. Verify that
 the test tool can see the actual app and send input before recording desktop evidence.</p>
-<h3 id="isolated-linux-desktop-pilot">Isolated Linux desktop pilot</h3>
+<h3 id="dedicated-graphical-sessions">Dedicated graphical sessions</h3>
 <p>A Codex worker started with <code>rusuban worker start &lt;name&gt; &lt;item&gt; &lt;mission.md&gt; --desktop-qa &lt;machine&gt;</code>
-can use an isolated Linux X11 test display. Enroll the dedicated SSH machine with the <code>desktop-qa</code>
-capability after provisioning an owner-approved launcher at <code>&lt;workspace&gt;/desktop-qa/start-mcp.sh</code>.
-The launcher accepts the run ID, validates its lease, provides the desktop driver over stdio, and
-cleans up the test session when it exits. No server listens on the network.</p>
-<p>Rusuban acquires the named machine before starting the worker&#39;s Codex session. The desktop tools
-check its current lease. Screenshots and coordinate input work on the Vivo&#39;s isolated Xvfb display.
-Window discovery and focus require window-manager support. Record the virtual display in
-the test results. Physical displays, Wayland and hardware acceleration need their own tests.</p>
+can use the desktop tools on an enrolled SSH machine with a dedicated account. After validating the
+driver in its session, enable the capability with <code>rusuban machine desktop-qa &lt;machine&gt; on</code>. Use
+<code>off</code> to revoke it. An owner&#39;s desktop and the local host cannot be enabled through this command.</p>
+<p>The launcher accepts the worker ID and connects the scoped desktop driver over stdio. The driver
+must verify the machine lease and the target session before providing screenshots or input.
+Rusuban also checks the worker&#39;s lease before each tool call. Use a private, account-local connection
+between the launcher and the GUI process.</p>
+<ul>
+<li><strong>Linux X11</strong>. Provision the approved launcher at <code>&lt;workspace&gt;/desktop-qa/start-mcp.sh</code>. On the
+Vivo, its Xvfb display provides screenshots and coordinate input. Window discovery and focus
+require a window manager. Report the virtual display in the results. Physical Wayland, hardware
+displays and hardware acceleration require a corresponding test session.</li>
+<li><strong>macOS</strong>. Install <a href="https://github.com/EtienneLescot/rusuban/tree/main/docs/machines/macos-desktop-qa/">the macOS driver</a> over SSH as the standard <code>rusuban</code> account
+using <code>sh install.sh</code>. An administrator arranges a dedicated graphical login. Sign into that
+account at the graphical console and open <strong>Rusuban Desktop QA</strong> in its Applications folder.
+Allow Screen &amp; System Audio Recording and Accessibility for that app, then start a small
+worker to verify screenshot and input under a lease. The launch agent uses a private Unix socket
+in <code>~/rusuban/desktop-qa</code> and refuses calls when another account owns the console. On a
+Mac dedicated to QA, an administrator can use an existing Aqua account for the driver and
+keep the SSH worker account separate. Pin that console account in the app bundle, and give
+only the worker account access to the private socket. The driver needs read access to the lease.
+On OpenScreen, the macOS driver can launch the verified installed app with
+<code>OPENSCREEN_MAC_SOURCE_PICKER=legacy</code>. The app and the driver keep their own macOS grants.
+Tests of Apple&#39;s picker still use the corresponding native checklist.</li>
+<li><strong>Windows</strong>. Enroll a dedicated guest with its own standard account using
+<code>setup-windows.ps1</code>, then use <a href="/machines/windows-desktop-qa/install.ps1">the guest installer</a>.
+It starts the driver at logon in the guest&#39;s interactive test session. Its private named pipe
+connects the driver to <code>&lt;workspace&gt;/desktop-qa/start-mcp.ps1</code> from the account&#39;s SSH session.
+Keep the guest console unlocked for the test. Validate the driver before enabling the capability.</li>
+</ul>
 <h2 id="your-own-desktop">Your own desktop</h2>
 <p>Add it with <code>--owner &lt;your GitHub login&gt;</code>.</p>
 <ul>

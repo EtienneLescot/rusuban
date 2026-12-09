@@ -1217,7 +1217,7 @@ function launchRun(id, { config, command, lockHeld = false, setupError }) {
 			if (setupError) throw setupError;
 			if (!model) throw new Error(NO_MODEL);
 			if (s.desktopQa && (provider !== "codex" || !desktopQaMachine(config, s.desktopQa)))
-				throw new Error("No approved Linux desktop QA machine is available to this Codex worker.");
+				throw new Error("No approved desktop QA machine is available to this Codex worker.");
 			status.modelAsked = model;
 			if (s.kind === "worker") {
 				const slug = slugOf(s);

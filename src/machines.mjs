@@ -83,15 +83,20 @@ export function validateMachines(raw) {
 	return machines;
 }
 
-// The pilot exposes only an isolated display on a dedicated Linux account over SSH.
+// Desktop controls are opt-in and only reach enrolled, dedicated accounts over SSH.
 export const desktopQaMachine = (config, name) =>
 	config.machines?.find(
 		(m) =>
-			m.name === name && m.os === "linux" && m.ssh && !m.owner && m.caps?.includes("desktop-qa"),
+			m.name === name && OSES.includes(m.os) && m.ssh && !m.owner && m.caps?.includes("desktop-qa"),
 	);
 
 export function desktopQaCommand(machine, run) {
 	if (!RUN.test(run)) throw new Error("Invalid desktop QA run ID.");
+	if (machine.os === "windows") {
+		const start = psAt(machine.workspace, "desktop-qa/start-mcp.ps1");
+		const { cmd, args } = sshArgs(machine, `& ${start} ${psq(run)}; exit $LASTEXITCODE`);
+		return [cmd, "-T", ...args];
+	}
 	const start = shAt(machine.workspace, "desktop-qa/start-mcp.sh");
 	const options = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-l", machine.agentUser];
 	return ["ssh", "-T", ...options, "--", machine.ssh, `exec ${start} ${shq(run)}`];
