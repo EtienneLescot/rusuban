@@ -1,4 +1,4 @@
-// Agents are headless Claude Code sessions (research R2, R3). Every run carries the built-in deny
+// Agents are headless Claude Code or Codex sessions. Every run carries the built-in deny
 // rules, whatever the host's permission profile: agents never merge, never push to a default branch
 // and never edit the instance's state. The server is the only merger. Every run goes through
 // requestRun and executeRun (FR-030).
@@ -12,6 +12,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { runCodex } from "./codex.mjs";
+import { desktopQaServer } from "./desktop-qa.mjs";
 import {
 	append,
 	homeDir,
@@ -19,11 +21,13 @@ import {
 	journal,
 	loadConfig,
 	MODEL,
+	providerOf,
 	read,
 	readJsonl,
+	runModelOf,
 	write,
 } from "./home.mjs";
-import { lastProbes, releaseRun } from "./machines.mjs";
+import { desktopQaMachine, lastProbes, releaseLease, releaseRun, waitLease } from "./machines.mjs";
 import { flatten, pendingAnswers, refusedOf, todoOf } from "./model.mjs";
 import { ruleTreesOf } from "./rules.mjs";
 import { lowOnRoom, prepareWorktree, ROOM, releaseFiles, WSL_WORK, workDirOf } from "./workers.mjs";
@@ -66,6 +70,9 @@ export const OWNER_COMMANDS = [
 	"task",
 	"start",
 	"permissions",
+	"provider",
+	"model",
+	"codex",
 	"machine",
 	"channel",
 	"remote",
@@ -104,8 +111,9 @@ export function builtInDeny({
 		// The owner's settings (FR-095): no agent adds a project, turns its bypass on, starts a task or
 		// reaches Rusuban's own MCP server.
 		...OWNER_COMMANDS.map((c) => `Bash(rusuban ${c}*)`),
+		"Bash(rusuban _codex-*)",
 		"mcp__rusuban",
-		...STATE.map((name) => editRule(path.join(home, name), !name.endsWith(".json"))),
+		...STATE.map((name) => editRule(path.join(home, name), !name.includes("."))),
 		// The shell reaches neither the dashboard's API, on this machine or through the tailnet, nor
 		// the owner's files: a speed bump under the bypass profile, not a barrier (docs/security.md).
 		...(port ? [`Bash(*:${port}*)`] : []),
@@ -432,6 +440,7 @@ export function assemblePrompt({
 	run,
 	pending = null,
 	task = null,
+	desktopQa = null,
 	rules = read(`projects/${project}/rules.json`, {}),
 }) {
 	const p = config.projects.find((x) => x.id === project);
@@ -454,6 +463,10 @@ export function assemblePrompt({
 			"# Project rules\n\nNo repo of this project has rules yet: do nothing autonomous. Only the owner's own requests and answers in the context are yours to carry out.",
 		);
 	parts.push(contextOf({ p, kind, run, config, pending, task }));
+	if (desktopQa)
+		parts.push(
+			`# Desktop QA\n\nRusuban reserves ${desktopQa} for this run before the session starts. Use the rusuban_desktop_qa tools on its isolated Linux X11 display. Report results separately from physical Wayland and GPU checks.`,
+		);
 	if (mission.trim())
 		parts.push(`# Your ${kind === "task" ? "task" : "mission"}\n\n${mission.trim()}`);
 	return `${parts.join("\n\n---\n\n")}\n`;
@@ -629,16 +642,16 @@ const SAFE = /^[\w.-]+$/;
 const statusName = (id) => `runs/${id}/status.json`;
 const lockName = (lock) => `runs/locks/${lock}.json`;
 const queueName = (lock) => `runs/locks/${lock}.queue.json`;
-// The account's usage limit: every queue holds until it resets. A logged-out Claude Code holds them
-// until it is logged in again (`login`), which kickQueues finds out.
+// Each provider has its own usage hold. A logged-out Claude Code holds its queues until sign-in.
 const LIMIT = "runs/limit.json";
-const limitedUntil = () => {
-	const hold = read(LIMIT, {});
-	return hold.login ? Number.POSITIVE_INFINITY : Date.parse(hold.until ?? 0) || 0;
+const limitFile = (provider) => (provider === "codex" ? "runs/limit.codex.json" : LIMIT);
+const limitedUntil = (provider) => {
+	const hold = read(limitFile(provider), {});
+	return hold.login ? Number.POSITIVE_INFINITY : Date.parse(hold.until ?? "") || 0;
 };
 const BACKOFF_MIN = [5, 15, 60];
-// Thrown past the prompt assembly by a reply, whose prompt is the person's own text.
-const REPLY = Symbol("reply");
+// Replies and read-only tests use the exact prompt supplied by their caller.
+const DIRECT_PROMPT = Symbol("direct prompt");
 
 export const newRunId = (kind) =>
 	`${kind}-${new Date().toISOString().replace(/\D/g, "").slice(0, 14)}-${crypto.randomBytes(2).toString("hex")}`;
@@ -731,31 +744,67 @@ const enqueue = (lock, id) => {
 	if (!q.includes(id)) write(queueName(lock), [...q, id]);
 };
 
-// The instance's workers at work: running, or out of their queue and starting.
-const workersAtWork = () =>
-	listRuns().filter(
-		(r) =>
-			r.kind === "worker" &&
-			(r.state === "running" || (r.state === "queued" && !queued(r.lock).includes(r.id))),
-	).length;
+// A dequeued worker is already starting, even before its runner writes its status.
+const inFlight = (run) =>
+	run.state === "running" || (run.state === "queued" && !queued(run.lock).includes(run.id));
+const DESKTOP_WAIT = "Waits for desktop";
+const DESKTOP_RETRY_MS = 30_000;
+const DESKTOP_DISPATCH_GRACE_MS = 60_000;
+const DESKTOP_PROBE_MAX_AGE_MS = 120_000;
+const oldestFirst = (a, b) =>
+	(a.createdAt ?? "").localeCompare(b.createdAt ?? "") || a.id.localeCompare(b.id);
+
+function desktopWait(next, workers, now = Date.now()) {
+	const machine = next.desktopQa;
+	if (!machine) return null;
+	const wait = `${DESKTOP_WAIT}: ${machine}`;
+	if (Date.parse(next.desktopRetryAt) > now) return wait;
+	for (const worker of workers) {
+		if (worker.id === next.id || worker.desktopQa !== machine) continue;
+		if (inFlight(worker) || (worker.state === "queued" && oldestFirst(worker, next) < 0))
+			return wait;
+	}
+	const probes = lastProbes();
+	// A stale probe cannot keep the worker in its queue. The live lease remains authoritative.
+	if (!(Date.parse(probes?.at) > now - DESKTOP_PROBE_MAX_AGE_MS)) return null;
+	const lease = probes.probes?.find((probe) => probe.name === machine)?.lease;
+	if (!lease || lease.run === next.id || !(Date.parse(lease.expires) > now)) return null;
+	const local = lease.instance === os.hostname() ? readRun(lease.run) : null;
+	return !local || inFlight(local) ? wait : null;
+}
 
 export function startNext(lock) {
 	const q = queued(lock);
-	if (!q.length || holder(lock) || limitedUntil() > Date.now()) return;
+	if (!q.length || holder(lock)) return;
 	const next = readRun(q[0]);
+	const provider =
+		next?.provider ??
+		(next?.resume ? "claude" : providerOf(read("config.json", {}), next?.project));
+	if (limitedUntil(provider) > Date.now()) return;
 	if (next?.kind === "worker") {
 		const config = loadConfig();
 		// Short of room on a disk, a worker waits in its queue, its status saying why; the queues are
 		// tended every 30 s, so it starts once there is room (FR-103).
-		const low = lowOnRoom(config);
-		if (next.step !== low && (low || next.step?.startsWith(ROOM)))
-			write(statusName(next.id), { ...read(statusName(next.id)), step: low });
-		if (low) return;
+		const workers = listRuns().filter((run) => run.kind === "worker");
+		const wait = lowOnRoom(config) ?? desktopWait(next, workers);
+		if (
+			next.step !== wait &&
+			(wait || next.step?.startsWith(ROOM) || next.step?.startsWith(DESKTOP_WAIT))
+		)
+			write(statusName(next.id), { ...read(statusName(next.id)), step: wait });
+		if (wait) return;
 		// A worker past the limit waits in its queue, without a card, for a worker to end (FR-031).
-		if (workersAtWork() >= config.limits.maxWorkers) return;
+		if (workers.filter(inFlight).length >= config.limits.maxWorkers) return;
+		if (next.desktopQa)
+			write(statusName(next.id), {
+				...next,
+				step: null,
+				desktopDispatchedAt: new Date().toISOString(),
+			});
 	}
 	write(queueName(lock), q.slice(1));
 	runner.launch(q[0]);
+	return true;
 }
 
 // As a worker ends or stops, the one that has waited longest starts.
@@ -764,7 +813,8 @@ function startWaitingWorker() {
 	const waiting = listRuns().filter(
 		(r) => r.kind === "worker" && r.state === "queued" && queued(r.lock).includes(r.id),
 	);
-	if (waiting.length) startNext(waiting.at(-1).lock); // listRuns is newest first
+	// A desktop blocked on its lease cannot hold up an eligible worker on another machine.
+	for (const worker of waiting.sort(oldestFirst)) if (startNext(worker.lock)) break;
 }
 
 // Asks for a run: started at once if its group is free and nobody waits, queued otherwise. A worker's
@@ -783,8 +833,15 @@ export function requestRun({
 	task = null,
 	resume = null,
 	fork = false,
+	provider = null,
+	readOnly = false,
+	desktopQa = null,
 }) {
+	if (desktopQa && (kind !== "worker" || readOnly))
+		throw new Error("Desktop QA is for workers only.");
 	if (!PARTS[kind]) throw new Error(`a run is ${Object.keys(PARTS).join(", ")}`);
+	if (readOnly && (provider !== "codex" || !["task", "reply"].includes(kind) || task))
+		throw new Error("Read-only runs are standalone Codex tasks and their replies.");
 	if (![project, lock].every((s) => SAFE.test(s ?? "")))
 		throw new Error("project and lock are letters, digits, dots, dashes");
 	if (cwd && !fs.existsSync(cwd)) throw new Error(`the run's folder does not exist: ${cwd}`);
@@ -806,6 +863,9 @@ export function requestRun({
 		attempt,
 		retryOf,
 		task,
+		...(provider && { provider }),
+		...(readOnly && { readOnly: true }),
+		...(desktopQa && { desktopQa }),
 		...(resume ? { resume, forkOf: fork ? resume : null } : {}),
 		state: "queued",
 		createdAt: new Date().toISOString(),
@@ -919,28 +979,39 @@ function askAgain(r) {
 		task: r.task ?? null,
 		resume: r.resume ?? null,
 		fork: !!r.forkOf,
+		provider: r.provider ?? null,
+		readOnly: r.readOnly ?? false,
+		desktopQa: r.desktopQa ?? null,
 	});
 }
 
-// Every cycle of the daemon: once the usage limit resets, or Claude Code is logged in again, a run
-// it stopped is asked again; a run whose runner died (a crash, a reboot) is journaled with why, once,
-// and gives its work back to the queue, twice at most; then every queue whose holder died starts its
-// next run.
+// Once a provider is available again, its queue resumes. An interrupted run is journaled and
+// retried at most twice. Then each free lock group starts its next run.
 export function kickQueues(now = Date.now(), { loggedIn = claudeLoggedIn } = {}) {
 	const hold = read(LIMIT, {});
 	if (hold.login) {
 		// `claude auth status` says when it is logged in again. When it does not answer, or said so
 		// and a run failed all the same (an API key it takes for a login), a run tries at the hold's time.
 		const back = hold.distrust ? null : loggedIn();
-		if (back === false || (back !== true && Date.parse(hold.until) > now)) return;
-		write(LIMIT, { lifted: new Date(now).toISOString() });
+		if (back !== false && (back === true || !(Date.parse(hold.until) > now)))
+			write(LIMIT, { lifted: new Date(now).toISOString() });
 	}
-	if (limitedUntil() > now) return;
+	const limits = { claude: limitedUntil("claude"), codex: limitedUntil("codex") };
 	for (const r of listRuns()) {
+		// A runner that died during desktop preflight never became running. Restore its queue entry.
+		if (
+			r.desktopQa &&
+			r.state === "queued" &&
+			Date.parse(r.desktopDispatchedAt) <= now - DESKTOP_DISPATCH_GRACE_MS &&
+			!queued(r.lock).includes(r.id) &&
+			!holder(r.lock)
+		)
+			enqueue(r.lock, r.id);
 		if (r.retriedBy) continue;
 		const due = r.state === "limited" && (r.login || Date.parse(r.retryAt) <= now);
 		const lost = r.state === "interrupted" && !r.endedAt; // its end set when it is journaled
 		if (!due && !lost) continue;
+		if (limits[r.provider ?? "claude"] > now) continue;
 		if (lost) releaseFiles(r).catch(() => {});
 		const again = due || (r.attempt ?? 1) < 3 ? askAgain(r) : null;
 		const settled = { ...r, ...(again && { retriedBy: again.id }) };
@@ -1000,29 +1071,109 @@ function runEnv(id, project, workDir) {
 	return env;
 }
 
-// The runner: takes the run's lock group, builds its prompt and folder, runs claude, writes the run's
-// status. Resolves with the final status. `command` replaces the claude executable in tests.
-export function executeRun(id, { config = loadConfig(), command } = {}) {
+function codexWrapper(id) {
+	const dir = homePath(`runs/${id}`);
+	const file = path.join(dir, process.platform === "win32" ? "codex-guarded.cmd" : "codex-guarded");
+	const quote = (arg) => `'${arg.replace(/'/g, "'\\''")}'`;
+	const script =
+		process.platform === "win32"
+			? `@"${process.execPath}" "${BIN}" _codex-app-server %*\r\n`
+			: `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(BIN)} _codex-app-server "$@"\n`;
+	fs.writeFileSync(file, script, { mode: 0o755 });
+	return file;
+}
+
+// A desktop worker checks the lease before opening any working folder or starting a session.
+export async function executeRun(
+	id,
+	{
+		config = loadConfig(),
+		command,
+		reserveDesktop = waitLease,
+		releaseDesktop = releaseLease,
+	} = {},
+) {
+	const run = readRun(id);
+	if (!run?.desktopQa || run.state !== "queued") return launchRun(id, { config, command });
+	if (!takeLock(run.lock, id)) {
+		enqueue(run.lock, id);
+		return readRun(id);
+	}
+	const options = { config, command, lockHeld: true };
+	let held;
+	let waiting;
+	try {
+		const provider = run.provider ?? (run.resume ? "claude" : providerOf(config, run.project));
+		if (
+			provider !== "codex" ||
+			!desktopQaMachine(config, run.desktopQa) ||
+			!runModelOf(config, provider)
+		)
+			return await launchRun(id, options);
+
+		held = await reserveDesktop(config, {
+			run: id,
+			project: run.project,
+			machine: run.desktopQa,
+			reason: `Isolated X11 QA for ${run.items[0]}`,
+			pid: process.pid,
+			waitMs: 0,
+		}).catch((error) => ({ state: "error", error }));
+		const current = readRun(id);
+		if (current?.state !== "queued") {
+			if (held.state === "held") {
+				await releaseDesktop(config, run.desktopQa, id).catch(() => {});
+			}
+			return current;
+		}
+		if (held.state === "error") return await launchRun(id, { ...options, setupError: held.error });
+		if (held.state === "held") return await launchRun(id, options);
+		if (held.state !== "queued")
+			return await launchRun(id, { ...options, setupError: new Error("Desktop QA lease denied.") });
+		waiting = {
+			...current,
+			step: `${DESKTOP_WAIT}: ${run.desktopQa}`,
+			desktopRetryAt: new Date(Date.now() + DESKTOP_RETRY_MS).toISOString(),
+		};
+		write(statusName(id), waiting);
+		enqueue(run.lock, id);
+	} catch (error) {
+		if (held?.state === "held") await releaseDesktop(config, run.desktopQa, id).catch(() => {});
+		throw error;
+	} finally {
+		releaseLock(run.lock, id);
+	}
+	startWaitingWorker();
+	return waiting;
+}
+
+// The runner takes the remaining lock, builds the prompt and working folder, and records the result.
+// `command` replaces the selected provider's executable in tests.
+function launchRun(id, { config, command, lockHeld = false, setupError }) {
 	return new Promise((resolve, reject) => {
 		const s = read(statusName(id), null);
 		if (!s) return reject(new Error(`no run ${id}`));
 		if (s.state !== "queued") return resolve(s);
 		// Arguments first: a bad permission profile fails here, before the run holds its lock group.
 		const live = read(`projects/${s.project}/live.json`, {});
-		const args = permissionArgs(config.permissions, {
+		const provider = s.provider ?? (s.resume ? "claude" : providerOf(config, s.project));
+		const model = runModelOf(config, provider);
+		const guard = {
 			home: homeDir(),
 			defaultBranches: Object.values(live.repos ?? {}).map((r) => r.defaultBranch),
 			port: config.port,
 			pushHook: pushHookWorks(),
 			guard: config.machines?.some((m) => m.owner), // a desktop added later guards later runs
-		});
-		if (!takeLock(s.lock, id)) {
+		};
+		const args = provider === "claude" ? permissionArgs(config.permissions, guard) : [];
+		if (!lockHeld && !takeLock(s.lock, id)) {
 			enqueue(s.lock, id);
 			return resolve(readRun(id));
 		}
 		const startedAt = new Date().toISOString();
 		const status = {
 			...s,
+			provider,
 			state: "running",
 			step: null, // what it waited for, if anything
 			startedAt,
@@ -1063,8 +1214,11 @@ export function executeRun(id, { config = loadConfig(), command } = {}) {
 		let prompt;
 		let pending = null;
 		try {
-			if (!config.model) throw new Error(NO_MODEL);
-			status.modelAsked = config.model;
+			if (setupError) throw setupError;
+			if (!model) throw new Error(NO_MODEL);
+			if (s.desktopQa && (provider !== "codex" || !desktopQaMachine(config, s.desktopQa)))
+				throw new Error("No approved Linux desktop QA machine is available to this Codex worker.");
+			status.modelAsked = model;
 			if (s.kind === "worker") {
 				const slug = slugOf(s);
 				status.worktree = prepareWorktree({
@@ -1079,12 +1233,12 @@ export function executeRun(id, { config = loadConfig(), command } = {}) {
 				fs.mkdirSync(status.workDir, { recursive: true });
 				if (process.platform === "win32") status.wslWork = `${WSL_WORK}/${id}`;
 			}
-			status.cwd ??= scratchOf(s.project);
+			status.cwd ??= s.readOnly ? homePath(`runs/${id}/scratch`) : scratchOf(s.project);
 			fs.mkdirSync(status.cwd, { recursive: true });
-			if (s.kind === "reply") {
+			if (s.kind === "reply" || s.readOnly) {
 				prompt = fs.readFileSync(homePath(`runs/${id}/mission.md`), "utf8");
 				fs.writeFileSync(homePath(`runs/${id}/prompt.md`), prompt);
-				throw REPLY;
+				throw DIRECT_PROMPT;
 			}
 			if (s.kind === "act") pending = pendingOf(s.project);
 			// A run asked for while another worked may find its work done: it ends without a session.
@@ -1114,6 +1268,7 @@ export function executeRun(id, { config = loadConfig(), command } = {}) {
 				kind: s.kind,
 				project: s.project,
 				mission: fs.readFileSync(homePath(`runs/${id}/mission.md`), "utf8"),
+				desktopQa: s.desktopQa,
 				config,
 				run: id,
 				pending,
@@ -1122,7 +1277,7 @@ export function executeRun(id, { config = loadConfig(), command } = {}) {
 			});
 			fs.writeFileSync(homePath(`runs/${id}/prompt.md`), prompt);
 		} catch (e) {
-			if (e !== REPLY)
+			if (e !== DIRECT_PROMPT)
 				return end({ state: "failed", exitCode: -1, summary: `Could not start: ${firstLine(e)}` });
 		}
 		write(statusName(id), status);
@@ -1131,20 +1286,13 @@ export function executeRun(id, { config = loadConfig(), command } = {}) {
 			flushTimer = null;
 			if (status.state === "running") write(statusName(id), status);
 		};
-		runClaude({
+		const launch = {
 			prompt,
 			cwd: status.cwd,
 			logFile: homePath(`runs/${id}/${status.log}`),
-			model: config.model,
-			// A reply resumes its session, in place, or as a fork that leaves the original as it was.
-			args: [
-				...args,
-				...(status.workDir ? ["--add-dir", status.workDir] : []),
-				...(s.resume ? ["--resume", s.resume, ...(s.forkOf ? ["--fork-session"] : [])] : []),
-			],
+			model,
 			command,
 			maxMinutes: config.limits?.maxRunMinutes,
-			env: runEnv(id, s.project, status.workDir),
 			onSession: (session, model) => {
 				status.session = session;
 				status.model = model;
@@ -1189,9 +1337,9 @@ export function executeRun(id, { config = loadConfig(), command } = {}) {
 					});
 				}
 				if (limit) {
-					// The account is limited: this run is asked again at the reset, and every queue holds.
+					// The provider's queue holds while its account is limited.
 					const retryAt = limit.resetAt ?? new Date(Date.now() + wait * 60000).toISOString();
-					write(LIMIT, { until: retryAt, run: id });
+					write(limitFile(provider), { until: retryAt, run: id });
 					return end({ state: "limited", retryAt, exitCode: code, summary, denials });
 				}
 				const state = code === 0 ? "done" : "failed";
@@ -1206,6 +1354,52 @@ export function executeRun(id, { config = loadConfig(), command } = {}) {
 				}
 				end({ state, exitCode: code, summary, denials });
 			},
-		});
+		};
+		const failed = (error) =>
+			launch.onDone(-1, `Could not start: ${firstLine(error)}`, { denials: [], limit: null });
+		async function startSession() {
+			launch.env = runEnv(id, s.project, status.workDir);
+			if (provider === "codex") {
+				if (status.workDir)
+					Object.assign(launch.env, {
+						TMP: status.workDir,
+						TEMP: status.workDir,
+						TMPDIR: status.workDir,
+					});
+				runCodex({
+					...launch,
+					resume: s.resume,
+					forkOf: s.forkOf,
+					workDir: status.workDir,
+					wrapper: codexWrapper(id),
+					mcpServers: s.desktopQa ? [desktopQaServer(id, s.desktopQa)] : [],
+					policy: {
+						mode: s.readOnly ? "read-only" : config.permissions.mode,
+						allow: [
+							...(config.permissions.allow ?? []),
+							...(s.desktopQa ? ["mcp__rusuban_desktop_qa__*"] : []),
+						],
+						deny: [...builtInDeny(guard), ...(config.permissions.deny ?? [])],
+					},
+				}).then(
+					({ code, summary, denials, limited }) =>
+						launch.onDone(code, summary, {
+							denials,
+							limit: limited ? (usageLimitOf(summary) ?? { resetAt: null }) : null,
+						}),
+					failed,
+				);
+			} else {
+				runClaude({
+					...launch,
+					args: [
+						...args,
+						...(status.workDir ? ["--add-dir", status.workDir] : []),
+						...(s.resume ? ["--resume", s.resume, ...(s.forkOf ? ["--fork-session"] : [])] : []),
+					],
+				});
+			}
+		}
+		void startSession().catch(failed);
 	});
 }

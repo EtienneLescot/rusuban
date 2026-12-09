@@ -1,4 +1,5 @@
-// The conversations hub (US4, research R6): every Claude Code session held in a project's folders,
+// The conversations hub: Claude Code transcripts and Codex sessions via ACP.
+// Claude Code sessions in a project's folders are
 // read from Claude Code's own transcripts, `<claude>/projects/<slug>/<session>.jsonl`. The slug only
 // says where to look: a session belongs to a project by its `cwd` or `relocatedCwd`, never by its
 // folder, because sibling folders share a slug (`repo-site` and `repo/site`). Each file is read on
@@ -9,12 +10,15 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { listRuns, NO_MODEL, readRun, requestRun } from "./agents.mjs";
-import { MODEL, read, readShared, write } from "./home.mjs";
+import { codexCliCommand } from "./acp.mjs";
+import { listRuns, NO_MODEL, readRun, requestRun, scratchOf } from "./agents.mjs";
+import { codexModel } from "./codex.mjs";
+import { conversationId, scanCodex } from "./codex-history.mjs";
+import { MODEL, providerOf, read, readShared, runModelOf, write } from "./home.mjs";
 import { flatten, keyOf } from "./model.mjs";
 
 const INDEX = "hub/index.json";
-const VERSION = 2; // an index of another version is read again from scratch
+const VERSION = 2; // adding a provider leaves an existing Claude index readable
 const LIVE_MS = 120_000; // a transcript written in the last two minutes is a live session
 const CHUNK = 1 << 20; // read 1 MB at a time: a transcript can pass 100 MB
 const RESULT_MAX = 2048; // a tool result is cut to 2 KB in a page
@@ -299,12 +303,23 @@ export async function scanHub({
 	runs = listRuns(),
 	now = Date.now(),
 	last = read(INDEX, null),
+	codexCommand: adapter,
 }) {
 	const prev = last?.version === VERSION ? last : { sessions: {}, files: {} };
 	const folders = foldersOf(config);
 	const runsOf = new Map(); // session → the runs that worked in it, newest first
-	for (const r of runs) if (r.session) runsOf.set(r.session, [...(runsOf.get(r.session) ?? []), r]);
-	const runSlugs = new Set(runs.filter((r) => r.session && r.cwd).map((r) => fold(slugOf(r.cwd))));
+	const codexRuns = new Map();
+	for (const r of runs) {
+		if (!r.session) continue;
+		const id = conversationId(r.session, r.provider);
+		runsOf.set(id, [...(runsOf.get(id) ?? []), r]);
+		if (r.provider === "codex" && !codexRuns.has(r.session)) codexRuns.set(r.session, r);
+	}
+	const runSlugs = new Set(
+		runs
+			.filter((r) => r.provider !== "codex" && r.session && r.cwd)
+			.map((r) => fold(slugOf(r.cwd))),
+	);
 	const wanted = (name) => {
 		const n = fold(name);
 		return runSlugs.has(n) || folders.some((f) => n === f.slug || n.startsWith(`${f.slug}-`));
@@ -321,7 +336,22 @@ export async function scanHub({
 		for (const f of lists[i])
 			if (f.isFile() && f.name.endsWith(".jsonl")) candidates.add(path.join(root, d.name, f.name));
 	});
-	for (const file of Object.keys(prev.files)) candidates.add(file);
+	const codex =
+		providerOf(config) === "codex" || runModelOf(config, "codex") || codexRuns.size
+			? await scanCodex({
+					command: adapter,
+					runs: codexRuns,
+					now,
+					previous: prev.codex ?? {},
+					related: ({ sessionId, cwd }) =>
+						codexRuns.has(sessionId) ||
+						(typeof cwd === "string" &&
+							path.isAbsolute(cwd) &&
+							folders.some((f) => inside(f.dir, norm(cwd)))),
+				})
+			: { files: {}, error: null };
+	for (const file of Object.keys(prev.files)) if (!prev.codex?.[file]) candidates.add(file);
+	for (const file of Object.keys(codex.files)) candidates.add(file);
 	const stats = await Promise.all(
 		[...candidates].map((file) =>
 			fs.promises.stat(file).then(
@@ -332,24 +362,37 @@ export async function scanHub({
 	);
 	const found = new Map();
 	for (const { file, st } of stats.filter(Boolean)) {
-		const id = path.basename(file, ".jsonl");
+		const data = codex.files[file];
+		const id = data ? conversationId(data.id, "codex") : path.basename(file, ".jsonl");
 		const had = found.get(id);
-		if (!had || st.mtimeMs > had.mtime || (st.mtimeMs === had.mtime && st.size > had.size))
-			found.set(id, { file, size: st.size, mtime: st.mtimeMs });
+		const mtime = data?.mtime ?? st.mtimeMs;
+		if (!had || mtime > had.mtime || (mtime === had.mtime && st.size > had.size))
+			found.set(id, { file, size: st.size, mtime, codex: data });
 	}
 
 	const sessions = {};
 	const files = {};
 	for (const [id, f] of found) {
-		let s = prev.sessions[id];
+		let s = prev.sessions[id] && structuredClone(prev.sessions[id]);
 		let offset = prev.files[f.file]?.offset ?? 0;
-		if (s?.file !== f.file || f.size < offset) {
+		if (
+			s?.file !== f.file ||
+			f.size < offset ||
+			f.codex?.revision !== prev.codex?.[f.file]?.revision
+		) {
 			s = fresh(id, f.file); // a new session, another copy of it, or a file written over
 			offset = 0;
 		}
 		if (f.size > offset) offset = await eachLine(f.file, offset, f.size, (line) => take(s, line));
 		s.live = now - f.mtime < LIVE_MS;
 		if (!s.firstAt) s.lastAt = new Date(f.mtime).toISOString(); // no timestamp read
+		if (f.codex) {
+			s.provider = "codex";
+			s.sessionId = f.codex.id;
+			s.firstAt = f.codex.firstAt ?? s.lastAt;
+			s.lastAt = new Date(f.mtime).toISOString();
+			s.revision = f.codex.revision;
+		}
 		sessions[id] = s;
 		files[f.file] = { size: f.size, offset, mtime: f.mtime };
 	}
@@ -379,7 +422,14 @@ export async function scanHub({
 				? `${s.badLines} unreadable line${s.badLines > 1 ? "s" : ""}`
 				: null;
 	}
-	const index = { version: VERSION, scannedAt: new Date(now).toISOString(), sessions, files };
+	const index = {
+		version: VERSION,
+		scannedAt: new Date(now).toISOString(),
+		sessions,
+		files,
+		codex: codex.files,
+		codexError: codex.error,
+	};
 	write(INDEX, index);
 	return index;
 }
@@ -399,6 +449,7 @@ const view = (s) => ({
 	prs: s.prs,
 	items: s.items,
 	parseError: s.parseError,
+	...(s.provider === "codex" && { provider: s.provider, revision: s.revision }),
 });
 
 // The conversations of `/api/conversations?project=&item=&q=`, newest activity first.
@@ -529,7 +580,7 @@ export function hubState(index, config, { origin = null, ...filters } = {}) {
 			origin: ORIGIN[c.origin] ?? c.origin ?? "unknown",
 			runKind: run?.kind ?? null,
 			runState: run?.state ?? null,
-			forkOf: run?.forkOf ?? null,
+			forkOf: run?.forkOf ? conversationId(run.forkOf, c.provider) : null,
 		};
 	});
 	// A project's conversations are those about one of its items, and Rusuban's own runs on it: a
@@ -552,10 +603,18 @@ const sessionIn = (index, id) => {
 // Answers a conversation (T059, research R6b): a session Rusuban started resumes in place, unless its
 // run is at work; any other session is answered in a fork, which leaves the original as it was. The
 // fork's run records `forkOf`. The person's text goes as is.
-export function replyTo(index, id, text, request = requestRun) {
+export function replyTo(index, id, text, request = requestRun, config) {
 	const s = sessionIn(index, id);
 	if (!String(text ?? "").trim())
 		throw Object.assign(new Error("the answer is empty"), { status: 400 });
+	const provider = s.provider ?? "claude";
+	if (config && !runModelOf(config, provider))
+		throw Object.assign(
+			new Error(
+				provider === "codex" ? "Choose a Codex model first: rusuban model <id> codex." : NO_MODEL,
+			),
+			{ status: 409 },
+		);
 	const run = s.run ? readRun(s.run) : null;
 	const fork = !run || ["queued", "running"].includes(run.state);
 	const title = run ? runTitle(run) : (s.title ?? "Untitled");
@@ -565,8 +624,10 @@ export function replyTo(index, id, text, request = requestRun) {
 		mission: text,
 		items: s.items,
 		title,
-		cwd: s.cwd,
-		resume: id,
+		cwd: provider === "codex" && s.cwd && !fs.existsSync(s.cwd) ? null : s.cwd,
+		resume: s.sessionId ?? id,
+		...(provider === "codex" && { provider }),
+		...(run?.readOnly && { readOnly: true }),
 		fork,
 		lock: `${s.project}.reply.${id}`,
 		trigger: "button",
@@ -575,27 +636,54 @@ export function replyTo(index, id, text, request = requestRun) {
 }
 
 // The command that opens a session in a terminal of this machine (T060), for the platform, on the
-// runs' model like every launch of Claude Code (FR-098).
+// model chosen for that provider.
 export function terminalCommand(s, model, platform = process.platform) {
-	const resume = `claude --resume ${s.id} --model ${model}`;
-	if (platform === "win32") return ["wt.exe", ["-d", s.cwd, "cmd", "/k", resume]];
-	const quoted = `'${s.cwd.replace(/'/g, "'\\''")}'`; // a quote closes, is escaped, reopens
+	const quote = (arg) => `'${arg.replace(/'/g, "'\\''")}'`;
+	const codex = s.provider === "codex";
+	let resume;
+	if (codex) {
+		const { id, effort } = codexModel(model);
+		const argv = codexCliCommand(
+			"resume",
+			s.sessionId,
+			"--model",
+			id,
+			"--cd",
+			s.cwd,
+			...(s.readOnly ? ["--sandbox", "read-only", "--ask-for-approval", "never"] : []),
+			...(effort ? ["-c", `model_reasoning_effort=${effort}`] : []),
+		);
+		if (platform === "win32") return ["wt.exe", ["-d", s.cwd, ...argv]];
+		resume = argv.map(quote).join(" ");
+	} else {
+		resume = `claude --resume ${s.id} --model ${model}`;
+		if (platform === "win32") return ["wt.exe", ["-d", s.cwd, "cmd", "/k", resume]];
+	}
+	const command = `cd ${quote(s.cwd)} && ${resume}`;
 	if (platform === "darwin")
 		return [
 			"osascript",
-			["-e", `tell application "Terminal" to do script "cd ${quoted} && ${resume}"`],
+			["-e", `tell application "Terminal" to do script ${JSON.stringify(command)}`],
 		];
-	return [
-		process.env.TERMINAL || "x-terminal-emulator",
-		["-e", "sh", "-c", `cd ${quoted} && ${resume}; exec sh`],
-	];
+	return [process.env.TERMINAL || "x-terminal-emulator", ["-e", "sh", "-c", `${command}; exec sh`]];
 }
 
-export function openTerminal(index, id, model, start = spawn) {
+export function openTerminal(index, id, config, start = spawn) {
 	const s = sessionIn(index, id);
 	if (!s.cwd) throw Object.assign(new Error("no such conversation"), { status: 404 });
-	if (!MODEL.test(model ?? "")) throw Object.assign(new Error(NO_MODEL), { status: 409 });
-	const [cmd, args] = terminalCommand(s, model);
+	const model =
+		typeof config === "string" ? config : config && runModelOf(config, s.provider ?? "claude");
+	if (!MODEL.test(model ?? ""))
+		throw Object.assign(
+			new Error(
+				s.provider === "codex" ? "Choose a Codex model first: rusuban model <id> codex." : NO_MODEL,
+			),
+			{ status: 409 },
+		);
+	const cwd = s.provider === "codex" && !fs.existsSync(s.cwd) ? scratchOf(s.project) : s.cwd;
+	if (cwd !== s.cwd) fs.mkdirSync(cwd, { recursive: true });
+	const readOnly = s.provider === "codex" && s.run && readRun(s.run)?.readOnly;
+	const [cmd, args] = terminalCommand({ ...s, cwd, readOnly }, model);
 	start(cmd, args, { detached: true, stdio: "ignore", windowsHide: false })
 		.on?.("error", () => {})
 		?.unref?.();

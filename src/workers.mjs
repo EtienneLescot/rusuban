@@ -238,7 +238,7 @@ export function lowOnRoom(config) {
 	return null;
 }
 
-export function startWorker({ project, name, item, mission }) {
+export function startWorker({ project, name, item, mission, desktopQa }) {
 	if (!NAME.test(name ?? ""))
 		throw new Error("a worker's name is 3 to 40 lowercase letters, digits, dashes");
 	if (!mission?.trim()) throw new Error("the mission is empty");
@@ -255,6 +255,7 @@ export function startWorker({ project, name, item, mission }) {
 		lock: `${project}.worker.${name}`,
 		trigger: "coordinator",
 		title: name,
+		desktopQa,
 	});
 }
 

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Codex via ACP** runs judgments, coordination, workers and scheduled tasks. Read, answer and
+  reopen Codex conversations in the dashboard. `rusuban provider` chooses the agent for new runs.
 - **Fixed**: a card an agent wrote "to human" (or "owner", or the owner's login in another case)
   is the owner's: it shows under "Yours", outlined for them. Before, the word passed for someone
   else's login, so a PR waiting on the owner's merge order was missing from "Yours". `rusuban judge`

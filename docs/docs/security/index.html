@@ -48,7 +48,7 @@
 <nav class="doc-nav" aria-label="Docs"><ul><li><a href="/docs/install/">Install</a></li><li><a href="/docs/how-it-works/">How it works</a></li><li><a href="/docs/rules/">Writing rules</a></li><li><a href="/docs/locks/">Locks</a></li><li><a href="/docs/security/" aria-current="page">Security model</a></li><li><a href="/docs/faq/">FAQ</a></li><li><a href="/docs/claude/">Set up from Claude</a></li><li><a href="/docs/test-machines/">Test machines</a></li></ul></nav>
 <article class="prose">
 <h1 id="security-model">Security model</h1>
-<p>Rusuban runs Claude Code agents on your machine, with your logins, on repos where anyone can open an
+<p>Rusuban runs Claude Code or Codex agents on your machine, with your logins, on repos where anyone can open an
 issue or a PR. This page says what holds the agents, how the dashboard checks who is asking, and what
 stays at risk.</p>
 <h2 id="what-is-trusted">What is trusted</h2>
@@ -68,8 +68,9 @@ not depend on their obeying.</li>
 <li>A PR merged by someone else, and a commit pushed straight to a default branch, are flagged.</li>
 </ul>
 <h2 id="the-built-in-deny-rules">The built-in deny rules</h2>
-<p>Every run (judge, coordinator, worker, task, reply) gets them as <code>--disallowedTools</code>, under either
-host profile. Your own <code>permissions.deny</code> adds to them; nothing removes them.</p>
+<p>Every run (judge, coordinator, worker, task, reply) gets these rules under either host profile.
+Claude Code applies them with <code>--disallowedTools</code>. Rusuban registers its own Codex PreToolUse hook
+and checks its trust state before an ACP prompt. Your <code>permissions.deny</code> adds rules.</p>
 <div class="table"><table>
 <thead>
 <tr>
@@ -113,11 +114,16 @@ a maintainer push there, and it is the contributor&#39;s branch, not the project
 <li>A hook that cannot read the instance refuses the push.</li>
 </ul>
 <h2 id="only-your-settings-reach-a-run">Only your settings reach a run</h2>
-<p>Runs load Claude Code&#39;s user settings only (<code>--setting-sources user</code>). A repo&#39;s <code>.claude/</code> settings,
+<p>Claude Code runs load user settings only (<code>--setting-sources user</code>). A repo&#39;s <code>.claude/</code> settings,
 with their hooks and permissions, never load: a hook or an allow rule merged into a repo does nothing
 on your machine. Your own user settings do load: their allow rules add to an allowlist run, and their
 deny rules and hooks apply. With a person&#39;s desktop registered, Rusuban adds one hook of its own:
 <code>rusuban guard</code> refuses that desktop to a run that does not hold its lease.</p>
+<p>Codex runs use your Codex profile and open their ACP sessions with project configuration
+untrusted. Rusuban records trust for the exact command and hash of its own hook in the Codex
+profile. The hook checks shell commands and native file edits and consults the desktop lease
+before a shell command can reach that desktop. The owner-facing <code>rusuban</code> MCP server is disabled
+in the sessions Rusuban starts.</p>
 <h2 id="the-host-profile">The host profile</h2>
 <p>What agents may run on this machine is yours to choose, in <code>config.json</code>, and no repo, rule or PR
 changes it. <code>permissions.mode</code> has no default: the config does not load without it.</p>
@@ -130,13 +136,16 @@ changes it. <code>permissions.mode</code> has no default: the config does not lo
 </thead>
 <tbody><tr>
 <td><code>allowlist</code></td>
-<td>What <code>permissions.allow</code> lists, plus <code>rusuban</code> itself. Anything that would ask for approval is refused (<code>--permission-mode dontAsk</code>).</td>
+<td>What <code>permissions.allow</code> lists, plus the agent commands in <code>rusuban</code>. Claude Code uses <code>dontAsk</code>. Codex uses workspace-write and can receive a one-time approval for a shell command already on the host&#39;s allowlist.</td>
 </tr>
 <tr>
 <td><code>bypass</code></td>
-<td>Anything, without asking (<code>--dangerously-skip-permissions</code>), except what a deny rule matches.</td>
+<td>The agent has full access to the host. The built-in rules and the owner&#39;s denies still apply.</td>
 </tr>
 </tbody></table></div>
+<p>With Codex, write shell rules as <code>Bash(command …)</code> and native file edit rules as <code>Edit(path)</code>
+or <code>Write(path)</code>. A shell allowlist entry matches a single command. For MCP tools, use their
+<code>mcp__server__tool</code> names. Codex reports file reads done through the shell as shell commands.</p>
 <p><strong>Under <code>bypass</code>, an agent has your shell.</strong> What your account can do on this machine, an agent can
 do: read and write your files, use your SSH keys, your <code>gh</code> login and every other tool you are logged
 into, reach your network. The deny rules are the only limit, and they match command text.</p>

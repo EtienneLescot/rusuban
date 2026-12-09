@@ -628,6 +628,8 @@ export function applyJudgment(
 		if (!d.q || !d.ctx || !Array.isArray(d.options) || d.options.length < 2)
 			fail(`${key}: decision is { urgency, done, q, ctx, rec, why, options[2+] }`);
 		checkDoneAndUrgency(d, `${key}: decision`);
+		if (d.product !== undefined && typeof d.product !== "boolean")
+			fail(`${key}: decision.product must be true or false`);
 		if (d.about != null && !ABOUT.includes(d.about))
 			fail(`${key}: decision.about is "rule" or "lock", or none when the question is the item's`);
 		for (const o of d.options) {

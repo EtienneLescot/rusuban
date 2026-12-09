@@ -68,6 +68,10 @@ them, under <strong>Rules &amp; settings</strong>. See <a href="/docs/rules/#whe
 <p>Keep the merge switch paused: agents act as the rules say, and nothing merges until you arm it. A repo
 without rules is only read. <code>rusuban start --dry</code> goes further: the dashboard reads and shows, and
 starts no agent.</p>
+<h3 id="can-a-project-send-notifications-only-for-product-decisions">Can a project send notifications only for product decisions?</h3>
+<p>Run <code>rusuban project pings &lt;id&gt; product</code> to send notifications for that project&#39;s product decisions.
+Its operational cards and flags stay in the dashboard. Other projects keep their notification
+settings. <code>rusuban project pings &lt;id&gt;</code> shows the current scope.</p>
 <h2 id="merges">Merges</h2>
 <h3 id="can-an-agent-merge">Can an agent merge?</h3>
 <p>No. Only the server merges, after its <a href="/docs/locks/">gates</a>, on the exact head it checked.</p>
@@ -92,16 +96,16 @@ works, the command is refused.</li>
 </ul>
 <h2 id="your-machine-and-accounts">Your machine and accounts</h2>
 <h3 id="what-runs-on-my-machine-and-where">What runs on my machine, and where?</h3>
-<p>Headless <code>claude -p</code> sessions, on the model and under the <a href="/docs/security/#the-host-profile">host profile</a>
-you chose. The judge, the coordinator and tasks work in <code>~/.rusuban/scratch/&lt;project&gt;/</code>, unless a
+<p>The provider you choose runs headless sessions on your model under the
+<a href="/docs/security/#the-host-profile">host profile</a>. The judge, the coordinator and tasks work in
+<code>~/.rusuban/scratch/&lt;project&gt;/</code>, unless a
 task names its own folder. Each worker gets a worktree of Rusuban&#39;s own clone of the repo, never your
 checkout. Anything else it makes goes in a work folder of its own, in <code>~/.rusuban/work/</code> unless
 <code>rusuban work-root</code> names another. Both are removed when it ends or stops.</p>
-<h3 id="whose-claude-plan-do-the-agents-use">Whose Claude plan do the agents use?</h3>
-<p>Yours: they run on your <code>claude</code> login, within its usage limits. A run that hits a limit waits for the
-reset, and the dashboard says until when. If that login expires, no run starts until you run
-<code>claude auth login</code> again on the host: the dashboard says so once, and the waiting runs start by
-themselves when you are logged in.</p>
+<h3 id="whose-account-do-the-agents-use">Whose account do the agents use?</h3>
+<p>They use your Claude Code or Codex credentials. A run that hits a usage limit waits for that
+provider&#39;s reset and the dashboard says when it can retry. If your Claude login expires, the
+dashboard reports it and the Claude queue resumes after <code>claude auth login</code>.</p>
 <h3 id="who-do-the-agents-act-as-on-github">Who do the agents act as on GitHub?</h3>
 <p>You. They use your <code>gh</code> login, so their comments and PRs appear under your account.</p>
 <h3 id="where-is-the-state">Where is the state?</h3>
@@ -115,8 +119,8 @@ each task <code>project: publications</code>. The project holds their runs and c
 them where a graph would be. Nothing is read, judged or merged on GitHub for it.</p>
 <p>Each project&#39;s page shows only its own tasks, runs and conversations; the inbox gathers every
 project&#39;s cards.</p>
-<h3 id="can-i-use-another-forge-or-another-agent">Can I use another forge, or another agent?</h3>
-<p>No. GitHub only, through <code>gh</code>, and Claude Code only.</p>
+<h3 id="which-forge-and-agents-are-supported">Which forge and agents are supported?</h3>
+<p>Rusuban works with GitHub through <code>gh</code>. It supports Claude Code and Codex via ACP.</p>
 <h3 id="in-what-language-do-the-agents-write">In what language do the agents write?</h3>
 <p>Your rules may be in any language. Cards, the journal and final answers are in English; messages on
 GitHub follow your rules.</p>

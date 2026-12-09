@@ -258,9 +258,9 @@ export function installService({
 	const { platform, exec, env, uid, service, shortcut } = setup(options);
 	const url = dashboardUrl(port);
 	// launchd and systemd start the daemon with a short PATH of their own: it gets this one, to find
-	// gh, claude and git, and the instance home it was installed for.
+	// gh, claude and git, along with the instance and Codex homes it was installed for.
 	const vars = Object.fromEntries(
-		["PATH", "RUSUBAN_HOME"].filter((k) => env[k]).map((k) => [k, env[k]]),
+		["PATH", "RUSUBAN_HOME", "CODEX_HOME"].filter((k) => env[k]).map((k) => [k, env[k]]),
 	);
 	if (platform === "win32") {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rusuban-"));
