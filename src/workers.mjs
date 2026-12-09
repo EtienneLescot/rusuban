@@ -88,8 +88,11 @@ const RUN_ID = /^[a-z]+-\d{14}-[0-9a-f]{4}$/;
 export const wsl = {
 	run: (script) =>
 		new Promise((resolve) =>
-			execFile("wsl.exe", ["-e", "sh", "-c", script], { windowsHide: true }, (e, out) =>
-				resolve(e ? null : out),
+			execFile(
+				"wsl.exe",
+				["-e", "sh", "-c", script],
+				{ windowsHide: true, timeout: 20_000 },
+				(e, out) => resolve(e ? null : out),
 			),
 		),
 };

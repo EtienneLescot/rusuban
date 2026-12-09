@@ -1198,18 +1198,12 @@ function launchRun(id, { config, command, lockHeld = false, setupError }) {
 			}
 			// What a worker opened goes with it (FR-103), and its leases too (FR-062), whatever it did
 			// not release itself.
-			const released = s.kind === "worker" ? releaseFiles(status) : Promise.resolve();
+			const files = s.kind === "worker" ? releaseFiles(status) : Promise.resolve();
+			const leases = config.machines?.length ? releaseRun(config, id) : Promise.resolve();
 			releaseLock(s.lock, id);
 			startNext(s.lock);
 			if (s.kind === "worker") startWaitingWorker();
-			resolve(
-				released
-					.then(() => (config.machines?.length ? releaseRun(config, id) : null))
-					.then(
-						() => status,
-						() => status,
-					),
-			);
+			resolve(Promise.allSettled([files, leases]).then(() => status));
 		};
 		let prompt;
 		let pending = null;
