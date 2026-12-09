@@ -61,6 +61,10 @@ on that account you would not show them.
 `rusuban machine doctor mac` runs the same checks again. `rusuban machine probe` shows what the
 dashboard shows: online or offline, free or leased, and by which run.
 
+For graphical QA, provide an interactive test session for the authorized account and configure the
+project's computer-use tools for that session. An online SSH probe checks reachability. Verify that
+the test tool can see the actual app and send input before recording desktop evidence.
+
 ## Your own desktop
 
 Add it with `--owner <your GitHub login>`.

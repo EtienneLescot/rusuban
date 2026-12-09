@@ -265,7 +265,7 @@ test("a card from before an update of the card rules starts a judge for it, unle
 		write("projects/demo/judgment.json", {
 			items: { "o/r#1": auto(1, { owner: "alice", decision: card(writtenUnder) }) },
 		});
-	held(CARD_RULES);
+	held(`${CARD_RULES}:${RULES[REPO].treeSha}`);
 	await runCycle(ctxOf(), project(), live, RULES, deps);
 	assert.deepEqual(runs, [], "a card written under the rules as they are");
 	held("an-older-rusuban");
@@ -285,6 +285,47 @@ test("a card from before an update of the card rules starts a judge for it, unle
 	});
 	await runCycle(ctxOf(), project(), live, RULES, deps);
 	assert.deepEqual([runs, coordinators], [[], ["change"]]);
+});
+
+test("the same stale cards start a fresh judge when the repo rules change again", async () => {
+	const live = liveOf([pr(1)]);
+	const judgment = {
+		items: {
+			"o/r#1": auto(1, {
+				owner: "alice",
+				pr: { head: "sha1", auto: false },
+				decision: { id: "card-1", writtenUnder: `${CARD_RULES}:previous` },
+			}),
+		},
+	};
+	write("projects/demo/judgment.json", judgment);
+	await runCycle(ctxOf(), project(), live, RULES, deps);
+	await runCycle(ctxOf(), project(), live, RULES, deps);
+	assert.equal(runs.length, 1, "the current policy already triggered a judge");
+	const updated = { [REPO]: { ...RULES[REPO], treeSha: "t2" } };
+	await runCycle(ctxOf(), project(), live, updated, deps);
+	assert.deepEqual(
+		runs.map((r) => r.items),
+		[["o/r#1"], ["o/r#1"]],
+	);
+});
+
+test("an agent-owned bug comes back at each new revisit time", async () => {
+	const live = liveOf([pr(1)]);
+	const revisit = (revisitAt) =>
+		write("projects/demo/judgment.json", {
+			items: { "o/r#1": auto(1, { pr: { head: "sha1", auto: false }, revisitAt }) },
+		});
+	revisit("2026-11-07T00:00:00Z");
+	await runCycle(ctxOf(), project(), live, RULES, deps);
+	await runCycle(ctxOf(), project(), live, RULES, deps);
+	assert.equal(runs.length, 1);
+	revisit("2026-11-08T00:00:00Z");
+	await runCycle(ctxOf(), project(), live, RULES, deps);
+	assert.deepEqual(
+		runs.map((r) => r.items),
+		[["o/r#1"], ["o/r#1"]],
+	);
 });
 
 test("a fork's CI waiting for an approval starts one judge per head, not one per change", async () => {

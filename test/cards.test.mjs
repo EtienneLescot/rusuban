@@ -306,6 +306,27 @@ test("a card from before an update of the card rules is judged again once: kept 
 	assert.deepEqual(stale("v3"), []);
 });
 
+test("a judgment stamps the repo rules the judge received and keeps the existing card ID", () => {
+	const judgment = { items: {} };
+	const before = toAlice(judgment);
+	const input = {
+		item: "#10",
+		label: "Dark mode",
+		kind: "feature",
+		owner: "alice",
+		next: "Alice decides.",
+		decision: card(),
+	};
+	const revised = applyJudgment(input, live, judgment, {
+		repos: ["o/r"],
+		now: LATER,
+		stamp: "v2",
+		ruleTrees: { "o/r": "tree2", "o/other": "tree3" },
+	});
+	assert.equal(revised.decision.id, before.id);
+	assert.equal(revised.decision.writtenUnder, "v2:tree2");
+});
+
 test("an answer is checked against its card: a replaced card and a second answer are refused", () => {
 	const judgment = { items: {} };
 	const d = toAlice(judgment);

@@ -438,12 +438,15 @@ export function refusedOf(journal = []) {
 	return out;
 }
 
+// A card belongs to the prompt and the default-branch rules used to write it.
+const cardStamp = (stamp, tree) => (stamp && tree ? `${stamp}:${tree}` : stamp);
+
 // The reasons of contracts/cli.md, plus `conflict`. No delay is built in: an item comes back to the
 // agents at its judgment's revisitAt, which the agent sets from the project's rules. Items of repos
 // without rules never appear (FR-024), nor a PR that changes .rusuban/ (FR-099). A refusal comes
 // once: a card written after it settles it. A fork's CI approval comes once per head: `examined`
-// holds, per PR, the head a judge ended on. `stamp` is the product's card rules as they are now
-// (agents.mjs CARD_RULES): an open card written under others comes back once, unless answered.
+// holds, per PR, the head a judge ended on. An open card written under older product or repo rules
+// comes back once, unless answered.
 export function todoOf({
 	live,
 	judgment,
@@ -499,18 +502,18 @@ export function todoOf({
 		if (acting.has(is.repo) && !items[keyOf(is)])
 			out.push({ item: keyOf(is), type: "issue", reason: "unjudged" });
 	for (const [item, j] of Object.entries(items)) {
-		if (!open.has(item)) continue;
+		const entry = open.get(item);
+		if (!entry) continue;
 		if (isPerson(j.owner) && !hasOpenCard(j))
 			out.push({ item, type: j.type, reason: "missing-card" });
-		// A card written before an update of what deserves one: taken up once, unless it is answered,
-		// for then the coordinator carries out the answer (FR-101).
+		const rulesVersion = cardStamp(stamp, rules[entry.repo]?.treeSha);
 		if (
-			stamp &&
+			rulesVersion &&
 			hasOpenCard(j) &&
-			j.decision.writtenUnder !== stamp &&
+			j.decision.writtenUnder !== rulesVersion &&
 			!answersFor(item, j.decision, answers).length
 		)
-			out.push({ item, type: j.type, reason: "stale-card" });
+			out.push({ item, type: j.type, reason: "stale-card", rulesVersion });
 		if (ROLES.includes(j.owner) && !(Date.parse(j.revisitAt) > now))
 			out.push({ item, type: j.type, reason: "revisit-due", revisitAt: j.revisitAt ?? null });
 	}
@@ -548,7 +551,7 @@ export function applyJudgment(
 	input,
 	live,
 	judgment,
-	{ repos, now = new Date().toISOString(), by = null, stamp = null, owner = null },
+	{ repos, now = new Date().toISOString(), by = null, stamp = null, owner = null, ruleTrees = {} },
 ) {
 	const key = inputKey(input, repos);
 	const pr = live.prs.find((p) => keyOf(p) === key);
@@ -652,8 +655,7 @@ export function applyJudgment(
 				: `${key}@${Date.parse(now)}-${Math.random().toString(36).slice(2, 6)}`,
 			head,
 			to: next.owner,
-			// The product's card rules it was written under, whatever the input says (FR-101).
-			writtenUnder: stamp,
+			writtenUnder: cardStamp(stamp, ruleTrees[(pr ?? issue).repo]),
 			createdAt: same ? prev.decision.createdAt : now,
 			resolvedAt: null,
 			outcome: null,
