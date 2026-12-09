@@ -562,11 +562,16 @@ async function holdInFolder(osName) {
 	assert.deepEqual(JSON.parse((await run({ op: "read" })).stdout), lease);
 	assert.equal((await run({ op: "take", lease })).code, 3);
 	assert.equal((await run({ op: "renew", run: "worker-2", lease })).code, 3);
+	const leaseFile = path.join(ws, ".lease", "lease.json");
+	if (osName !== "windows" && process.platform !== "win32") fs.chmodSync(leaseFile, 0o640);
 	assert.equal(
 		(await run({ op: "renew", run: "worker-1", lease: { ...lease, expires: "x" } })).code,
 		0,
 	);
 	assert.equal(JSON.parse((await run({ op: "read" })).stdout).expires, "x");
+	if (osName !== "windows" && process.platform !== "win32") {
+		assert.equal(fs.statSync(leaseFile).mode & 0o777, 0o640);
+	}
 	const worktree = { op: "worktree", project: "demo", slug: "o/r", run: "worker-1" };
 	const made = (await run(worktree)).stdout.trim();
 	assert.ok(fs.existsSync(path.join(made, "README.md")), made);
