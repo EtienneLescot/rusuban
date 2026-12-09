@@ -42,6 +42,7 @@ import {
 	answerOf,
 	askDesktop,
 	checkMachine,
+	desktopQaMachine,
 	detectOs,
 	enrollMachine,
 	guardCommand,
@@ -197,7 +198,8 @@ Agent commands, inside a run (an item is owner/repo#n, or #n when the project ha
                                 records a proof for the live head; a worker run only
   log <kind> <item|-> <text> [url]
   answers | asks                answers and requests not handled yet
-  worker start <name> <item> <mission.md> | worker stop <name> | worker list
+  worker start <name> <item> <mission.md> [--desktop-qa <machine>]
+  worker stop <name> | worker list
   lease <machine> | --os <os> [--caps a,b]  [--repo <owner/repo>] [--wait 20m] --reason <text>
                                 takes a test machine for the run, alone, until release or the end
                                 of the run; --repo makes the run a worktree there
@@ -788,12 +790,23 @@ const commands = {
 		const done = await releaseLease(loadConfig(), name, run);
 		console.log(done ? `released ${name}` : `${name}: no lease of ${run ?? "anyone"} to end`);
 	},
-	worker([sub, name, ref, file]) {
+	worker([sub, ...args]) {
+		const {
+			values,
+			positionals: [name, ref, file],
+		} = parseArgs({
+			args,
+			allowPositionals: true,
+			options: { "desktop-qa": { type: "string" } },
+		});
 		const p = project();
 		if (sub === "start" && name && ref && file) {
 			const item = parseItem(ref, p.repos);
 			const mission = fs.readFileSync(file, "utf8");
-			const r = startWorker({ project: p.id, name, item, mission });
+			const desktopQa = values["desktop-qa"];
+			if (desktopQa && !desktopQaMachine(loadConfig(), desktopQa))
+				throw new Error("Choose a dedicated Linux machine enrolled for desktop-qa.");
+			const r = startWorker({ project: p.id, name, item, mission, desktopQa });
 			console.log(
 				r.state === "queued"
 					? `worker ${name} queued on ${item} (run ${r.id}): it starts by itself when a worker is free`
@@ -1050,6 +1063,10 @@ const commands = {
 			process.exit(1);
 		});
 		await executeRun(id);
+	},
+	async "_desktop-qa"([run, machine]) {
+		const { serveDesktopQa } = await import("../src/desktop-qa.mjs");
+		await serveDesktopQa(run, machine);
 	},
 	async "_codex-app-server"(args) {
 		const { serveGuardedCodex } = await import("../src/codex-app-server.mjs");

@@ -97,6 +97,10 @@ mission in a file of your working folder (context, what to do, what not to do, w
 
 `rusuban worker start <name> <item> <mission.md>`
 
+For an isolated Linux X11 QA mission on a dedicated machine enrolled as `desktop-qa`, append
+`--desktop-qa <machine>` when using Codex. Rusuban acquires the machine lease before starting the
+session.
+
 `<name>` is lowercase letters, digits and dashes. `rusuban worker list` shows the workers; at most the
 configured number run at once. Past it, a worker you start waits its turn and starts by itself when one
 ends: a busy slot is never a question for anyone. Never start a second worker on an item one is

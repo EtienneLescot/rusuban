@@ -6,6 +6,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { ACP_START_MS, acpEnv, codexCliCommand, connectCodex, initializeCodex } from "./acp.mjs";
 import { codexDenial, recordCodexDenial } from "./codex-policy.mjs";
+import { DESKTOP_QA_MCP, desktopQaToolOf } from "./desktop-qa.mjs";
 
 const BIN = fileURLToPath(new URL("../bin/rusuban.mjs", import.meta.url));
 const short = (v, n = 200) =>
@@ -166,6 +167,7 @@ export async function runCodex({
 	command,
 	wrapper,
 	policy,
+	mcpServers = [],
 	onSession,
 	onStep,
 }) {
@@ -186,6 +188,8 @@ export async function runCodex({
 	let summary;
 	let code = -1;
 	let limited = false;
+	const hasDesktopQa = mcpServers.some((server) => server.name === DESKTOP_QA_MCP);
+	const desktopQaCalls = new Map();
 	const flushStep = () => {
 		if (step.trim()) line(short(step.trim(), 1000));
 		step = "";
@@ -227,10 +231,15 @@ export async function runCodex({
 					if (step.trim()) onStep?.(short(step.trim()), false);
 					if (step.includes("\n") || step.length > 1000) flushStep();
 				} else if (update.sessionUpdate === "tool_call") {
+					const desktopTool = hasDesktopQa && desktopQaToolOf(update);
+					if (desktopTool) desktopQaCalls.set(update.toolCallId, desktopTool);
 					flushStep();
 					if (answer && !answer.endsWith("\n")) answer += "\n";
 					line(`→ ${short(update.title ?? update.kind ?? "tool")}`);
 					onStep?.(`using ${update.kind ?? "a tool"}`, true);
+				} else if (update.sessionUpdate === "tool_call_update") {
+					if (["completed", "failed"].includes(update.status))
+						desktopQaCalls.delete(update.toolCallId);
 				}
 				const incident = failureOf(update._meta);
 				if (incident?.severity === "error") failure = incident.title;
@@ -239,10 +248,22 @@ export async function runCodex({
 			onPermission: async (request) => {
 				const call = request.toolCall ?? {};
 				const input = call.rawInput;
+				const desktopTool = desktopQaCalls.get(call.toolCallId);
 				const allowed = request.options?.find((option) => option.kind === "allow_once");
 				// An allowed shell command may need networking. Never grant a persistent approval,
 				// a broader permission request, or an approval from another session.
 				let why = "Rusuban does not grant this permission.";
+				if (prompting && request.sessionId === sessionId && allowed && desktopTool) {
+					desktopQaCalls.delete(call.toolCallId);
+					why = await codexDenial(
+						policy,
+						`mcp__${DESKTOP_QA_MCP}__${desktopTool}`,
+						input,
+						cwd,
+						env.RUSUBAN_RUN,
+					);
+					if (!why) return allowed.optionId;
+				}
 				if (
 					prompting &&
 					request.sessionId === sessionId &&
@@ -282,7 +303,7 @@ export async function runCodex({
 				: "session/new";
 		let session = await request(method, {
 			cwd,
-			mcpServers: [],
+			mcpServers,
 			...(workDir && { additionalDirectories: [workDir] }),
 			...(resume && { sessionId: resume }),
 		});

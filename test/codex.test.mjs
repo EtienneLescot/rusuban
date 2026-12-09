@@ -6,8 +6,10 @@ import path from "node:path";
 import { beforeEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { builtInDeny, executeRun, requestRun, runner } from "../src/agents.mjs";
+import { runCodex } from "../src/codex.mjs";
 import { untrustProject } from "../src/codex-app-server.mjs";
 import { codexDenial } from "../src/codex-policy.mjs";
+import { desktopQaServer } from "../src/desktop-qa.mjs";
 import {
 	homeDir,
 	homePath,
@@ -89,6 +91,33 @@ test("a run uses ACP, confirms the exact model and permits only the allowed comm
 	assert.deepEqual(
 		calls.filter((m) => m.result?.outcome).map((m) => m.result.outcome.optionId),
 		["decline", "allow_once"],
+	);
+});
+
+test("ACP permission allows only the configured desktop tool once, correlated by the call ID", async () => {
+	const run = "worker-20261209100000-a123";
+	const mcp = desktopQaServer(run, "vivo");
+	const result = await runCodex({
+		prompt: "Check desktop QA.",
+		cwd,
+		logFile: path.join(root, "desktop.log"),
+		env: { ...process.env, RUSUBAN_RUN: run },
+		model: "codex-test[high]",
+		command,
+		wrapper: path.join(root, "wrapper"),
+		mcpServers: [mcp],
+		policy: { mode: "allowlist", allow: ["mcp__rusuban_desktop_qa__*"], deny: [] },
+	});
+	assert.equal(result.code, 0);
+	assert.deepEqual(trace().find((m) => m.method === "session/new").params.mcpServers, [mcp]);
+	assert.deepEqual(
+		trace()
+			.filter((m) => m.result?.outcome)
+			.map((m) => [m.id, m.result.outcome.optionId]),
+		[
+			["desktop-1", "allow_once"],
+			["desktop-2", "decline"],
+		],
 	);
 });
 

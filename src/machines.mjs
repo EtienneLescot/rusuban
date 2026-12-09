@@ -83,6 +83,20 @@ export function validateMachines(raw) {
 	return machines;
 }
 
+// The pilot exposes only an isolated display on a dedicated Linux account over SSH.
+export const desktopQaMachine = (config, name) =>
+	config.machines?.find(
+		(m) =>
+			m.name === name && m.os === "linux" && m.ssh && !m.owner && m.caps?.includes("desktop-qa"),
+	);
+
+export function desktopQaCommand(machine, run) {
+	if (!RUN.test(run)) throw new Error("Invalid desktop QA run ID.");
+	const start = shAt(machine.workspace, "desktop-qa/start-mcp.sh");
+	const options = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-l", machine.agentUser];
+	return ["ssh", "-T", ...options, "--", machine.ssh, `exec ${start} ${shq(run)}`];
+}
+
 // ── Commands on a machine ─────────────────────────────────────────────────────────────────────
 // A command is `{ op, ...args }`, written as one script in the machine's shell. A script exits 3
 // when the lease is not the caller's to take, renew or clear; ssh itself exits 255 when it cannot

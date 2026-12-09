@@ -13,6 +13,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { runCodex } from "./codex.mjs";
+import { desktopQaServer } from "./desktop-qa.mjs";
 import {
 	append,
 	homeDir,
@@ -26,7 +27,7 @@ import {
 	runModelOf,
 	write,
 } from "./home.mjs";
-import { lastProbes, releaseRun } from "./machines.mjs";
+import { desktopQaMachine, lastProbes, releaseRun, waitLease } from "./machines.mjs";
 import { flatten, pendingAnswers, refusedOf, todoOf } from "./model.mjs";
 import { ruleTreesOf } from "./rules.mjs";
 import { lowOnRoom, prepareWorktree, ROOM, releaseFiles, WSL_WORK, workDirOf } from "./workers.mjs";
@@ -439,6 +440,7 @@ export function assemblePrompt({
 	run,
 	pending = null,
 	task = null,
+	desktopQa = null,
 	rules = read(`projects/${project}/rules.json`, {}),
 }) {
 	const p = config.projects.find((x) => x.id === project);
@@ -461,6 +463,10 @@ export function assemblePrompt({
 			"# Project rules\n\nNo repo of this project has rules yet: do nothing autonomous. Only the owner's own requests and answers in the context are yours to carry out.",
 		);
 	parts.push(contextOf({ p, kind, run, config, pending, task }));
+	if (desktopQa)
+		parts.push(
+			`# Desktop QA\n\nRusuban reserves ${desktopQa} for this run before the session starts. Use the rusuban_desktop_qa tools on its isolated Linux X11 display. Report results separately from physical Wayland and GPU checks.`,
+		);
 	if (mission.trim())
 		parts.push(`# Your ${kind === "task" ? "task" : "mission"}\n\n${mission.trim()}`);
 	return `${parts.join("\n\n---\n\n")}\n`;
@@ -796,7 +802,10 @@ export function requestRun({
 	fork = false,
 	provider = null,
 	readOnly = false,
+	desktopQa = null,
 }) {
+	if (desktopQa && (kind !== "worker" || readOnly))
+		throw new Error("Desktop QA is for workers only.");
 	if (!PARTS[kind]) throw new Error(`a run is ${Object.keys(PARTS).join(", ")}`);
 	if (readOnly && (provider !== "codex" || !["task", "reply"].includes(kind) || task))
 		throw new Error("Read-only runs are standalone Codex tasks and their replies.");
@@ -823,6 +832,7 @@ export function requestRun({
 		task,
 		...(provider && { provider }),
 		...(readOnly && { readOnly: true }),
+		...(desktopQa && { desktopQa }),
 		...(resume ? { resume, forkOf: fork ? resume : null } : {}),
 		state: "queued",
 		createdAt: new Date().toISOString(),
@@ -938,6 +948,7 @@ function askAgain(r) {
 		fork: !!r.forkOf,
 		provider: r.provider ?? null,
 		readOnly: r.readOnly ?? false,
+		desktopQa: r.desktopQa ?? null,
 	});
 }
 
@@ -1124,6 +1135,8 @@ export function executeRun(id, { config = loadConfig(), command } = {}) {
 			// A run asked for while another worked may find its work done: it ends without a session.
 			const dir = `projects/${s.project}`;
 			const rules = read(`${dir}/rules.json`, {});
+			if (s.desktopQa && (provider !== "codex" || !desktopQaMachine(config, s.desktopQa)))
+				throw new Error("No approved Linux desktop QA machine is available to this Codex worker.");
 			const idle =
 				s.kind === "act"
 					? !(pending.answers.length || pending.asks.length || pending.reports.length)
@@ -1148,6 +1161,7 @@ export function executeRun(id, { config = loadConfig(), command } = {}) {
 				kind: s.kind,
 				project: s.project,
 				mission: fs.readFileSync(homePath(`runs/${id}/mission.md`), "utf8"),
+				desktopQa: s.desktopQa,
 				config,
 				run: id,
 				pending,
@@ -1236,7 +1250,18 @@ export function executeRun(id, { config = loadConfig(), command } = {}) {
 		};
 		const failed = (error) =>
 			launch.onDone(-1, `Could not start: ${firstLine(error)}`, { denials: [], limit: null });
-		try {
+		async function startSession() {
+			if (s.desktopQa) {
+				const held = await waitLease(config, {
+					run: id,
+					project: s.project,
+					machine: s.desktopQa,
+					reason: `Isolated X11 QA for ${s.items[0]}`,
+					waitMs: 120_000,
+				});
+				if (held.state !== "held")
+					throw new Error(`${s.desktopQa} is busy or unreachable for desktop QA.`);
+			}
 			launch.env = runEnv(id, s.project, status.workDir);
 			if (provider === "codex") {
 				if (status.workDir)
@@ -1251,9 +1276,13 @@ export function executeRun(id, { config = loadConfig(), command } = {}) {
 					forkOf: s.forkOf,
 					workDir: status.workDir,
 					wrapper: codexWrapper(id),
+					mcpServers: s.desktopQa ? [desktopQaServer(id, s.desktopQa)] : [],
 					policy: {
 						mode: s.readOnly ? "read-only" : config.permissions.mode,
-						allow: config.permissions.allow ?? [],
+						allow: [
+							...(config.permissions.allow ?? []),
+							...(s.desktopQa ? ["mcp__rusuban_desktop_qa__*"] : []),
+						],
 						deny: [...builtInDeny(guard), ...(config.permissions.deny ?? [])],
 					},
 				}).then(
@@ -1274,8 +1303,7 @@ export function executeRun(id, { config = loadConfig(), command } = {}) {
 					],
 				});
 			}
-		} catch (error) {
-			failed(error);
 		}
+		void startSession().catch(failed);
 	});
 }

@@ -11,6 +11,7 @@ const options = [
 ];
 let sessionId;
 let prompt;
+let desktopQa;
 const update = (kind, fields) =>
 	send({
 		method: "session/update",
@@ -24,7 +25,7 @@ const approval = (id, command) =>
 		method: "session/request_permission",
 		params: {
 			sessionId,
-			toolCall: { toolCallId: id, rawInput: { command } },
+			toolCall: { toolCallId: id, ...(command && { rawInput: { command } }) },
 			options: [
 				{ kind: "allow_once", optionId: "allow_once" },
 				{ kind: "allow_always", optionId: "always" },
@@ -33,6 +34,16 @@ const approval = (id, command) =>
 			],
 		},
 	});
+const desktopCall = (id, server) => {
+	update("tool_call", {
+		toolCallId: id,
+		kind: "execute",
+		title: `${server}: screenshot`,
+		rawInput: { server, tool: "screenshot", arguments: {} },
+		_meta: { is_mcp_tool_call: true },
+	});
+	approval(id);
+};
 for await (const line of readline.createInterface({ input: process.stdin })) {
 	const req = JSON.parse(line);
 	fs.appendFileSync(trace, `${JSON.stringify(req)}\n`);
@@ -91,6 +102,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
 		case "session/load":
 		case "session/fork":
 			sessionId = req.method === "session/load" ? req.params.sessionId : "rusuban-session";
+			desktopQa = req.params.mcpServers?.some((server) => server.name === "rusuban_desktop_qa");
 			if (req.method === "session/load") message("agent", "This is old history.", "old");
 			result = { sessionId, configOptions: options };
 			break;
@@ -116,14 +128,16 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
 			prompt = req.id;
 			message("agent", "Working…", "commentary");
 			update("tool_call", { toolCallId: "tool", kind: "execute", title: "Checking the project" });
-			approval("permission-1", "gh pr merge 7");
+			if (desktopQa) desktopCall("desktop-1", "rusuban_desktop_qa");
+			else approval("permission-1", "gh pr merge 7");
 			continue;
 		case "session/close":
 			result = {};
 			break;
 		default:
 			if (req.id === "permission-1") approval("permission-2", "gh issue view 7");
-			if (req.id === "permission-2") {
+			if (req.id === "desktop-1") desktopCall("desktop-2", "another_server");
+			if (req.id === "permission-2" || req.id === "desktop-2") {
 				update("agent_message_chunk", {
 					content: { type: "text", text: "Codex completed the run ✓." },
 					_meta: { jetbrains: { air: { phase: "final_answer" } } },

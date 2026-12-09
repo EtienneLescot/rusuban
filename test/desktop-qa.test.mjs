@@ -1,0 +1,112 @@
+import "./tmp-root.mjs";
+import assert from "node:assert/strict";
+import os from "node:os";
+import { Readable } from "node:stream";
+import { test } from "node:test";
+import { desktopQaServer, serveDesktopQa } from "../src/desktop-qa.mjs";
+import { desktopQaCommand, desktopQaMachine } from "../src/machines.mjs";
+
+const run = "worker-20261209100000-a123";
+const machine = {
+	name: "vivo",
+	os: "linux",
+	ssh: "test-vivo",
+	caps: ["desktop-qa"],
+	agentUser: "rusuban",
+	workspace: "~/rusuban-qa",
+};
+const worker = {
+	id: run,
+	kind: "worker",
+	state: "running",
+	desktopQa: machine.name,
+	project: "demo",
+	pid: 127,
+};
+const now = Date.parse("2026-12-09T10:00:00Z");
+const lease = {
+	run,
+	project: "demo",
+	pid: 127,
+	instance: os.hostname(),
+	expires: "2026-12-09T10:01:00Z",
+};
+const call = (id, name, args) => ({ id, method: "tools/call", params: { name, arguments: args } });
+
+async function runProxy(requests, over = {}) {
+	const responses = [];
+	const calls = [];
+	const client = {
+		request: async (method, params) => {
+			calls.push([method, params]);
+			return method === "initialize"
+				? { protocolVersion: "2024-11-05" }
+				: { content: [{ type: "image", data: "example" }] };
+		},
+		notify: (method) => calls.push([method]),
+		close: async () => calls.push(["close"]),
+	};
+	await serveDesktopQa(run, machine.name, {
+		config: () => ({ machines: [machine] }),
+		status: () => worker,
+		input: Readable.from(requests.map((request) => `${JSON.stringify(request)}\n`)),
+		output: { write: (line) => responses.push(JSON.parse(line)) },
+		probe: async () => ({ lease }),
+		now: () => now,
+		connect: () => client,
+		...over,
+	});
+	return { responses, calls };
+}
+
+test("the desktop descriptor pins the worker and the machine in stdio arguments", () => {
+	const descriptor = desktopQaServer(run, "vivo");
+	assert.equal(descriptor.name, "rusuban_desktop_qa");
+	assert.deepEqual(descriptor.args.slice(1), ["_desktop-qa", run, "vivo"]);
+	assert.deepEqual(desktopQaCommand(machine, run).slice(-3), [
+		"--",
+		"test-vivo",
+		`exec "$HOME"'/rusuban-qa/desktop-qa/start-mcp.sh' '${run}'`,
+	]);
+	assert.equal(desktopQaMachine({ machines: [{ ...machine, owner: "alice" }] }, "vivo"), undefined);
+	assert.equal(desktopQaMachine({ machines: [{ ...machine, os: "macos" }] }, "vivo"), undefined);
+	assert.equal(desktopQaMachine({ machines: [{ ...machine, caps: [] }] }, "vivo"), undefined);
+});
+
+test("advertising tools needs no SSH; the proxy checks the worker lease before driver actions", async () => {
+	let reads = 0;
+	const { responses, calls } = await runProxy(
+		[
+			{ id: 1, method: "initialize", params: { protocolVersion: "2024-11-05" } },
+			{ id: 2, method: "tools/list" },
+			call(3, "screenshot", { max_width: 800 }),
+			call(4, "click", { x: 10, y: 20 }),
+		],
+		{
+			probe: async () => ({ lease: ++reads <= 2 ? lease : { ...lease, run: "worker-other" } }),
+		},
+	);
+	assert.ok(responses[1].result.tools.some((tool) => tool.name === "drag"));
+	assert.ok(!responses[1].result.tools.some((tool) => tool.name.startsWith("setup")));
+	assert.deepEqual(responses[2].result.content[0], { type: "image", data: "example" });
+	assert.match(responses[3].result.content[0].text, /Acquire the desktop QA lease/);
+	assert.deepEqual(
+		calls.map(([method]) => method),
+		["initialize", "notifications/initialized", "tools/call", "close"],
+	);
+});
+
+test("desktop tools reject invalid arguments, another project, expired leases and non-workers", async () => {
+	const invalid = [
+		{},
+		{ probe: async () => ({ lease: { ...lease, project: "wrong" } }) },
+		{ probe: async () => ({ lease: { ...lease, expires: "2026-12-09T09:00:00Z" } }) },
+		{ status: () => ({ ...worker, kind: "judge" }) },
+	];
+	for (const [index, deps] of invalid.entries()) {
+		const args = index ? { x: 10, y: 20 } : { x: 10, y: 20, terminal_command: "unexpected" };
+		const { responses, calls } = await runProxy([call(1, "click", args)], deps);
+		assert.equal(responses[0].result.isError, true);
+		assert.deepEqual(calls, []);
+	}
+});

@@ -123,6 +123,15 @@ dashboard shows: online or offline, free or leased, and by which run.</p>
 <p>For graphical QA, provide an interactive test session for the authorized account and configure the
 project&#39;s computer-use tools for that session. An online SSH probe checks reachability. Verify that
 the test tool can see the actual app and send input before recording desktop evidence.</p>
+<h3 id="isolated-linux-desktop-pilot">Isolated Linux desktop pilot</h3>
+<p>A Codex worker started with <code>rusuban worker start &lt;name&gt; &lt;item&gt; &lt;mission.md&gt; --desktop-qa &lt;machine&gt;</code>
+can use an isolated Linux X11 test display. Enroll the dedicated SSH machine with the <code>desktop-qa</code>
+capability after provisioning an owner-approved launcher at <code>&lt;workspace&gt;/desktop-qa/start-mcp.sh</code>.
+The launcher accepts the run ID, validates its lease, provides the desktop driver over stdio, and
+cleans up the test session when it exits. No server listens on the network.</p>
+<p>Rusuban acquires the named machine before starting the worker&#39;s Codex session. The desktop tools
+check its current lease and expose X11 window discovery, screenshots and input. Record the virtual display in
+the test results. Physical displays, Wayland and hardware acceleration need their own tests.</p>
 <h2 id="your-own-desktop">Your own desktop</h2>
 <p>Add it with <code>--owner &lt;your GitHub login&gt;</code>.</p>
 <ul>
