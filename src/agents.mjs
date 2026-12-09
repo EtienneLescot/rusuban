@@ -465,7 +465,7 @@ export function assemblePrompt({
 	parts.push(contextOf({ p, kind, run, config, pending, task }));
 	if (desktopQa)
 		parts.push(
-			`# Desktop QA\n\nRusuban reserves ${desktopQa} for this run before the session starts. Use the rusuban_desktop_qa tools on its isolated Linux X11 display. Report results separately from physical Wayland and GPU checks.`,
+			`# Desktop QA\n\nRusuban reserves ${desktopQa} for this run before the session starts. Use the rusuban_desktop_qa tools only in its enrolled graphical test session. Record the platform and any display or hardware limits in the evidence.`,
 		);
 	if (mission.trim())
 		parts.push(`# Your ${kind === "task" ? "task" : "mission"}\n\n${mission.trim()}`);
@@ -666,7 +666,7 @@ export const queued = (lock) => read(queueName(lock), []);
 // A run's status, read again only when its file changed: the page lists every run at each update,
 // and on Windows opening a file costs far more than looking at its time and size. A run settled
 // (ended, or its retry asked for) is never written again, so listing the runs does not even look
-// at it: a run is a directory of runs/, which the listing reads.
+// at it: a run is a directory of runs/, which the listing reads. The inode distinguishes atomic replacements with the same timestamp and length.
 const statuses = new Map(); // status file → { key, status }
 const settled = (s) =>
 	!!s.retriedBy || (!!s.endedAt && !["queued", "running", "limited"].includes(s.state));
@@ -680,7 +680,7 @@ function statusOf(id, listed, file = homePath(statusName(id))) {
 		statuses.delete(file);
 		return null;
 	}
-	const key = `${st.mtimeMs}:${st.size}`;
+	const key = `${st.ino}:${st.mtimeMs}:${st.size}`;
 	if (hit?.key === key) return hit.status;
 	const status = read(statusName(id), null);
 	statuses.set(file, { key, status });
@@ -1115,7 +1115,7 @@ export async function executeRun(
 			run: id,
 			project: run.project,
 			machine: run.desktopQa,
-			reason: `Isolated X11 QA for ${run.items[0]}`,
+			reason: `Desktop QA for ${run.items[0]}`,
 			pid: process.pid,
 			waitMs: 0,
 		}).catch((error) => ({ state: "error", error }));

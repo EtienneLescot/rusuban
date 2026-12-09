@@ -134,6 +134,21 @@ test("a recently observed external lease holds back matching desktop work only",
 	assert.deepEqual(launched, [other.id, waiting.id]);
 });
 
+test("reading a run recognizes a replaced status with the same size and timestamp", () => {
+	saveConfig(desktopConfig);
+	const { id } = startDesktop("replace-status", "o/r#1");
+	const file = homePath(`runs/${id}/status.json`);
+	const previous = readRun(id);
+	const minute = new Date("2026-01-01T00:00:00.000Z");
+	fs.utimesSync(file, minute, minute);
+	assert.equal(readRun(id).attempt, previous.attempt);
+	const bytes = fs.statSync(file).size;
+	write(`runs/${id}/status.json`, { ...previous, attempt: previous.attempt + 1 });
+	fs.utimesSync(file, minute, minute);
+	assert.equal(fs.statSync(file).size, bytes);
+	assert.equal(readRun(id).attempt, previous.attempt + 1);
+});
+
 test("a busy desktop requeues the same run with a backoff and preserves its work", async () => {
 	saveConfig(desktopConfig);
 	const { id } = startDesktop("wait-vivo", "o/r#1");
