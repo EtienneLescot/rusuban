@@ -206,15 +206,35 @@ private func invoke(_ name: String, _ args: [String: Any]) async throws -> [[Str
     case "drag":
         let start = try point(args, x: "start_x", y: "start_y")
         let end = try point(args, x: "end_x", y: "end_y")
+        // Core Graphics pairs the press, movement, and release using a shared event number.
+        let eventNumber = Int64.random(in: 1...Int64(Int32.max))
+        func postDragEvent(_ type: CGEventType, at location: CGPoint) throws {
+            let event = try mouse(type, at: location, button: .left)
+            event.setIntegerValueField(.mouseEventNumber, value: eventNumber)
+            event.post(tap: .cghidEventTap)
+        }
         try mouse(.mouseMoved, at: start, button: .left).post(tap: .cghidEventTap)
         try await Task.sleep(for: .milliseconds(100))
-        try mouse(.leftMouseDown, at: start, button: .left).post(tap: .cghidEventTap)
-        for step in 1...12 {
-            let ratio = CGFloat(step) / 12
-            let at = CGPoint(x: start.x + (end.x - start.x) * ratio, y: start.y + (end.y - start.y) * ratio)
-            try mouse(.leftMouseDragged, at: at, button: .left).post(tap: .cghidEventTap)
+        var lastPosition = start
+        try postDragEvent(.leftMouseDown, at: start)
+        do {
+            for step in 1...12 {
+                try await Task.sleep(for: .milliseconds(16))
+                let ratio = CGFloat(step) / 12
+                let location = CGPoint(
+                    x: start.x + (end.x - start.x) * ratio,
+                    y: start.y + (end.y - start.y) * ratio
+                )
+                try postDragEvent(.leftMouseDragged, at: location)
+                lastPosition = location
+            }
+            // Give the destination time to accept the native drag before releasing the button.
+            try await Task.sleep(for: .milliseconds(100))
+            try postDragEvent(.leftMouseUp, at: lastPosition)
+        } catch {
+            try? postDragEvent(.leftMouseUp, at: lastPosition)
+            throw error
         }
-        try mouse(.leftMouseUp, at: end, button: .left).post(tap: .cghidEventTap)
     case "scroll":
         let dx: Int32
         let dy: Int32
