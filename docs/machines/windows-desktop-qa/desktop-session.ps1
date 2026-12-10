@@ -36,6 +36,16 @@ function Assert-Lease([string]$run) {
         throw 'This worker no longer holds the guest desktop QA lease.'
     }
 }
+function Read-DesktopLine([IO.StreamReader]$reader,[string]$run) {
+    $read=$reader.ReadLineAsync()
+    if (!$run) {
+        if (!$read.Wait(15000)) { throw 'The guest desktop QA connection did not provide a worker ID.' }
+    } else {
+        # A dead SSH client must not keep the only pipe instance after its run ends.
+        while (!$read.Wait(2000)) { Assert-Lease $run }
+    }
+    return $read.GetAwaiter().GetResult()
+}
 function Move-Pointer([int]$x,[int]$y) {
     $point=[Drawing.Point]::new($x,$y)
     if (![Windows.Forms.Screen]::PrimaryScreen.Bounds.Contains($point)) { throw 'Point is outside the guest display.' }
@@ -153,14 +163,15 @@ $security=[IO.Pipes.PipeSecurity]::new()
 $security.SetAccessRuleProtection($true,$false)
 $security.AddAccessRule([IO.Pipes.PipeAccessRule]::new($sid,[IO.Pipes.PipeAccessRights]::FullControl,[Security.AccessControl.AccessControlType]::Allow))
 while ($true) {
-    $pipe=[IO.Pipes.NamedPipeServerStream]::new('RusubanDesktopQA',[IO.Pipes.PipeDirection]::InOut,1,[IO.Pipes.PipeTransmissionMode]::Byte,[IO.Pipes.PipeOptions]::None,4096,4096,$security)
+    $pipe=[IO.Pipes.NamedPipeServerStream]::new('RusubanDesktopQA',[IO.Pipes.PipeDirection]::InOut,1,[IO.Pipes.PipeTransmissionMode]::Byte,[IO.Pipes.PipeOptions]::Asynchronous,4096,4096,$security)
     try {
         $pipe.WaitForConnection()
         $reader=[IO.StreamReader]::new($pipe,[Text.Encoding]::UTF8,$false,4096,$true)
         $writer=[IO.StreamWriter]::new($pipe,[Text.UTF8Encoding]::new($false),4096,$true)
         $writer.AutoFlush=$true
-        $run=$reader.ReadLine()
-        while ($null -ne ($line=$reader.ReadLine())) {
+        $run=Read-DesktopLine $reader
+        if ($null -eq $run) { continue }
+        while ($null -ne ($line=Read-DesktopLine $reader $run)) {
             $message=$line | ConvertFrom-Json
             if ($null -eq $message.id) { continue }
             try {
