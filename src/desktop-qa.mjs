@@ -95,7 +95,11 @@ async function currentLease(run, machineName, { config, status, probe, now, aliv
 		!alive(worker.pid)
 	)
 		throw new Error("This run has no authorized desktop QA machine.");
-	const { lease } = await probe(machine);
+	const { lease, state, said } = await probe(machine);
+	if (state === "offline" || said)
+		throw new Error(
+			`Desktop QA could not verify the lease on ${machineName}. Retry this tool in the assigned run.`,
+		);
 	const expires = Date.parse(lease?.expires);
 	if (
 		lease?.instance !== os.hostname() ||
