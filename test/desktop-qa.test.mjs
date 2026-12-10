@@ -98,7 +98,11 @@ test("dedicated native drivers use the configured SSH account and platform launc
 	assert.ok(encoded);
 	assert.equal(
 		Buffer.from(encoded[1], "base64").toString("utf16le"),
-		String.raw`& (Join-Path $HOME 'rusuban-qa\desktop-qa\start-mcp.ps1') '${run}'; exit $LASTEXITCODE`,
+		[
+			"$ErrorActionPreference = 'Stop'",
+			String.raw`try { & (Join-Path $HOME 'rusuban-qa\desktop-qa\start-mcp.ps1') '${run}'; exit 0 }`,
+			"catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }",
+		].join("\n"),
 	);
 });
 
@@ -140,4 +144,21 @@ test("desktop tools reject invalid arguments, another project, expired leases an
 		assert.equal(responses[0].result.isError, true);
 		assert.deepEqual(calls, []);
 	}
+});
+
+test("desktop transport errors include a bounded startup diagnostic", async () => {
+	const { responses } = await runProxy([call(1, "doctor")], {
+		connect: (_machine, onStderr) => ({
+			async request() {
+				onStderr(`${"x".repeat(500)}\nThe guest desktop pipe timed out.\r\n`);
+				throw new Error("The desktop driver exited (1).");
+			},
+			async close() {},
+		}),
+	});
+	const response = responses[0].result;
+	assert.equal(response.isError, true);
+	assert.match(response.content[0].text, /^The desktop driver exited \(1\)\./);
+	assert.match(response.content[0].text, /The guest desktop pipe timed out\.$/);
+	assert.ok(response.content[0].text.length < 400);
 });

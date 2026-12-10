@@ -94,7 +94,12 @@ export function desktopQaCommand(machine, run) {
 	if (!RUN.test(run)) throw new Error("Invalid desktop QA run ID.");
 	if (machine.os === "windows") {
 		const start = psAt(machine.workspace, "desktop-qa/start-mcp.ps1");
-		const { cmd, args } = sshArgs(machine, `& ${start} ${psq(run)}; exit $LASTEXITCODE`);
+		const script = [
+			"$ErrorActionPreference = 'Stop'",
+			`try { & ${start} ${psq(run)}; exit 0 }`,
+			"catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }",
+		].join("\n");
+		const { cmd, args } = sshArgs(machine, script);
 		return [cmd, "-T", ...args];
 	}
 	const start = shAt(machine.workspace, "desktop-qa/start-mcp.sh");
