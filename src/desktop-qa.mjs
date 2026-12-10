@@ -139,7 +139,11 @@ export async function serveDesktopQa(
 		probe = probeMachine,
 		now = Date.now,
 		alive = isAlive,
-		connect = (machine) => connectCodex({ command: desktopQaCommand(machine, run) }),
+		connect = (machine, onStderr) =>
+			connectCodex({
+				command: desktopQaCommand(machine, run),
+				onStderr: machine.os === "windows" ? onStderr : undefined,
+			}),
 	} = {},
 ) {
 	if (
@@ -151,6 +155,7 @@ export async function serveDesktopQa(
 	const deps = { config, status, probe, now, alive };
 	let client;
 	let since;
+	let transportError = "";
 	try {
 		for await (const line of readline.createInterface({ input, crlfDelay: Infinity })) {
 			let message;
@@ -190,7 +195,10 @@ export async function serveDesktopQa(
 					}
 					if (!client) {
 						since = lease.since;
-						client = connect(lease.machine);
+						transportError = "";
+						client = connect(lease.machine, (chunk) => {
+							transportError = (transportError + chunk).slice(-320);
+						});
 						const hello = await client.request(
 							"initialize",
 							{
@@ -212,10 +220,14 @@ export async function serveDesktopQa(
 						Math.max(1, Math.min(30_000, lease.expires - now())),
 					);
 					send({ id, result });
+					transportError = "";
 				} catch (error) {
 					await client?.close();
 					client = undefined;
-					send({ id, result: { isError: true, content: [{ type: "text", text: error.message }] } });
+					const details = transportError.trim().replace(/\s+/g, " ");
+					transportError = "";
+					const text = details ? `${error.message} ${details}` : error.message;
+					send({ id, result: { isError: true, content: [{ type: "text", text }] } });
 				}
 			} else send({ id, error: { code: -32601, message: "Unknown desktop QA method" } });
 		}
