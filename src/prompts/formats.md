@@ -102,9 +102,15 @@ mission in a file of your working folder (context, what to do, what not to do, w
 
 `rusuban worker start <name> <item> <mission.md>`
 
-For an isolated Linux X11 QA mission on a dedicated machine enrolled as `desktop-qa`, append
-`--desktop-qa <machine>` when using Codex. Rusuban acquires the machine lease before starting the
-session.
+For graphical QA with Codex, use `rusuban machine list` to find a dedicated machine enrolled with
+`desktop-qa` for the platform the project requires. Start its worker with
+`rusuban worker start <name> <item> <mission.md> --desktop-qa <machine>`.
+Rusuban reserves the machine and supplies its scoped desktop tools before starting the worker.
+
+When a project requires several platforms for a PR, start each remaining platform after the
+preceding worker on that item finishes. Include the verified results for the same PR head in the
+next mission. Keep the overall proof pending until all required platform checks pass. Record an
+unavailable platform and follow the project's retry rules.
 
 `<name>` is lowercase letters, digits and dashes. `rusuban worker list` shows the workers; at most the
 configured number run at once. Past it, a worker you start waits its turn and starts by itself when one
