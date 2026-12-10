@@ -29,6 +29,9 @@ jobs:
       - run: npm ci
       - run: npm run lint
       - run: npm test
+      - name: Test the leased Linux desktop transport
+        if: runner.os == 'Linux' && matrix.node == 22
+        run: python3 -B -m unittest discover -s docs/machines/linux-desktop-qa -v
       # rusuban.dev is built into docs/: a page edited without a rebuild fails here.
       - run: node scripts/site.mjs --check
 
