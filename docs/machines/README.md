@@ -77,6 +77,11 @@ must verify the machine lease and the target session before providing screenshot
 Rusuban also checks the worker's lease before each tool call. Use a private, account-local connection
 between the launcher and the GUI process.
 
+Workers with `--desktop-qa` use their existing reservation and the `rusuban_desktop_qa` tools to
+test staged packages. When launching an app through the machine's configured helper, pass the
+assigned worker ID. The separate `rusuban lease --repo` command provisions a source checkout for
+remote shell work.
+
 - **Linux X11**. Provision the approved launcher at `<workspace>/desktop-qa/start-mcp.sh`. On the
   Vivo, its Xvfb display provides screenshots and coordinate input. Window discovery and focus
   require a window manager. Report the virtual display in the results. Physical Wayland, hardware

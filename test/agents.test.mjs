@@ -298,6 +298,20 @@ test("a prompt is the product prompt, the frame, the rules with their source, th
 	});
 	assert.ok(worker.startsWith("# You are a worker") && worker.trimEnd().endsWith("Fix #12."));
 	assert.ok(!worker.includes("# Judgments, cards and workers"));
+	assert.ok(!worker.includes("# Desktop QA"));
+
+	const desktopWorker = assemblePrompt({
+		kind: "worker",
+		project: "demo",
+		mission: "Test the staged package.",
+		config,
+		run: "worker-qa",
+		desktopQa: "vivo",
+	});
+	const desktopInstructions = desktopWorker.split("# Desktop QA\n")[1];
+	assert.match(desktopInstructions, /already reserved vivo for run worker-qa/);
+	assert.match(desktopInstructions, /rusuban_desktop_qa in its enrolled graphical test session/);
+	assert.match(desktopInstructions, /`rusuban lease --repo` for separate remote shell work/);
 
 	const pending = {
 		answers: [

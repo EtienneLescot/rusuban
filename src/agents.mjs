@@ -465,7 +465,13 @@ export function assemblePrompt({
 	parts.push(contextOf({ p, kind, run, config, pending, task }));
 	if (desktopQa)
 		parts.push(
-			`# Desktop QA\n\nRusuban reserves ${desktopQa} for this run before the session starts. Use the rusuban_desktop_qa tools only in its enrolled graphical test session. Record the platform and any display or hardware limits in the evidence.`,
+			[
+				"# Desktop QA",
+				"",
+				`Rusuban has already reserved ${desktopQa} for run ${run} and releases it at the end. Use rusuban_desktop_qa in its enrolled graphical test session. Give that same run ID to the machine's configured launcher if it needs one.`,
+				"",
+				"The existing desktop lease covers testing staged artifacts. Reserve `rusuban lease --repo` for separate remote shell work that needs a source checkout. Record the platform and any display or hardware limits in the evidence.",
+			].join("\n"),
 		);
 	if (mission.trim())
 		parts.push(`# Your ${kind === "task" ? "task" : "mission"}\n\n${mission.trim()}`);
