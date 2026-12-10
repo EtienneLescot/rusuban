@@ -129,6 +129,44 @@ test("advertising tools needs no SSH; the proxy checks the worker lease before d
 	);
 });
 
+test("the leased Linux proxy waits for a preceding click before relaying drag", async () => {
+	const clickStarted = Promise.withResolvers();
+	const clickFinished = Promise.withResolvers();
+	const actions = [];
+	const testRun = runProxy(
+		[
+			call(1, "click", { x: 10, y: 20 }),
+			call(2, "drag", { start_x: 10, start_y: 20, end_x: 50, end_y: 80 }),
+		],
+		{
+			connect: () => ({
+				async request(method, { name }) {
+					if (method === "initialize") return { protocolVersion: "2024-11-05" };
+					actions.push(name);
+					if (name === "click") {
+						clickStarted.resolve();
+						await clickFinished.promise;
+					}
+					return { content: [{ type: "text", text: name }] };
+				},
+				notify() {},
+				async close() {},
+			}),
+		},
+	);
+	await clickStarted.promise;
+	await new Promise(setImmediate);
+	const beforeReply = [...actions];
+	clickFinished.resolve();
+	const { responses } = await testRun;
+	assert.deepEqual(beforeReply, ["click"]);
+	assert.deepEqual(actions, ["click", "drag"]);
+	assert.deepEqual(
+		responses.map(({ id }) => id),
+		[1, 2],
+	);
+});
+
 test("desktop tools reject invalid arguments, another project, expired leases and non-workers", async () => {
 	const invalid = [
 		{},
