@@ -187,6 +187,7 @@ export async function serveDesktopQa(
 				try {
 					const args = toolArgs(params);
 					let lease = await currentLease(run, machineName, deps);
+					const oneRequestPerConnection = lease.machine.os === "windows";
 					if (args.name === "launch_openscreen" && lease.machine.os !== "macos")
 						throw new Error("The installed OpenScreen launcher is available on macOS only.");
 					if (client && since !== lease.since) {
@@ -199,26 +200,33 @@ export async function serveDesktopQa(
 						client = connect(lease.machine, (chunk) => {
 							transportError = (transportError + chunk).slice(-320);
 						});
-						const hello = await client.request(
-							"initialize",
-							{
-								protocolVersion: MCP_PROTOCOL,
-								clientInfo: { name: DESKTOP_QA_MCP, version: "0.1.0" },
-								capabilities: {},
-							},
-							Math.max(1, Math.min(20_000, lease.expires - now())),
-						);
-						if (hello.protocolVersion !== MCP_PROTOCOL)
-							throw new Error("The desktop QA driver reported an unsupported protocol.");
-						client.notify("notifications/initialized");
-						lease = await currentLease(run, machineName, deps);
-						if (lease.since !== since) throw new Error("The desktop QA lease changed.");
+						// The Windows SSH launcher forwards one operation and exits after its reply.
+						if (!oneRequestPerConnection) {
+							const hello = await client.request(
+								"initialize",
+								{
+									protocolVersion: MCP_PROTOCOL,
+									clientInfo: { name: DESKTOP_QA_MCP, version: "0.1.0" },
+									capabilities: {},
+								},
+								Math.max(1, Math.min(20_000, lease.expires - now())),
+							);
+							if (hello.protocolVersion !== MCP_PROTOCOL)
+								throw new Error("The desktop QA driver reported an unsupported protocol.");
+							client.notify("notifications/initialized");
+							lease = await currentLease(run, machineName, deps);
+							if (lease.since !== since) throw new Error("The desktop QA lease changed.");
+						}
 					}
 					const result = await client.request(
 						"tools/call",
 						args,
 						Math.max(1, Math.min(30_000, lease.expires - now())),
 					);
+					if (oneRequestPerConnection) {
+						await client.close();
+						client = undefined;
+					}
 					send({ id, result });
 					transportError = "";
 				} catch (error) {
