@@ -71,9 +71,7 @@ private func key(_ code: CGKeyCode, flags: CGEventFlags = [], text: [UInt16] = [
 
 private func press(_ input: String) throws {
     let keys: [String: CGKeyCode] = [
-        "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9,
-        "b": 11, "q": 12, "w": 13, "e": 14, "r": 15, "y": 16, "t": 17, "o": 31, "u": 32, "i": 34,
-        "p": 35, "return": 36, "enter": 36, "l": 37, "j": 38, "k": 40, "n": 45, "m": 46, "tab": 48,
+        "return": 36, "enter": 36, "tab": 48,
         "space": 49, "backspace": 51, "delete": 51, "escape": 53, "esc": 53, "home": 115, "end": 119,
         "left": 123, "right": 124, "down": 125, "up": 126,
     ]
@@ -83,11 +81,14 @@ private func press(_ input: String) throws {
         "shift": .maskShift,
     ]
     let parts = input.lowercased().split(separator: "+").map(String.init)
-    guard let last = parts.last, let code = keys[last] else { throw DriverError("Unsupported key.") }
+    guard let last = parts.last else { throw DriverError("Unsupported key.") }
     var flags: CGEventFlags = []
     for part in parts.dropLast() {
         guard let flag = modifiers[part] else { throw DriverError("Unsupported modifier.") }
         flags.insert(flag)
+    }
+    guard let code = keys[last] ?? shortcutLetterKeyCode(last, flags: flags) else {
+        throw DriverError("Unsupported key for the current keyboard layout.")
     }
     try key(code, flags: flags)
 }
