@@ -162,3 +162,31 @@ test("desktop transport errors include a bounded startup diagnostic", async () =
 	assert.match(response.content[0].text, /The guest desktop pipe timed out\.$/);
 	assert.ok(response.content[0].text.length < 400);
 });
+
+test("Windows desktop tools use a fresh connection for each operation", async () => {
+	const connections = [];
+	const { responses } = await runProxy([call(1, "doctor"), call(2, "list_windows")], {
+		config: () => ({ machines: [{ ...machine, os: "windows" }] }),
+		connect: () => {
+			const calls = [];
+			connections.push(calls);
+			return {
+				async request(method, { name }) {
+					calls.push([method, name]);
+					return { content: [{ type: "text", text: name }] };
+				},
+				async close() {
+					calls.push(["close"]);
+				},
+			};
+		},
+	});
+	assert.deepEqual(connections, [
+		[["tools/call", "doctor"], ["close"]],
+		[["tools/call", "list_windows"], ["close"]],
+	]);
+	assert.deepEqual(
+		responses.map(({ result }) => result.content[0].text),
+		["doctor", "list_windows"],
+	);
+});
