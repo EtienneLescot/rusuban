@@ -167,6 +167,24 @@ test("the leased Linux proxy waits for a preceding click before relaying drag", 
 	);
 });
 
+test("desktop lease probe failures allow a fresh attempt in the same assigned run", async () => {
+	let probes = 0;
+	const { responses, calls } = await runProxy(
+		[call(1, "click", { x: 10, y: 20 }), call(2, "screenshot", { max_width: 800 })],
+		{
+			probe: async () =>
+				++probes === 1 ? { lease: null, state: "offline", said: "SSH probe timed out" } : { lease },
+		},
+	);
+	assert.equal(responses[0].result.isError, true);
+	assert.match(responses[0].result.content[0].text, /Retry this tool in the assigned run/);
+	assert.deepEqual(responses[1].result.content[0], { type: "image", data: "example" });
+	assert.deepEqual(
+		calls.filter(([method]) => method === "tools/call"),
+		[["tools/call", { name: "screenshot", arguments: { max_width: 800 } }]],
+	);
+});
+
 test("desktop tools reject invalid arguments, another project, expired leases and non-workers", async () => {
 	const invalid = [
 		{},
