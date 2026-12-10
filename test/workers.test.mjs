@@ -414,7 +414,7 @@ test("short of room, a worker waits with the reason in its status, and starts on
 	const { id, state } = start("fix-13", "o/r#13");
 	assert.equal(state, "queued");
 	assert.ok(!launched.includes(id));
-	assert.match(readRun(id).step, /^Waits for room: 4\.2 GB free on .+, 10 GB needed$/);
+	assert.match(readRun(id).step, /^Waits for room: 4\.2 GB free at .+, 10 GB needed$/);
 	// A drive unplugged has no room either: the queues go on.
 	disk.free = () => {
 		throw new Error("ENOENT: no such drive");
@@ -425,4 +425,17 @@ test("short of room, a worker waits with the reason in its status, and starts on
 	kickQueues();
 	assert.ok(launched.includes(id));
 	assert.equal(readRun(id).step, null);
+});
+
+test("worker space checks name the resolved worktree location", () => {
+	const target = homePath("qa-drive", "worktrees");
+	fs.mkdirSync(target, { recursive: true });
+	fs.symlinkSync(target, homePath("worktrees"), "junction");
+	const resolved = fs.realpathSync.native(target);
+	disk.free = (location) => (location === resolved ? 4.2e9 : 100e9);
+
+	const { id, state } = start("fix-13", "o/r#13");
+
+	assert.equal(state, "queued");
+	assert.equal(readRun(id).step, `Waits for room: 4.2 GB free at ${resolved}, 10 GB needed`);
 });

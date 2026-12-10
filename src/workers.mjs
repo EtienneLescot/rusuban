@@ -216,11 +216,16 @@ export async function sweep(config) {
 // ponytail: one threshold for every instance; a setting if a small disk needs another.
 export const MIN_FREE_GB = 10;
 export const ROOM = "Waits for room";
+
+function existingAncestor(dir) {
+	let at = path.resolve(dir);
+	while (!fs.existsSync(at) && path.dirname(at) !== at) at = path.dirname(at);
+	return at;
+}
+
 export const disk = {
 	free: (dir) => {
-		let at = path.resolve(dir);
-		while (!fs.existsSync(at) && path.dirname(at) !== at) at = path.dirname(at);
-		const s = fs.statfsSync(at);
+		const s = fs.statfsSync(existingAncestor(dir));
 		return s.bavail * s.bsize;
 	},
 };
@@ -228,15 +233,15 @@ export const disk = {
 // read (a drive unplugged) has none.
 export function lowOnRoom(config) {
 	for (const dir of [homePath("worktrees"), workRootOf(config)]) {
-		const root = path.parse(path.resolve(dir)).root;
-		let gb;
+		let location = path.resolve(dir);
 		try {
-			gb = disk.free(dir) / 1e9;
+			location = fs.realpathSync.native(existingAncestor(location));
+			const gb = disk.free(location) / 1e9;
+			if (gb < MIN_FREE_GB)
+				return `${ROOM}: ${gb.toFixed(1)} GB free at ${location}, ${MIN_FREE_GB} GB needed`;
 		} catch {
-			return `${ROOM}: ${root} cannot be read`;
+			return `${ROOM}: ${location} cannot be read`;
 		}
-		if (gb < MIN_FREE_GB)
-			return `${ROOM}: ${gb.toFixed(1)} GB free on ${root}, ${MIN_FREE_GB} GB needed`;
 	}
 	return null;
 }
