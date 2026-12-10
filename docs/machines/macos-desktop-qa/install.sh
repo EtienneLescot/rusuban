@@ -19,7 +19,7 @@ agent="$HOME/Library/LaunchAgents/org.rusuban.desktop-qa.plist"
 source_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 build=$(mktemp -d "$workspace/.desktop-build.XXXXXXXX")
 trap 'rm -f "$build/DesktopQA"; rmdir "$build"' EXIT
-xcrun swiftc -parse-as-library "$source_dir/DesktopQA.swift" -o "$build/DesktopQA"
+xcrun swiftc -parse-as-library "$source_dir/DesktopQA.swift" "$source_dir/KeyboardShortcuts.swift" -o "$build/DesktopQA"
 
 mkdir -p "$driver" "$bundle/Contents/MacOS" "$(dirname "$agent")"
 install -m 700 "$build/DesktopQA" "$binary"
