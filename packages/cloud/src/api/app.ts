@@ -1249,6 +1249,102 @@ export function createApiApp(options: ApiAppOptions = {}): OpenAPIHono<{
 
 	app.openapi(
 		createRoute({
+			method: "delete",
+			path: "/api/v1/projects/{id}/releases/{tag}",
+			tags: ["Release Candidate"],
+			request: {
+				params: z.object({
+					id: z.string().min(1),
+					tag: z.string().min(1),
+				}),
+			},
+			responses: {
+				200: {
+					description: "RC campaign deleted",
+					content: { "application/json": { schema: z.record(z.string(), z.unknown()) } },
+				},
+				401: { description: "Unauthorized" },
+			},
+		}),
+		async (c) => {
+			const denied = await requireHuman(c);
+			if (denied) return denied;
+
+			const { id: projectId, tag } = c.req.valid("param");
+			const principal = c.get("principal");
+			const result = await c.env.PROJECT_DO.getByName(projectId).deleteRcCampaign(tag);
+			await recordAuditLog(c.env, {
+				projectId,
+				actor: principal?.actor ?? "unknown",
+				actorRole: principal?.role ?? "owner",
+				action: "rc.delete",
+				targetType: "rc_campaign",
+				targetId: tag,
+				payload: { deleted: result.deleted },
+			});
+			return c.json({ ok: true, tag, deleted: result.deleted });
+		},
+	);
+
+	app.openapi(
+		createRoute({
+			method: "post",
+			path: "/api/v1/projects/{id}/scenarios",
+			tags: ["Release Candidate"],
+			request: {
+				params: z.object({ id: z.string().min(1) }),
+				body: {
+					content: {
+						"application/json": {
+							schema: z.object({
+								scenarios: z
+									.array(
+										z.object({
+											id: z.string().min(1),
+											domain: z.string().min(1),
+											title: z.string().min(1),
+											priority: z.enum(["P0", "P1", "P2", "P3"]).default("P1"),
+											gate: z
+												.enum(["smoke-core", "release-blocker", "core", "advisory"])
+												.default("core"),
+											mode: z
+												.enum(["static", "animated-sequence", "measurement", "human-only"])
+												.default("static"),
+											watchPaths: z.array(z.string()).default([]),
+											platforms: z
+												.array(z.enum(["macos", "windows", "linux"]))
+												.default(["macos", "windows", "linux"]),
+											holdout: z.boolean().default(false),
+										}),
+									)
+									.min(1),
+							}),
+						},
+					},
+				},
+			},
+			responses: {
+				200: {
+					description: "Scenarios upserted into project catalog",
+					content: { "application/json": { schema: z.record(z.string(), z.unknown()) } },
+				},
+				401: { description: "Unauthorized" },
+			},
+		}),
+		async (c) => {
+			const denied = await requireHumanOrCi(c);
+			if (denied) return denied;
+
+			const { id: projectId } = c.req.valid("param");
+			const { scenarios } = c.req.valid("json");
+			const res =
+				await c.env.PROJECT_DO.getByName(projectId).upsertHoldoutScenariosBatch(scenarios);
+			return c.json({ ok: true, ...res });
+		},
+	);
+
+	app.openapi(
+		createRoute({
 			method: "post",
 			path: "/api/v1/webhooks/github",
 			tags: ["GitHub"],

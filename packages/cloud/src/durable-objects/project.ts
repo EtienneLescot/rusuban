@@ -786,6 +786,26 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 		);
 	}
 
+	upsertHoldoutScenariosBatch(
+		scenarios: Array<{
+			id: string;
+			domain: string;
+			title: string;
+			priority: RcPriority;
+			gate: RcGateKind;
+			mode: "static" | "animated-sequence" | "measurement" | "human-only";
+			watchPaths: string[];
+			platforms: RunnerOs[];
+			holdout?: boolean;
+			spec?: Record<string, unknown>;
+		}>,
+	): { count: number } {
+		for (const s of scenarios) {
+			this.upsertHoldoutScenario(s);
+		}
+		return { count: scenarios.length };
+	}
+
 	listHoldoutScenarios(includeSpec = false, role?: McpRole): HoldoutScenarioRecord[] {
 		const rows = this.ctx.storage.sql
 			.exec<{
@@ -1051,6 +1071,15 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 		const evaluated = this.evaluateRcCampaign(input.tag);
 		if (!evaluated) throw new Error(`RC campaign ${input.tag} missing after start`);
 		return evaluated;
+	}
+
+	deleteRcCampaign(tag: string): { deleted: boolean } {
+		const existing = this.ctx.storage.sql
+			.exec<{ tag: string }>("SELECT tag FROM rc_campaigns WHERE tag = ?", tag)
+			.toArray();
+		if (existing.length === 0) return { deleted: false };
+		this.ctx.storage.sql.exec("DELETE FROM rc_campaigns WHERE tag = ?", tag);
+		return { deleted: true };
 	}
 
 	evaluateRcCampaign(tag: string): RcCampaignRecord | null {

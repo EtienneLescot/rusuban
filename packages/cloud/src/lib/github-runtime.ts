@@ -56,6 +56,8 @@ export interface SyncProjectResult {
 	rulesErrors: string[];
 	todoCount: number;
 	autoMergedPrs: number[];
+	parityScenariosSynced?: number;
+	trackedRcTags?: string[];
 	error?: string;
 }
 
@@ -121,6 +123,53 @@ export async function syncProjectWithGitHub(
 		rules,
 	});
 
+	// Best-effort sync of optional `parity/` QA catalog & latest GitHub RC/pre-releases
+	// (automatically tracks new RCs with exact 3-OS SHA-256 digests and smart delta changedFiles)
+	let parityScenariosSynced = 0;
+	const trackedRcTags: string[] = [];
+	try {
+		const scenarios = await plugin.readParityCatalog(repo, branch);
+		if (scenarios.length > 0) {
+			const res = await stub.upsertHoldoutScenariosBatch(scenarios);
+			parityScenariosSynced = res.count;
+		}
+	} catch {
+		// Optional parity catalog may be absent or inaccessible in some repos
+	}
+
+	try {
+		const releases = await plugin.listRecentReleases(repo, 8);
+		const rcReleases = releases.filter(
+			(r) => r.prerelease || /(?:^|[.\-_])rc[.\-_]?\d+/i.test(r.tag),
+		);
+		// Sync the latest 2 RC releases (oldest first) so prevTag carry-over resolves cleanly
+		const windowRcs = rcReleases.slice(0, 2).reverse();
+		for (let idx = 0; idx < windowRcs.length; idx += 1) {
+			const rel = windowRcs[idx];
+			if (!rel) continue;
+			const prevRel = idx > 0 ? windowRcs[idx - 1] : rcReleases[2];
+			const changedFiles = prevRel
+				? await plugin.compareCommitsChangedFiles(
+						repo,
+						prevRel.targetCommitish || prevRel.tag,
+						rel.targetCommitish || rel.tag,
+					)
+				: [];
+			await stub.startRcCampaign({
+				projectId,
+				tag: rel.tag,
+				commitSha: rel.targetCommitish || rel.tag,
+				expectedSha256: rel.expectedSha256,
+				prevTag: prevRel?.tag,
+				changedFiles,
+				githubIssueUrl: rel.htmlUrl,
+			});
+			trackedRcTags.push(rel.tag);
+		}
+	} catch {
+		// Releases API is optional in tests or repos without releases
+	}
+
 	// Server-side autonomous merge (at most 1 eligible PR per sync, strictly when Merge Switch is armed)
 	const autoMergedPrs: number[] = [];
 	if (synced.mergeSwitch.armed && synced.autoMergeCandidate) {
@@ -176,6 +225,8 @@ export async function syncProjectWithGitHub(
 		rulesErrors: rules.errors,
 		todoCount: synced.todoCount,
 		autoMergedPrs,
+		parityScenariosSynced,
+		trackedRcTags,
 	};
 }
 
