@@ -5,6 +5,7 @@ import type {
 	RcReleaseCampaign,
 	RcVerdict,
 	RunnerOs,
+	WorkflowMode,
 } from "../types/factory";
 
 export const SDLC_PHASES: PhaseDefinition[] = [
@@ -17,6 +18,20 @@ export const SDLC_PHASES: PhaseDefinition[] = [
 	{ id: "rc", label: "RC", shortLabel: "RC" },
 	{ id: "delivered", label: "Delivery", shortLabel: "Deliv" },
 ];
+
+export const SDLC_PHASES_RELEASE_TRAIN: PhaseDefinition[] = [
+	{ id: "discovery", label: "Prétriage", shortLabel: "Triage" },
+	{ id: "mockup", label: "Maquette", shortLabel: "Maq" },
+	{ id: "spec", label: "Spec", shortLabel: "Spec" },
+	{ id: "dev", label: "Dev", shortLabel: "Dev" },
+	{ id: "ci", label: "CI", shortLabel: "CI" },
+	{ id: "qa_critical", label: "QA Critique", shortLabel: "QA" },
+	{ id: "merged", label: "Mergé (main)", shortLabel: "Main" },
+];
+
+export function getPhasesForMode(mode?: WorkflowMode): PhaseDefinition[] {
+	return mode === "release-train" ? SDLC_PHASES_RELEASE_TRAIN : SDLC_PHASES;
+}
 
 export const PLATFORM_ORDER: RunnerOs[] = ["macos", "linux", "windows"];
 

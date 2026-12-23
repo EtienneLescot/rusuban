@@ -479,4 +479,25 @@ describe("@rusuban/web Dashboard", () => {
 		const sentBody = JSON.parse(String(waiverCall?.[1]?.body)) as { expiresAt?: string };
 		expect(sentBody.expiresAt).toBe("2027-01-15T23:59:59Z");
 	});
+
+	it("renders Plugins & Règles page with GitHub App 1-click setup, workflowMode switch, and Merge Switch", async () => {
+		render(<App />);
+		await waitReady();
+
+		const nav = screen.getByRole("navigation", { name: "Les 4 piliers" });
+		fireEvent.click(within(nav).getByRole("link", { name: /Plugins & Règles/i }));
+		expect(window.location.pathname).toBe("/p/openscreen/plugins");
+
+		expect(screen.getByText(/Plugin GitHub \(GitHub App\)/i)).toBeInTheDocument();
+		expect(
+			screen.getByRole("link", { name: /Créer la GitHub App \(1 clic\)/i }),
+		).toBeInTheDocument();
+		expect(screen.getByText(/GitLab Issues & MRs/i)).toBeInTheDocument();
+		expect(screen.getByText(/Jira \/ Linear/i)).toBeInTheDocument();
+
+		// Switch workflowMode to Release Train and toggle Merge Switch
+		fireEvent.click(screen.getByRole("button", { name: /Release Train/i }));
+		fireEvent.click(screen.getByRole("button", { name: /Armer les merges serveur/i }));
+		expect(await screen.findByText(/Merges ARMÉS/i)).toBeInTheDocument();
+	});
 });

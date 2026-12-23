@@ -6,6 +6,7 @@ export type RunnerOs = "macos" | "windows" | "linux";
 export type TrustMode = "dedicated-qa" | "ephemeral-vm" | "personal";
 export type OsControlMode = "root-daemon" | "standard";
 export type Tier = 0 | 1 | 2;
+export type WorkflowMode = "release-train" | "continuous";
 export type SdlcPhase =
 	| "discovery"
 	| "mockup"
@@ -13,6 +14,7 @@ export type SdlcPhase =
 	| "dev"
 	| "ci"
 	| "qa_critical"
+	| "merged"
 	| "rc"
 	| "delivered";
 
@@ -46,6 +48,9 @@ export interface CloudEnv {
 	CF_ACCESS_CLIENT_SECRET?: string;
 	GITHUB_WEBHOOK_SECRET?: string;
 	GITHUB_TOKEN?: string;
+	GITHUB_APP_ID?: string;
+	GITHUB_APP_PRIVATE_KEY?: string;
+	GITHUB_APP_SLUG?: string;
 	RUNNER_BOOTSTRAP_SECRET?: string;
 	CI_AUTH_TOKEN?: string;
 	MCP_AUTH_SECRET?: string;

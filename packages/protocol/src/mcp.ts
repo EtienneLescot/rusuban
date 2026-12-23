@@ -6,10 +6,15 @@ import type { ScenarioCatalogEntry } from "./rc.js";
 export const MCP_TOOL_NAMES = [
 	"project_list",
 	"project_register",
+	"project_sync_source",
 	"feature_create",
 	"feature_status",
 	"feature_check_gate",
 	"feature_advance_phase",
+	"maintainer_todo",
+	"item_judge",
+	"github_approve_fork_ci",
+	"github_post_comment",
 	"decision_create_card",
 	"decision_list",
 	"fleet_find_runner",
@@ -44,6 +49,10 @@ export const MCP_FORBIDDEN_FR091_TOOLS = [
 	"waiver_approve",
 	"rc_grant_waiver",
 	"gate_bypass",
+	"merge_pr",
+	"pr_merge",
+	"merge_switch_arm",
+	"set_merge_switch",
 ] as const;
 
 export const MCP_RESOURCE_TEMPLATES = [
@@ -72,14 +81,18 @@ export const MCP_ROLE_PROFILES: Record<McpRole, McpRoleProfile> = {
 	discovery: {
 		role: "discovery",
 		description:
-			"Discovery & specification agent: reads project status, registers projects/intents, and creates decision cards.",
+			"Discovery & specification agent: reads project status, registers projects/intents, judges open issues/PRs, and creates decision cards.",
 		tools: [
 			"project_list",
 			"project_register",
+			"project_sync_source",
 			"feature_create",
 			"feature_status",
 			"feature_check_gate",
 			"feature_advance_phase",
+			"maintainer_todo",
+			"item_judge",
+			"github_post_comment",
 			"decision_create_card",
 			"decision_list",
 		],
@@ -90,13 +103,18 @@ export const MCP_ROLE_PROFILES: Record<McpRole, McpRoleProfile> = {
 	dev: {
 		role: "dev",
 		description:
-			"Developer agent: runs dev probes, ACP tasks, and uploads evidence. Holdout internals are hidden.",
+			"Developer agent: runs dev probes, ACP tasks, approves audited fork CI, and uploads evidence. Holdout internals are hidden.",
 		tools: [
 			"project_list",
+			"project_sync_source",
 			"feature_create",
 			"feature_status",
 			"feature_check_gate",
 			"feature_advance_phase",
+			"maintainer_todo",
+			"item_judge",
+			"github_approve_fork_ci",
+			"github_post_comment",
 			"decision_create_card",
 			"decision_list",
 			"fleet_find_runner",

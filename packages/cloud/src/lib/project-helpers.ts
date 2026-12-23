@@ -27,7 +27,7 @@ import type {
 	RcScenarioCell,
 	RcScenarioRow,
 } from "../durable-objects/project.js";
-import type { RunnerOs, SdlcPhase, Tier } from "../types/env.js";
+import type { RunnerOs, SdlcPhase, Tier, WorkflowMode } from "../types/env.js";
 
 export {
 	assertMcpResourceAccess,
@@ -68,12 +68,19 @@ export interface FeatureGateContext {
 	ciGreen: boolean;
 	qaCriticalPassed: boolean;
 	rcVerdict?: RcVerdictKind;
+	workflowMode?: WorkflowMode;
 }
 
-const TIER_PHASE_ORDER: Record<Tier, readonly SdlcPhase[]> = {
+const TIER_PHASE_ORDER_CONTINUOUS: Record<Tier, readonly SdlcPhase[]> = {
 	0: ["discovery", "dev", "ci", "rc", "delivered"],
 	1: ["discovery", "spec", "dev", "ci", "qa_critical", "rc", "delivered"],
 	2: ["discovery", "mockup", "spec", "dev", "ci", "qa_critical", "rc", "delivered"],
+};
+
+const TIER_PHASE_ORDER_RELEASE_TRAIN: Record<Tier, readonly SdlcPhase[]> = {
+	0: ["discovery", "dev", "ci", "merged"],
+	1: ["discovery", "spec", "dev", "ci", "qa_critical", "merged"],
+	2: ["discovery", "mockup", "spec", "dev", "ci", "qa_critical", "merged"],
 };
 
 export function evaluateFeatureGateForDo(
@@ -85,7 +92,11 @@ export function evaluateFeatureGateForDo(
 	checks: GateCheckResult[];
 	blockingReasons: string[];
 } {
-	const order = TIER_PHASE_ORDER[ctx.tier];
+	const mode: WorkflowMode = ctx.workflowMode ?? "continuous";
+	const order =
+		mode === "release-train"
+			? TIER_PHASE_ORDER_RELEASE_TRAIN[ctx.tier]
+			: TIER_PHASE_ORDER_CONTINUOUS[ctx.tier];
 	const idx = order.indexOf(ctx.phase);
 	const nextPhase = idx >= 0 && idx + 1 < order.length ? (order[idx + 1] ?? null) : null;
 	if (!nextPhase) {
@@ -106,6 +117,7 @@ export function evaluateFeatureGateForDo(
 		},
 		nextPhase as WorkflowPhase,
 		{
+			workflowMode: mode,
 			briefApproved: ctx.hasApprovedBriefCard,
 			mockupApproved: ctx.hasApprovedMockupCard,
 			specApproved: ctx.hasApprovedSpecCard,

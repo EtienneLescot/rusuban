@@ -10,10 +10,15 @@ import {
 	fetchDashboardOverview,
 	type GrantWaiverPayload,
 	grantWaiver,
+	importLocalJudgmentsApi,
+	mergePrApi,
 	registerProjectApi,
 	releaseRunnerLease,
+	setMergeSwitchApi,
+	syncProjectSourceApi,
 } from "./api/client";
 import { ErrorBoundary } from "./components/ErrorBoundary";
+import { PluginsRulesView } from "./components/PluginsRulesView";
 import { QualityControlView } from "./components/QualityControlView";
 import { RcPromotionView } from "./components/RcPromotionView";
 import { RunnersView } from "./components/RunnersView";
@@ -28,12 +33,13 @@ import type {
 	PillarId,
 	QualitySubTab,
 	Tier,
+	WorkflowMode,
 } from "./types/factory";
 
 const PILLAR_TITLES: Record<PillarId, { title: string; subtitle: string }> = {
 	workflow: {
 		title: "Workflow",
-		subtitle: "Pipeline SDLC Tier 0/1/2, gates déterministes & Human Decision Inbox",
+		subtitle: "Prétriage agentique, pipeline SDLC, 8 verrous PR & Human Decision Inbox",
 	},
 	runners: {
 		title: "Runners & machines de dev",
@@ -46,6 +52,10 @@ const PILLAR_TITLES: Record<PillarId, { title: string; subtitle: string }> = {
 	rc: {
 		title: "RC & promotion",
 		subtitle: "Matrice multi-OS, Smart Carry-Over, SHA-256 & waivers propriétaires",
+	},
+	plugins: {
+		title: "Plugins & Règles",
+		subtitle: "GitHub App, origines d'intentions (GitHub/GitLab/Jira), .rusuban/ & Merge Switch",
 	},
 };
 
@@ -82,7 +92,9 @@ export function App() {
 	const [projName, setProjName] = useState("");
 	const [projRepo, setProjRepo] = useState("");
 	const [projBranch, setProjBranch] = useState("main");
+	const [projMode, setProjMode] = useState<WorkflowMode>("release-train");
 	const [savingProject, setSavingProject] = useState(false);
+	const [syncingGitHub, setSyncingGitHub] = useState(false);
 
 	// New Intention modal state
 	const [newIntentOpen, setNewIntentOpen] = useState(false);
@@ -203,6 +215,7 @@ export function App() {
 					name: projName.trim(),
 					repo: projRepo.trim(),
 					defaultBranch: projBranch.trim() || "main",
+					workflowMode: projMode,
 				},
 				overview.mode === "demo",
 			);
@@ -414,6 +427,111 @@ export function App() {
 		});
 	}
 
+	async function handleSyncGitHub() {
+		setSyncingGitHub(true);
+		try {
+			const res = await syncProjectSourceApi(overview.project.id, overview.mode === "demo");
+			showToast(
+				`Synchro GitHub OK : ${res.prs} PR(s), ${res.issues} issue(s), ${res.todoCount} à prétrier.`,
+			);
+			await loadOverview(overview.project.id, route.demo);
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : "Échec de la synchro GitHub";
+			showToast(`Synchro GitHub : ${msg}`, "error");
+		} finally {
+			setSyncingGitHub(false);
+		}
+	}
+
+	async function handleToggleMergeSwitch(armed: boolean) {
+		try {
+			const next = await setMergeSwitchApi(overview.project.id, armed, overview.mode === "demo");
+			setOverview((prev) => ({
+				...prev,
+				maintainer: prev.maintainer
+					? { ...prev.maintainer, mergeSwitch: next }
+					: {
+							workflowMode: prev.project.workflowMode ?? "release-train",
+							mergeSwitch: next,
+							githubAuthMode: "unconfigured",
+							syncedAt: null,
+							rules: null,
+							stats: {
+								openPrs: 0,
+								openIssues: 0,
+								merged7d: 0,
+								judgmentsStored: 0,
+								todoCount: 0,
+							},
+						},
+			}));
+			showToast(
+				armed
+					? "Merge Switch ARMÉ — le serveur peut merger les PRs dont les 8 verrous sont verts."
+					: "Merge Switch en PAUSE — aucun merge automatique ne sera exécuté.",
+			);
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : "Erreur";
+			showToast(`Impossible de basculer le Merge Switch : ${msg}`, "error");
+		}
+	}
+
+	async function handleChangeWorkflowMode(mode: WorkflowMode) {
+		try {
+			const updated = await registerProjectApi(
+				{
+					id: overview.project.id,
+					name: overview.project.name,
+					repo: overview.project.repo,
+					defaultBranch: overview.project.defaultBranch,
+					workflowMode: mode,
+				},
+				overview.mode === "demo",
+			);
+			setOverview((prev) => ({
+				...prev,
+				project: { ...prev.project, workflowMode: updated.workflowMode ?? mode },
+				maintainer: prev.maintainer ? { ...prev.maintainer, workflowMode: mode } : prev.maintainer,
+			}));
+			showToast(
+				mode === "release-train"
+					? "Mode Release Train activé (Intentions → main, puis coupe RC)."
+					: "Mode Continu activé (Intentions → RC → Delivery).",
+			);
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : "Erreur";
+			showToast(`Impossible de modifier le mode : ${msg}`, "error");
+		}
+	}
+
+	async function handleImportJudgments(items: Record<string, unknown>) {
+		try {
+			const res = await importLocalJudgmentsApi(
+				overview.project.id,
+				items,
+				overview.mode === "demo",
+			);
+			showToast(
+				`Import terminé : ${res.importedItems} jugement(s) et ${res.openedCards} carte(s) importés.`,
+			);
+			await loadOverview(overview.project.id, route.demo);
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : "Erreur d'import";
+			showToast(`Échec de l'import : ${msg}`, "error");
+		}
+	}
+
+	async function handleMergePr(prNumber: number, headSha?: string) {
+		try {
+			await mergePrApi(overview.project.id, prNumber, headSha, overview.mode === "demo");
+			showToast(`PR #${prNumber} mergée sur son SHA exact.`);
+			await loadOverview(overview.project.id, route.demo);
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : "Merge refusé";
+			showToast(`Merge PR #${prNumber} refusé : ${msg}`, "error");
+		}
+	}
+
 	const activeReleaseTag = route.releaseTag || overview.activeReleaseTag;
 	const activeRelease =
 		overview.releases.find((r) => r.tag === activeReleaseTag) ?? overview.releases[0];
@@ -454,6 +572,11 @@ export function App() {
 				totalRunnersCount={overview.runners.length}
 				rcVerdict={activeRelease?.verdict ?? "NEEDS_OWNER_DECISION"}
 				activeReleaseTag={activeReleaseTag}
+				githubConnected={
+					overview.mode === "demo" ||
+					(overview.maintainer?.githubAuthMode !== undefined &&
+						overview.maintainer.githubAuthMode !== "unconfigured")
+				}
 				demoMode={overview.mode === "demo"}
 				onToggleDemoMode={() => navigate({ demo: !route.demo })}
 			/>
@@ -510,6 +633,29 @@ export function App() {
 						</div>
 					</div>
 					<div className="topbar-actions">
+						{overview.maintainer && (
+							<button
+								type="button"
+								className={`btn btn-sm ${overview.maintainer.mergeSwitch.armed ? "btn-approve" : ""}`}
+								onClick={() =>
+									void handleToggleMergeSwitch(!overview.maintainer?.mergeSwitch.armed)
+								}
+								title="Merge Switch propriétaire (FR-091)"
+							>
+								{overview.maintainer.mergeSwitch.armed ? "Merges : ARMÉS" : "Merges : PAUSE"}
+							</button>
+						)}
+						{overview.project.repo && (
+							<button
+								type="button"
+								className="btn btn-sm"
+								disabled={syncingGitHub}
+								onClick={() => void handleSyncGitHub()}
+								title="Synchroniser PRs, Issues et .rusuban/ depuis GitHub"
+							>
+								{syncingGitHub ? "Sync GitHub..." : "↻ Sync GitHub"}
+							</button>
+						)}
 						{activeReleaseTag && <span className="tag mono">{activeReleaseTag}</span>}
 						<button
 							type="button"
@@ -529,6 +675,7 @@ export function App() {
 					>
 						{route.pillar === "workflow" && (
 							<WorkflowView
+								workflowMode={overview.maintainer?.workflowMode ?? overview.project.workflowMode}
 								features={overview.features}
 								cards={overview.cards}
 								selectedIntentRef={route.intentRef}
@@ -549,6 +696,7 @@ export function App() {
 									})
 								}
 								onAnswerCard={handleAnswerCard}
+								onMergePr={handleMergePr}
 							/>
 						)}
 
@@ -600,6 +748,18 @@ export function App() {
 								onGrantWaiver={handleGrantWaiver}
 								onCutRc={handleCutRc}
 								onOpenFullEvidence={(bundleId) => handleJumpToEvidence(bundleId, 0)}
+							/>
+						)}
+
+						{route.pillar === "plugins" && (
+							<PluginsRulesView
+								project={overview.project}
+								maintainer={overview.maintainer}
+								demoMode={overview.mode === "demo"}
+								onSyncNow={handleSyncGitHub}
+								onToggleMergeSwitch={handleToggleMergeSwitch}
+								onChangeWorkflowMode={handleChangeWorkflowMode}
+								onImportJudgments={handleImportJudgments}
 							/>
 						)}
 					</ErrorBoundary>
@@ -668,6 +828,21 @@ export function App() {
 										onChange={(e) => setProjBranch(e.target.value)}
 									/>
 								</div>
+							</div>
+							<div className="field">
+								<label htmlFor="proj-mode">Mode de workflow</label>
+								<select
+									id="proj-mode"
+									value={projMode}
+									onChange={(e) => setProjMode(e.target.value as WorkflowMode)}
+								>
+									<option value="release-train">
+										Release Train (Client lourd / SDK : Intention → Mergé sur main, puis coupe RC)
+									</option>
+									<option value="continuous">
+										Continu (Web / SaaS : Intention → RC → Delivery)
+									</option>
+								</select>
 							</div>
 							<div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
 								<button type="button" className="btn" onClick={() => setNewProjectOpen(false)}>

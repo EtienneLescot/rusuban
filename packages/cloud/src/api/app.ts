@@ -1,10 +1,19 @@
 import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
+import { exchangeGitHubAppManifestCode } from "@rusuban/plugin-github";
+import { type ItemJudgment, ItemJudgmentSchema } from "@rusuban/protocol";
 import {
 	resolveUploadSigningSecret,
 	signUploadToken,
 	verifyGitHubWebhookSignature,
 } from "../lib/crypto.js";
 import { buildLiveDashboardOverview } from "../lib/dashboard-adapter.js";
+import {
+	createGitHubPluginFromEnv,
+	findProjectIdByRepo,
+	renderGitHubCallbackHtml,
+	renderGitHubSetupHtml,
+	syncProjectWithGitHub,
+} from "../lib/github-runtime.js";
 import {
 	createProjectFeature,
 	cutProjectRc,
@@ -192,14 +201,16 @@ export function createApiApp(options: ApiAppOptions = {}): OpenAPIHono<{
 			const projectStub = c.env.PROJECT_DO.getByName(projectId);
 			const fleetStub = c.env.FLEET_COORDINATOR.getByName("global");
 
-			const [meta, features, cards, runners, campaigns, rawBundles] = await Promise.all([
-				projectStub.getProjectMeta(),
-				projectStub.listFeatures(),
-				projectStub.listCards(),
-				fleetStub.listRunners(),
-				projectStub.listRcCampaigns(),
-				projectStub.listEvidenceBundles(releaseQuery),
-			]);
+			const [meta, features, cards, runners, campaigns, rawBundles, maintainerState] =
+				await Promise.all([
+					projectStub.getProjectMeta(),
+					projectStub.listFeatures(),
+					projectStub.listCards(),
+					fleetStub.listRunners(),
+					projectStub.listRcCampaigns(),
+					projectStub.listEvidenceBundles(releaseQuery),
+					projectStub.getMaintainerState(),
+				]);
 
 			const d1Match = registeredProjects.find((p) => p.id === projectId);
 			const projectSummary = meta ??
@@ -208,6 +219,7 @@ export function createApiApp(options: ApiAppOptions = {}): OpenAPIHono<{
 					name: projectId,
 					repo: "",
 					defaultBranch: "main",
+					workflowMode: "release-train" as const,
 				};
 
 			const projects = registeredProjects.some((p) => p.id === projectSummary.id)
@@ -215,6 +227,7 @@ export function createApiApp(options: ApiAppOptions = {}): OpenAPIHono<{
 				: [projectSummary, ...registeredProjects];
 
 			const activeReleaseTag = releaseQuery || campaigns[0]?.tag || "";
+			const ghPlugin = createGitHubPluginFromEnv(c.env);
 
 			return c.json(
 				buildLiveDashboardOverview({
@@ -226,8 +239,313 @@ export function createApiApp(options: ApiAppOptions = {}): OpenAPIHono<{
 					campaigns,
 					rawBundles,
 					activeReleaseTag,
+					maintainer: {
+						...maintainerState,
+						githubAuthMode: ghPlugin.auth.mode,
+						githubAppSlug: c.env.GITHUB_APP_SLUG,
+					},
 				}),
 			);
+		},
+	);
+
+	// ── GitHub Plugin Setup (1-click Manifest), Sync, Merge Switch & Local Import ─────────────
+
+	app.openapi(
+		createRoute({
+			method: "get",
+			path: "/api/v1/plugins/github/status",
+			tags: ["Plugins"],
+			responses: {
+				200: {
+					description: "GitHub plugin auth mode, webhook URL, and connected installations",
+					content: { "application/json": { schema: z.record(z.string(), z.unknown()) } },
+				},
+				401: { description: "Unauthorized" },
+			},
+		}),
+		async (c) => {
+			const denied = await requireHuman(c);
+			if (denied) return denied;
+
+			const plugin = createGitHubPluginFromEnv(c.env);
+			const origin = new URL(c.req.url).origin;
+			let installations: Array<{
+				id: number;
+				accountLogin: string;
+				accountType: string;
+				appSlug?: string;
+			}> = [];
+			let installationError: string | undefined;
+			if (plugin.auth.mode === "github-app") {
+				try {
+					installations = await plugin.auth.listInstallations();
+				} catch (err) {
+					installationError = err instanceof Error ? err.message : String(err);
+				}
+			}
+			const slug = c.env.GITHUB_APP_SLUG || installations[0]?.appSlug || "";
+			return c.json({
+				provider: "github",
+				capabilities: ["intent-source", "scm-ci"],
+				authMode: plugin.auth.mode,
+				appIdConfigured: Boolean(c.env.GITHUB_APP_ID),
+				appSlug: slug,
+				installUrl: slug
+					? `https://github.com/apps/${encodeURIComponent(slug)}/installations/new`
+					: "",
+				setupUrl: `${origin}/api/v1/plugins/github/setup`,
+				webhookUrl: `${origin}/api/v1/webhooks/github`,
+				installations,
+				...(installationError ? { installationError } : {}),
+			});
+		},
+	);
+
+	app.get("/api/v1/plugins/github/setup", async (c) => {
+		const denied = await requireHuman(c);
+		if (denied) return denied;
+		const origin = new URL(c.req.url).origin;
+		const name = c.req.query("name") || undefined;
+		return c.html(renderGitHubSetupHtml(origin, name));
+	});
+
+	app.get("/api/v1/plugins/github/callback", async (c) => {
+		const denied = await requireHuman(c);
+		if (denied) return denied;
+		const code = c.req.query("code");
+		if (!code) {
+			return c.json({ error: "Missing GitHub App manifest code" }, 400);
+		}
+		const origin = new URL(c.req.url).origin;
+		const converted = await exchangeGitHubAppManifestCode(code);
+		return c.html(renderGitHubCallbackHtml(origin, converted));
+	});
+
+	app.openapi(
+		createRoute({
+			method: "post",
+			path: "/api/v1/projects/{id}/sync",
+			tags: ["Plugins"],
+			request: {
+				params: z.object({ id: z.string().min(1) }),
+			},
+			responses: {
+				200: {
+					description: "Project synced with GitHub (PRs, issues, .rusuban/ rules, 8 gates)",
+					content: { "application/json": { schema: z.record(z.string(), z.unknown()) } },
+				},
+				400: { description: "Sync failed or GitHub auth not configured" },
+				401: { description: "Unauthorized" },
+			},
+		}),
+		async (c) => {
+			const denied = await requireHumanOrCi(c);
+			if (denied) return denied;
+
+			const { id: projectId } = c.req.valid("param");
+			const result = await syncProjectWithGitHub(c.env, projectId);
+			if (!result.ok) {
+				return c.json(result, 400);
+			}
+			return c.json(result);
+		},
+	);
+
+	app.openapi(
+		createRoute({
+			method: "post",
+			path: "/api/v1/projects/{id}/merge-switch",
+			tags: ["Workflow"],
+			request: {
+				params: z.object({ id: z.string().min(1) }),
+				body: {
+					content: {
+						"application/json": {
+							schema: z.object({ armed: z.boolean() }),
+						},
+					},
+				},
+			},
+			responses: {
+				200: {
+					description: "Human-only Merge Switch toggled (FR-091)",
+					content: { "application/json": { schema: z.record(z.string(), z.unknown()) } },
+				},
+				401: { description: "Unauthorized" },
+			},
+		}),
+		async (c) => {
+			const denied = await requireHuman(c);
+			if (denied) return denied;
+
+			const { id: projectId } = c.req.valid("param");
+			const { armed } = c.req.valid("json");
+			const principal = c.get("principal");
+			if (!principal) return c.json({ error: "Unauthorized" }, 401);
+
+			const state = await c.env.PROJECT_DO.getByName(projectId).setMergeSwitch(
+				armed,
+				principal.actor,
+			);
+			await recordAuditLog(c.env, {
+				projectId,
+				actor: principal.actor,
+				actorRole: principal.role,
+				action: armed ? "merge_switch.arm" : "merge_switch.pause",
+				targetType: "project",
+				targetId: projectId,
+			});
+			return c.json({ ok: true, mergeSwitch: state });
+		},
+	);
+
+	app.openapi(
+		createRoute({
+			method: "post",
+			path: "/api/v1/projects/{id}/import-judgments",
+			tags: ["Plugins"],
+			request: {
+				params: z.object({ id: z.string().min(1) }),
+				body: {
+					content: {
+						"application/json": {
+							schema: z.object({
+								items: z.record(z.string(), z.unknown()),
+							}),
+						},
+					},
+				},
+			},
+			responses: {
+				200: {
+					description: "Local Rusuban judgment.json imported into ProjectDO",
+					content: { "application/json": { schema: z.record(z.string(), z.unknown()) } },
+				},
+				401: { description: "Unauthorized" },
+			},
+		}),
+		async (c) => {
+			const denied = await requireHuman(c);
+			if (denied) return denied;
+
+			const { id: projectId } = c.req.valid("param");
+			const body = c.req.valid("json");
+			const principal = c.get("principal");
+			if (!principal) return c.json({ error: "Unauthorized" }, 401);
+
+			const sanitized: Record<string, ItemJudgment> = {};
+			for (const [k, raw] of Object.entries(body.items)) {
+				const parsed = ItemJudgmentSchema.safeParse(raw);
+				if (parsed.success) {
+					sanitized[k] = parsed.data;
+				}
+			}
+			const result = await c.env.PROJECT_DO.getByName(projectId).importLocalJudgments({
+				items: sanitized,
+				importedBy: principal.actor,
+			});
+			await recordAuditLog(c.env, {
+				projectId,
+				actor: principal.actor,
+				actorRole: principal.role,
+				action: "judgments.import",
+				targetType: "project",
+				targetId: projectId,
+				payload: {
+					importedItems: result.importedItems,
+					openedCards: result.openedCards,
+				},
+			});
+			return c.json({
+				ok: true,
+				importedItems: result.importedItems,
+				openedCards: result.openedCards,
+			});
+		},
+	);
+
+	app.openapi(
+		createRoute({
+			method: "post",
+			path: "/api/v1/projects/{id}/prs/{number}/merge",
+			tags: ["Workflow"],
+			request: {
+				params: z.object({
+					id: z.string().min(1),
+					number: z.coerce.number().int().positive(),
+				}),
+				body: {
+					content: {
+						"application/json": {
+							schema: z.object({
+								headSha: z.string().optional(),
+							}),
+						},
+					},
+				},
+			},
+			responses: {
+				200: {
+					description: "Human-authorized server merge executed on exact head SHA (FR-091)",
+					content: { "application/json": { schema: z.record(z.string(), z.unknown()) } },
+				},
+				400: { description: "Blocking gates or moved head SHA" },
+				401: { description: "Unauthorized" },
+				404: { description: "PR not found in synced snapshot" },
+			},
+		}),
+		async (c) => {
+			const denied = await requireHuman(c);
+			if (denied) return denied;
+
+			const { id: projectId, number } = c.req.valid("param");
+			const body = c.req.valid("json");
+			const principal = c.get("principal");
+			if (!principal) return c.json({ error: "Unauthorized" }, 401);
+
+			const stub = c.env.PROJECT_DO.getByName(projectId);
+			const target = await stub.getPrForMerge(number);
+			if (!target) {
+				return c.json({ error: `PR #${number} not found in live snapshot (sync first)` }, 404);
+			}
+			if (body.headSha && body.headSha !== target.pr.head) {
+				return c.json(
+					{
+						error: `PR #${number} head moved (${body.headSha.slice(0, 8)} -> ${target.pr.head.slice(0, 8)}); re-verify before merging`,
+					},
+					400,
+				);
+			}
+			if (!target.humanMergeEligible) {
+				return c.json(
+					{
+						error: `Merge blocked by mandatory gates: ${target.blockingHumanGates.map((g) => `${g.name} (${g.detail})`).join("; ")}`,
+						blockingGates: target.blockingHumanGates,
+					},
+					400,
+				);
+			}
+
+			const plugin = createGitHubPluginFromEnv(c.env);
+			const merged = await plugin.mergeChangeRequest({
+				repo: target.pr.repo,
+				number,
+				method: target.mergeMethod,
+				headSha: target.pr.head,
+			});
+
+			await recordAuditLog(c.env, {
+				projectId,
+				actor: principal.actor,
+				actorRole: principal.role,
+				action: "pr.human_merge",
+				targetType: "pr",
+				targetId: `${target.pr.repo}#${number}`,
+				payload: { headSha: target.pr.head, method: target.mergeMethod, merged: merged.merged },
+			});
+
+			return c.json({ ok: merged.merged, ...merged });
 		},
 	);
 
@@ -269,6 +587,7 @@ export function createApiApp(options: ApiAppOptions = {}): OpenAPIHono<{
 								name: z.string().min(1),
 								repo: z.string().default(""),
 								defaultBranch: z.string().default("main"),
+								workflowMode: z.enum(["release-train", "continuous"]).default("release-train"),
 							}),
 						},
 					},
@@ -333,6 +652,7 @@ export function createApiApp(options: ApiAppOptions = {}): OpenAPIHono<{
 										"dev",
 										"ci",
 										"qa_critical",
+										"merged",
 										"rc",
 										"delivered",
 									])
@@ -849,17 +1169,35 @@ export function createApiApp(options: ApiAppOptions = {}): OpenAPIHono<{
 			}
 
 			const repoObj = payload.repository as { name?: string; full_name?: string } | undefined;
-			const projectId = repoObj?.name || "default";
+			const plugin = createGitHubPluginFromEnv(c.env);
+			const parsedEvent = plugin.parseWebhookEvent(event, payload);
+			const matchedProjectId = repoObj?.full_name
+				? await findProjectIdByRepo(c.env, repoObj.full_name)
+				: null;
+			const projectId = matchedProjectId || repoObj?.name || "default";
 
 			if (event === "check_suite" || event === "workflow_run") {
-				const ref = (payload.workflow_run as { head_branch?: string } | undefined)?.head_branch;
-				const conclusion = (payload.workflow_run as { conclusion?: string } | undefined)
-					?.conclusion;
+				const ref = parsedEvent.headBranch;
+				const conclusion = parsedEvent.ciConclusion;
 				if (ref && conclusion) {
 					await c.env.PROJECT_DO.getByName(projectId).markFeatureChecks(ref, {
 						ciGreen: conclusion === "success",
 					});
 				}
+			}
+
+			if (parsedEvent.shouldSyncRepo && matchedProjectId && plugin.auth.mode !== "unconfigured") {
+				c.executionCtx.waitUntil(
+					syncProjectWithGitHub(c.env, matchedProjectId, plugin).catch((err) => {
+						console.error(
+							JSON.stringify({
+								message: "webhook repo sync failed",
+								projectId: matchedProjectId,
+								error: err instanceof Error ? err.message : String(err),
+							}),
+						);
+					}),
+				);
 			}
 
 			await recordAuditLog(c.env, {

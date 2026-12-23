@@ -1,6 +1,7 @@
 import type { FeatureRecord, RcCampaignRecord } from "../durable-objects/project.js";
-import type { CloudEnv, RunnerOs, SdlcPhase, Tier } from "../types/env.js";
+import type { CloudEnv, RunnerOs, SdlcPhase, Tier, WorkflowMode } from "../types/env.js";
 import type { ProjectSummaryDto } from "./dashboard-adapter.js";
+import { createGitHubPluginFromEnv } from "./github-runtime.js";
 
 export function normalizeProjectSlug(raw: string): string {
 	return raw
@@ -13,14 +14,30 @@ export function normalizeProjectSlug(raw: string): string {
 export async function listRegisteredProjects(env: CloudEnv): Promise<ProjectSummaryDto[]> {
 	try {
 		const res = await env.DB.prepare(
-			"SELECT id, name, repo, default_branch FROM projects ORDER BY updated_at DESC",
-		).all<{ id: string; name: string; repo: string; default_branch: string }>();
-		return (res.results ?? []).map((r) => ({
-			id: r.id,
-			name: r.name,
-			repo: r.repo,
-			defaultBranch: r.default_branch || "main",
-		}));
+			"SELECT id, name, repo, default_branch, config_json FROM projects ORDER BY updated_at DESC",
+		).all<{
+			id: string;
+			name: string;
+			repo: string;
+			default_branch: string;
+			config_json?: string;
+		}>();
+		return (res.results ?? []).map((r) => {
+			let workflowMode: WorkflowMode = "release-train";
+			try {
+				const parsed = JSON.parse(r.config_json ?? "{}") as { workflowMode?: string };
+				if (parsed.workflowMode === "continuous") workflowMode = "continuous";
+			} catch {
+				// default
+			}
+			return {
+				id: r.id,
+				name: r.name,
+				repo: r.repo,
+				defaultBranch: r.default_branch || "main",
+				workflowMode,
+			};
+		});
 	} catch {
 		return [];
 	}
@@ -28,7 +45,13 @@ export async function listRegisteredProjects(env: CloudEnv): Promise<ProjectSumm
 
 export async function registerProject(
 	env: CloudEnv,
-	input: { id: string; name: string; repo: string; defaultBranch?: string },
+	input: {
+		id: string;
+		name: string;
+		repo: string;
+		defaultBranch?: string;
+		workflowMode?: WorkflowMode;
+	},
 ): Promise<ProjectSummaryDto> {
 	const id = normalizeProjectSlug(input.id);
 	if (!id) {
@@ -37,27 +60,30 @@ export async function registerProject(
 	const name = input.name.trim() || id;
 	const repo = input.repo.trim();
 	const defaultBranch = input.defaultBranch?.trim() || "main";
+	const workflowMode: WorkflowMode =
+		input.workflowMode === "continuous" ? "continuous" : "release-train";
 	const now = new Date().toISOString();
 
-	await env.PROJECT_DO.getByName(id).initProject({ id, name, repo, defaultBranch });
+	await env.PROJECT_DO.getByName(id).initProject({ id, name, repo, defaultBranch, workflowMode });
 
 	try {
 		await env.DB.prepare(
 			`INSERT INTO projects (id, name, repo, default_branch, config_json, created_at, updated_at)
-			 VALUES (?, ?, ?, ?, '{}', ?, ?)
+			 VALUES (?, ?, ?, ?, ?, ?, ?)
 			 ON CONFLICT(id) DO UPDATE SET
 			   name = excluded.name,
 			   repo = excluded.repo,
 			   default_branch = excluded.default_branch,
+			   config_json = excluded.config_json,
 			   updated_at = excluded.updated_at`,
 		)
-			.bind(id, name, repo, defaultBranch, now, now)
+			.bind(id, name, repo, defaultBranch, JSON.stringify({ workflowMode }), now, now)
 			.run();
 	} catch {
 		// Best-effort D1 sync when isolated unit tests run without migrations
 	}
 
-	return { id, name, repo, defaultBranch };
+	return { id, name, repo, defaultBranch, workflowMode };
 }
 
 export async function ensureProjectInD1(
@@ -212,31 +238,17 @@ export async function cutProjectRc(
 	let workflowDispatched = false;
 	let dispatchError: string | undefined;
 
-	if (input.dispatchWorkflow !== false && validRepo && env.GITHUB_TOKEN) {
-		try {
-			const res = await fetch(
-				`https://api.github.com/repos/${repo}/actions/workflows/prerelease.yml/dispatches`,
-				{
-					method: "POST",
-					headers: {
-						Accept: "application/vnd.github+json",
-						Authorization: `Bearer ${env.GITHUB_TOKEN}`,
-						"User-Agent": "rusuban-cloud",
-						"X-GitHub-Api-Version": "2022-11-28",
-					},
-					body: JSON.stringify({
-						ref: defaultBranch,
-						inputs: input.bump ? { bump: input.bump } : {},
-					}),
-				},
-			);
-			if (res.status === 204 || res.ok) {
-				workflowDispatched = true;
-			} else {
-				dispatchError = `GitHub dispatch HTTP ${res.status}`;
-			}
-		} catch (err) {
-			dispatchError = err instanceof Error ? err.message : String(err);
+	const ghPlugin = createGitHubPluginFromEnv(env);
+	if (input.dispatchWorkflow !== false && validRepo && ghPlugin.auth.mode !== "unconfigured") {
+		const res = await ghPlugin.dispatchReleaseWorkflow({
+			repo,
+			workflowFile: "prerelease.yml",
+			ref: defaultBranch,
+			inputs: input.bump ? { bump: input.bump } : {},
+		});
+		workflowDispatched = res.dispatched;
+		if (!res.dispatched && res.error) {
+			dispatchError = res.error;
 		}
 	}
 

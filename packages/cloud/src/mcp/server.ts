@@ -1,7 +1,9 @@
 import { type CallToolResult, McpServer, ResourceTemplate } from "@modelcontextprotocol/server";
+import { ItemJudgmentSchema } from "@rusuban/protocol";
 import { createMcpHandler } from "agents/mcp/server";
 import { z } from "zod";
 import { resolveUploadSigningSecret, signUploadToken } from "../lib/crypto.js";
+import { createGitHubPluginFromEnv, syncProjectWithGitHub } from "../lib/github-runtime.js";
 import {
 	assertMcpResourceAccess,
 	assertMcpToolAccess,
@@ -285,17 +287,118 @@ export function createRusubanMcpServer(env: CloudEnv, principal: AuthPrincipal):
 
 	registerScopedTool(
 		"project_register",
-		"Register or update a project (id, display name, GitHub owner/repo, default branch) on Rusuban Cloud.",
+		"Register or update a project (id, display name, GitHub owner/repo, default branch, workflowMode) on Rusuban Cloud.",
 		z.object({
 			id: z.string().min(1),
 			name: z.string().min(1),
 			repo: z.string().default(""),
 			defaultBranch: z.string().default("main"),
+			workflowMode: z.enum(["release-train", "continuous"]).default("release-train"),
 		}),
-		async ({ id, name, repo, defaultBranch }) => {
+		async ({ id, name, repo, defaultBranch, workflowMode }) => {
 			assertProjectScope(principal, id);
-			const project = await registerProject(env, { id, name, repo, defaultBranch });
+			const project = await registerProject(env, { id, name, repo, defaultBranch, workflowMode });
 			return jsonContent({ ok: true, project });
+		},
+	);
+
+	registerScopedTool(
+		"project_sync_source",
+		"Sync open PRs, issues, .rusuban/rules/*.md and .rusuban/locks.json from the connected SCM/IntentSource plugin (GitHub).",
+		z.object({
+			projectId: z.string().min(1),
+		}),
+		async ({ projectId }) => {
+			assertProjectScope(principal, projectId);
+			const result = await syncProjectWithGitHub(env, projectId);
+			return jsonContent(result);
+		},
+	);
+
+	registerScopedTool(
+		"maintainer_todo",
+		"Get the project's default-branch .rusuban/ rules, locks.json, and all open PRs/issues waiting for agentic pre-triage (unjudged, new-commit, ci-approval, lock-blocked, conflict, revisit-due).",
+		z.object({
+			projectId: z.string().min(1),
+		}),
+		async ({ projectId }) => {
+			assertProjectScope(principal, projectId);
+			const state = await env.PROJECT_DO.getByName(projectId).getMaintainerState();
+			return jsonContent({
+				workflowMode: state.workflowMode,
+				mergeSwitch: state.mergeSwitch,
+				syncedAt: state.syncedAt,
+				stats: state.stats,
+				rules: state.rules,
+				todo: state.todo,
+			});
+		},
+	);
+
+	registerScopedTool(
+		"item_judge",
+		"Record an agent's structured pre-triage judgment for an external PR or issue (bug vs feature, pr.auto, links, revisitAt, or pending decision card). Agents never merge or approve cards (FR-091).",
+		z.object({
+			projectId: z.string().min(1),
+			externalKey: z.string().min(1),
+			judgment: z.record(z.string(), z.unknown()),
+		}),
+		async ({ projectId, externalKey, judgment }) => {
+			assertProjectScope(principal, projectId);
+			const parsed = ItemJudgmentSchema.safeParse(judgment);
+			if (!parsed.success) {
+				return errorContent(`Invalid judgment payload: ${parsed.error.message}`);
+			}
+			const saved = await env.PROJECT_DO.getByName(projectId).recordItemJudgment({
+				externalKey,
+				judgment: parsed.data,
+				judgedBy: principal.actor,
+			});
+			return jsonContent({
+				ok: true,
+				...saved,
+				note: FR091_SAFE_CARD_NOTE,
+			});
+		},
+	);
+
+	registerScopedTool(
+		"github_approve_fork_ci",
+		"Approve awaiting GitHub Actions workflow runs for a contributor fork PR after auditing its diff.",
+		z.object({
+			projectId: z.string().min(1),
+			runIds: z.array(z.number().int().positive()).min(1),
+			reason: z.string().min(1),
+		}),
+		async ({ projectId, runIds, reason }) => {
+			assertProjectScope(principal, projectId);
+			const meta = await env.PROJECT_DO.getByName(projectId).getProjectMeta();
+			if (!meta?.repo) {
+				return errorContent(`Project "${projectId}" has no configured GitHub repo`);
+			}
+			const plugin = createGitHubPluginFromEnv(env);
+			const result = await plugin.approveForkWorkflowRuns(meta.repo, runIds);
+			return jsonContent({ ok: result.errors.length === 0, repo: meta.repo, reason, ...result });
+		},
+	);
+
+	registerScopedTool(
+		"github_post_comment",
+		"Post a factual English comment on a GitHub issue or pull request according to the repo's .rusuban/rules/.",
+		z.object({
+			projectId: z.string().min(1),
+			number: z.number().int().positive(),
+			body: z.string().min(1),
+		}),
+		async ({ projectId, number, body }) => {
+			assertProjectScope(principal, projectId);
+			const meta = await env.PROJECT_DO.getByName(projectId).getProjectMeta();
+			if (!meta?.repo) {
+				return errorContent(`Project "${projectId}" has no configured GitHub repo`);
+			}
+			const plugin = createGitHubPluginFromEnv(env);
+			const res = await plugin.postComment(meta.repo, number, body);
+			return jsonContent({ ok: true, repo: meta.repo, number, url: res.url });
 		},
 	);
 
@@ -308,7 +411,17 @@ export function createRusubanMcpServer(env: CloudEnv, principal: AuthPrincipal):
 			title: z.string().min(1),
 			tier: z.union([z.literal(0), z.literal(1), z.literal(2)]).default(1),
 			phase: z
-				.enum(["discovery", "mockup", "spec", "dev", "ci", "qa_critical", "rc", "delivered"])
+				.enum([
+					"discovery",
+					"mockup",
+					"spec",
+					"dev",
+					"ci",
+					"qa_critical",
+					"merged",
+					"rc",
+					"delivered",
+				])
 				.default("discovery"),
 			branch: z.string().default(""),
 			summary: z.string().default(""),
@@ -370,7 +483,17 @@ export function createRusubanMcpServer(env: CloudEnv, principal: AuthPrincipal):
 			projectId: z.string().min(1),
 			featureId: z.string().min(1),
 			targetPhase: z
-				.enum(["discovery", "mockup", "spec", "dev", "ci", "qa_critical", "rc", "delivered"])
+				.enum([
+					"discovery",
+					"mockup",
+					"spec",
+					"dev",
+					"ci",
+					"qa_critical",
+					"merged",
+					"rc",
+					"delivered",
+				])
 				.optional(),
 		}),
 		async ({ projectId, featureId, targetPhase }) => {

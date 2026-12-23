@@ -1,8 +1,10 @@
-export type PillarId = "workflow" | "runners" | "quality" | "rc";
+export type PillarId = "workflow" | "runners" | "quality" | "rc" | "plugins";
 
 export type QualitySubTab = "refract" | "e2e" | "evidence";
 
 export type Tier = 0 | 1 | 2;
+
+export type WorkflowMode = "release-train" | "continuous";
 
 export type SdlcPhase =
 	| "discovery"
@@ -11,8 +13,25 @@ export type SdlcPhase =
 	| "dev"
 	| "ci"
 	| "qa_critical"
+	| "merged"
 	| "rc"
 	| "delivered";
+
+export interface IntentOrigin {
+	provider: "github" | "gitlab" | "jira" | "linear" | "manual";
+	kind: "issue" | "pr" | "ticket" | "manual";
+	externalKey: string;
+	repo?: string;
+	number?: number;
+	url?: string;
+	author?: string | null;
+	isExternalContributor?: boolean;
+	headSha?: string;
+	headRef?: string;
+	headRepo?: string | null;
+	baseRef?: string;
+	linkedExternalKeys: string[];
+}
 
 export interface PhaseDefinition {
 	id: SdlcPhase;
@@ -40,6 +59,9 @@ export interface FeaturePipelineItem {
 	summary: string;
 	rcTag?: string;
 	updatedAt: string;
+	origin?: IntentOrigin;
+	mergeEligible?: boolean;
+	humanMergeEligible?: boolean;
 	gates: DeterministicGate[];
 }
 
@@ -292,6 +314,65 @@ export interface ProjectSummary {
 	name: string;
 	repo: string;
 	defaultBranch: string;
+	workflowMode?: WorkflowMode;
+}
+
+export interface RepoLocksConfig {
+	mergeMethod?: "merge" | "squash" | "rebase";
+	lockedPaths?: string[];
+	sizeExempt?: string[];
+	requiredChecks?: string[];
+	ignoredChecks?: string[];
+	requiredReviewers?: string[];
+	maxLines?: number;
+	maxFiles?: number;
+	evidence?: Array<{ paths: string[]; what: string }>;
+}
+
+export interface RepoRulesBundle {
+	repo: string;
+	ref: string;
+	treeSha: string | null;
+	observeOnly: boolean;
+	files: Array<{ name: string; text: string }>;
+	locks: RepoLocksConfig | null;
+	errors: string[];
+	loadedAt: string;
+	checkedAt: string;
+}
+
+export interface MaintainerOverview {
+	workflowMode: WorkflowMode;
+	mergeSwitch: { armed: boolean; updatedBy: string; updatedAt: string };
+	githubAuthMode: "github-app" | "token" | "unconfigured";
+	githubAppSlug?: string;
+	syncedAt: string | null;
+	rules: RepoRulesBundle | null;
+	stats: {
+		openPrs: number;
+		openIssues: number;
+		merged7d: number;
+		judgmentsStored: number;
+		todoCount: number;
+	};
+}
+
+export interface GitHubPluginStatus {
+	provider: "github";
+	capabilities: string[];
+	authMode: "github-app" | "token" | "unconfigured";
+	appIdConfigured: boolean;
+	appSlug: string;
+	installUrl: string;
+	setupUrl: string;
+	webhookUrl: string;
+	installations: Array<{
+		id: number;
+		accountLogin: string;
+		accountType: string;
+		appSlug?: string;
+	}>;
+	installationError?: string;
 }
 
 export interface CutRcResponse {
@@ -316,5 +397,6 @@ export interface DashboardOverview {
 	evidenceBundles: EvidenceBundle[];
 	releases: RcReleaseCampaign[];
 	activeReleaseTag: string;
+	maintainer?: MaintainerOverview;
 	fetchedAt: string;
 }
