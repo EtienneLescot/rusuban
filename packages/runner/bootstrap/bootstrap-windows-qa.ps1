@@ -62,6 +62,20 @@ if (Test-Path (Join-Path $runnerRoot "dist")) {
 	Copy-Item -Recurse -Force (Join-Path $runnerRoot "dist") $installDir
 }
 Copy-Item -Force (Join-Path $runnerRoot "package.json") (Join-Path $installDir "package.json")
+$targetModules = Join-Path $installDir "node_modules"
+if (Test-Path -LiteralPath $targetModules) {
+	cmd /c rmdir "$targetModules" 2>$null | Out-Null
+}
+$repoRoot = Split-Path -Parent (Split-Path -Parent $runnerRoot)
+$workspaceModules = Join-Path $repoRoot "node_modules"
+$localModules = Join-Path $runnerRoot "node_modules"
+if (Test-Path (Join-Path $workspaceModules "@rusuban")) {
+	New-Item -ItemType Junction -Path $targetModules -Target $workspaceModules | Out-Null
+} elseif (Test-Path $localModules) {
+	New-Item -ItemType Junction -Path $targetModules -Target $localModules | Out-Null
+} elseif (Test-Path $workspaceModules) {
+	New-Item -ItemType Junction -Path $targetModules -Target $workspaceModules | Out-Null
+}
 
 $nodeBin = (Get-Command node -ErrorAction Stop).Source
 $supervisorCmd = "`"$nodeBin`" `"$installDir\dist\cli-supervisor.js`" --cloud-url `"$CloudUrl`" --name `"$RunnerName`" --token `"$Token`" --trust `"$TrustMode`""
@@ -71,6 +85,7 @@ $supervisorCmd = "`"$nodeBin`" `"$installDir\dist\cli-supervisor.js`" --cloud-ur
 $serviceName = "RusubanSupervisor"
 $wrapperBat = Join-Path $configDir "supervisor-service.cmd"
 Set-Content -LiteralPath $wrapperBat -Value "@echo off`r`nset RUSUBAN_OS_CONTROL=root-daemon`r`n$supervisorCmd`r`n" -Encoding ascii
+icacls $wrapperBat /inheritance:r /grant:r "SYSTEM:(F)" "Administrators:(F)" | Out-Null
 $nssm = Get-Command nssm -ErrorAction SilentlyContinue
 if ($nssm) {
 	if (Get-Service -Name $serviceName -ErrorAction SilentlyContinue) {

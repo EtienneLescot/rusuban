@@ -45,9 +45,9 @@ RUN_DIR="/run/rusuban"
 if command -v apt-get >/dev/null 2>&1; then
 	apt-get update -q
 	DEBIAN_FRONTEND=noninteractive apt-get install -y -q \
-		git ffmpeg xdotool xvfb dbus-x11 at-spi2-core imagemagick || true
+		git ffmpeg xdotool ydotool grim scrot xvfb dbus-x11 at-spi2-core imagemagick || true
 elif command -v dnf >/dev/null 2>&1; then
-	dnf install -y -q git ffmpeg xdotool xorg-x11-server-Xvfb at-spi2-core ImageMagick || true
+	dnf install -y -q git ffmpeg xdotool ydotool grim xorg-x11-server-Xvfb at-spi2-core ImageMagick || true
 fi
 
 # 2. Ensure dedicated QA account
@@ -99,6 +99,14 @@ chmod 0775 "$RUN_DIR"
 
 cp -R "$RUNNER_ROOT/dist" "$INSTALL_DIR/" 2>/dev/null || true
 cp "$RUNNER_ROOT/package.json" "$INSTALL_DIR/package.json"
+rm -f "$INSTALL_DIR/node_modules"
+if [ -d "$RUNNER_ROOT/../../node_modules/@rusuban" ]; then
+	ln -s "$(CDPATH='' cd -- "$RUNNER_ROOT/../.." && pwd)/node_modules" "$INSTALL_DIR/node_modules"
+elif [ -d "$RUNNER_ROOT/node_modules" ]; then
+	ln -s "$RUNNER_ROOT/node_modules" "$INSTALL_DIR/node_modules"
+elif [ -d "$RUNNER_ROOT/../../node_modules" ]; then
+	ln -s "$(CDPATH='' cd -- "$RUNNER_ROOT/../.." && pwd)/node_modules" "$INSTALL_DIR/node_modules"
+fi
 
 cat > "$CONFIG_DIR/runner.env" <<EOF
 RUSUBAN_CLOUD_WSS_URL=$CLOUD_URL
@@ -107,11 +115,19 @@ RUSUBAN_RUNNER_TOKEN=$RUNNER_TOKEN
 RUSUBAN_TRUST_MODE=$TRUST_MODE
 RUSUBAN_OS_CONTROL=root-daemon
 RUSUBAN_IPC_ENDPOINT=$RUN_DIR/gui-agent.sock
+PATH=$QA_HOME/.local/bin:/usr/local/bin:/usr/bin:/bin
 EOF
 chmod 0600 "$CONFIG_DIR/runner.env"
 
 # 6. Install root systemd supervisor service
-NODE_BIN="$(command -v node)"
+NODE_BIN="${RUSUBAN_NODE_BIN:-$(command -v node || true)}"
+if [ -z "$NODE_BIN" ]; then
+	NODE_BIN="$(find "$QA_HOME/.nvm/versions/node" -maxdepth 3 -name node -type f 2>/dev/null | sort -V | tail -n 1 || true)"
+fi
+if [ -z "$NODE_BIN" ] || [ ! -x "$NODE_BIN" ]; then
+	echo "Node.js >= 22 binary not found. Install Node or pass RUSUBAN_NODE_BIN." >&2
+	exit 1
+fi
 cat > /etc/systemd/system/rusuban-supervisor.service <<EOF
 [Unit]
 Description=Rusuban Cloud Runner Supervisor
@@ -120,6 +136,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+Group=$QA_USER
 EnvironmentFile=$CONFIG_DIR/runner.env
 ExecStart=$NODE_BIN $INSTALL_DIR/dist/cli-supervisor.js
 Restart=always
