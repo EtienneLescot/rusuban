@@ -63,7 +63,7 @@ jobs:
           CF_ACCESS_TEAM_DOMAIN: ${{ vars.CF_ACCESS_TEAM_DOMAIN }}
           CF_ACCESS_AUD: ${{ secrets.CF_ACCESS_AUD || vars.CF_ACCESS_AUD }}
           CF_CRON_SCHEDULE: ${{ vars.CF_CRON_SCHEDULE || '*/5 * * * *' }}
-          GITHUB_ALLOWED_OWNERS: ${{ vars.GITHUB_ALLOWED_OWNERS || secrets.GITHUB_ALLOWED_OWNERS }}
+          GITHUB_ALLOWED_OWNERS: ${{ vars.GH_ALLOWED_OWNERS || secrets.GH_ALLOWED_OWNERS }}
         run: |
           node -e '
             const fs = require("node:fs");
@@ -140,11 +140,11 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
           WRANGLER_HIDE_BANNER: "true"
-          SECRET_GITHUB_APP_ID: ${{ secrets.GITHUB_APP_ID || vars.GITHUB_APP_ID }}
-          SECRET_GITHUB_APP_SLUG: ${{ secrets.GITHUB_APP_SLUG || vars.GITHUB_APP_SLUG }}
-          SECRET_GITHUB_WEBHOOK_SECRET: ${{ secrets.GITHUB_WEBHOOK_SECRET }}
-          SECRET_GITHUB_APP_PRIVATE_KEY: ${{ secrets.GITHUB_APP_PRIVATE_KEY }}
-          SECRET_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SECRET_GITHUB_APP_ID: ${{ secrets.GH_APP_ID || vars.GH_APP_ID }}
+          SECRET_GITHUB_APP_SLUG: ${{ secrets.GH_APP_SLUG || vars.GH_APP_SLUG }}
+          SECRET_GITHUB_WEBHOOK_SECRET: ${{ secrets.GH_WEBHOOK_SECRET }}
+          SECRET_GITHUB_APP_PRIVATE_KEY: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          SECRET_GITHUB_TOKEN: ${{ secrets.GH_TOKEN }}
           SECRET_RUNNER_BOOTSTRAP_SECRET: ${{ secrets.RUNNER_BOOTSTRAP_SECRET }}
           SECRET_CI_AUTH_TOKEN: ${{ secrets.CI_AUTH_TOKEN }}
           SECRET_MCP_AUTH_SECRET: ${{ secrets.MCP_AUTH_SECRET }}
