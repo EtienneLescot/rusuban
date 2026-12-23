@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Darwin
 import Foundation
 import ScreenCaptureKit
 
@@ -330,10 +331,150 @@ private func invoke(_ name: String, _ args: [String: Any]) async throws -> [[Str
     }
 }
 
-private func send(_ payload: [String: Any]) {
-    guard var data = try? JSONSerialization.data(withJSONObject: payload) else { return }
+private func encodeJsonLine(_ payload: [String: Any]) -> Data? {
+    guard var data = try? JSONSerialization.data(withJSONObject: payload) else { return nil }
     data.append(10)
+    return data
+}
+
+private func send(_ payload: [String: Any]) {
+    guard let data = encodeJsonLine(payload) else { return }
     FileHandle.standardOutput.write(data)
+}
+
+private func handleJsonRpcLine(_ line: String) async -> Data? {
+    if line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return nil }
+    guard let message = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+          let id = message["id"],
+          let method = message["method"] as? String else {
+        return nil
+    }
+    do {
+        try requireConsole()
+        let result: [String: Any]
+        switch method {
+        case "initialize":
+            result = [
+                "protocolVersion": "2024-11-05",
+                "capabilities": ["tools": [:]],
+                "serverInfo": ["name": "rusuban-runner-macos-gui", "version": "0.3.0"],
+            ]
+        case "ping":
+            result = [:]
+        case "tools/call":
+            guard let params = message["params"] as? [String: Any],
+                  let name = params["name"] as? String else {
+                throw DriverError("Missing desktop action.")
+            }
+            let content = try await invoke(name, params["arguments"] as? [String: Any] ?? [:])
+            result = ["content": content]
+        default:
+            throw DriverError("Unsupported RPC method: \(method)")
+        }
+        return encodeJsonLine(["jsonrpc": "2.0", "id": id, "result": result])
+    } catch {
+        return encodeJsonLine([
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": ["isError": true, "content": [text(String(describing: error))]],
+        ])
+    }
+}
+
+private func writeAll(fd: Int32, data: Data) -> Bool {
+    return data.withUnsafeBytes { rawBuf in
+        guard let base = rawBuf.baseAddress else { return true }
+        var sent = 0
+        while sent < rawBuf.count {
+            let n = Darwin.write(fd, base.advanced(by: sent), rawBuf.count - sent)
+            if n <= 0 {
+                if n < 0 && errno == EINTR { continue }
+                return false
+            }
+            sent += n
+        }
+        return true
+    }
+}
+
+private func handleSocketClient(fd: Int32) async {
+    defer { Darwin.close(fd) }
+    var buffer = Data()
+    var chunk = [UInt8](repeating: 0, count: 8192)
+    while true {
+        let n = Darwin.read(fd, &chunk, chunk.count)
+        if n < 0 && errno == EINTR { continue }
+        if n <= 0 { break }
+        buffer.append(chunk, count: n)
+        while let newlineIndex = buffer.firstIndex(of: 10) {
+            let lineData = buffer.prefix(upTo: newlineIndex)
+            buffer.removeSubrange(...newlineIndex)
+            guard let line = String(data: lineData, encoding: .utf8) else { continue }
+            if let reply = await handleJsonRpcLine(line) {
+                if !writeAll(fd: fd, data: reply) { return }
+            }
+        }
+    }
+}
+
+private func runUnixSocketServer(socketPath: String) async throws {
+    try requireConsole()
+    Darwin.signal(SIGPIPE, SIG_IGN)
+    Darwin.unlink(socketPath)
+
+    let serverFd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+    guard serverFd >= 0 else {
+        throw DriverError("Failed to create Unix socket (errno=\(errno)).")
+    }
+
+    var addr = sockaddr_un()
+    addr.sun_family = sa_family_t(AF_UNIX)
+    let pathBytes = Array(socketPath.utf8)
+    let maxPathLen = MemoryLayout.size(ofValue: addr.sun_path)
+    guard pathBytes.count < maxPathLen else {
+        Darwin.close(serverFd)
+        throw DriverError("Socket path exceeds sun_path limit (\(maxPathLen - 1) bytes).")
+    }
+    withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+        ptr.withMemoryRebound(to: UInt8.self, capacity: maxPathLen) { buf in
+            for (i, byte) in pathBytes.enumerated() {
+                buf[i] = byte
+            }
+            buf[pathBytes.count] = 0
+        }
+    }
+
+    let addrLen = socklen_t(MemoryLayout<sockaddr_un>.size)
+    let bindResult = withUnsafePointer(to: &addr) { ptr in
+        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+            Darwin.bind(serverFd, sockPtr, addrLen)
+        }
+    }
+    guard bindResult == 0 else {
+        let err = errno
+        Darwin.close(serverFd)
+        throw DriverError("Failed to bind Unix socket at \(socketPath) (errno=\(err)).")
+    }
+
+    _ = Darwin.chmod(socketPath, mode_t(0o660))
+    guard Darwin.listen(serverFd, 16) == 0 else {
+        let err = errno
+        Darwin.close(serverFd)
+        Darwin.unlink(socketPath)
+        throw DriverError("Failed to listen on Unix socket at \(socketPath) (errno=\(err)).")
+    }
+
+    while true {
+        let clientFd = Darwin.accept(serverFd, nil, nil)
+        if clientFd < 0 {
+            if errno == EINTR { continue }
+            break
+        }
+        await handleSocketClient(fd: clientFd)
+    }
+
+    Darwin.close(serverFd)
+    Darwin.unlink(socketPath)
 }
 
 @main
@@ -346,42 +487,21 @@ struct DesktopQA {
             return
         }
 
-        while let line = readLine() {
-            if line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
-            guard let message = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
-                  let id = message["id"],
-                  let method = message["method"] as? String else {
-                continue
-            }
+        if let idx = CommandLine.arguments.firstIndex(of: "--socket"),
+           idx + 1 < CommandLine.arguments.count {
+            let socketPath = CommandLine.arguments[idx + 1]
             do {
-                try requireConsole()
-                let result: [String: Any]
-                switch method {
-                case "initialize":
-                    result = [
-                        "protocolVersion": "2024-11-05",
-                        "capabilities": ["tools": [:]],
-                        "serverInfo": ["name": "rusuban-runner-macos-gui", "version": "0.2.0"],
-                    ]
-                case "ping":
-                    result = [:]
-                case "tools/call":
-                    guard let params = message["params"] as? [String: Any],
-                          let name = params["name"] as? String else {
-                        throw DriverError("Missing desktop action.")
-                    }
-                    let content = try await invoke(name, params["arguments"] as? [String: Any] ?? [:])
-                    result = ["content": content]
-                default:
-                    throw DriverError("Unsupported RPC method: \(method)")
-                }
-                send(["jsonrpc": "2.0", "id": id, "result": result])
+                try await runUnixSocketServer(socketPath: socketPath)
             } catch {
-                send([
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": ["isError": true, "content": [text(String(describing: error))]],
-                ])
+                fputs("DesktopQA socket server error: \(error)\n", stderr)
+                exit(1)
+            }
+            return
+        }
+
+        while let line = readLine() {
+            if let reply = await handleJsonRpcLine(line) {
+                FileHandle.standardOutput.write(reply)
             }
         }
     }

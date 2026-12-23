@@ -1,5 +1,6 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import fsp from "node:fs/promises";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
@@ -19,11 +20,181 @@ const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
 export interface NativeDriverOptions {
 	os?: RunnerOs;
 	macosGuiBinary?: string;
+	macosGuiSocket?: string;
 	exec?: ExecFn;
 	recorder?: VideoRecorderManager;
 }
 
-class PersistentJsonRpcHelper {
+export interface MacosDesktopRpcTransport {
+	callTool(name: string, args: Record<string, unknown>): Promise<DesktopToolResult>;
+	close(): Promise<void>;
+}
+
+/**
+ * Extracts the `.app` bundle path when a macOS helper path points to an app bundle
+ * or an executable inside `<App>.app/Contents/MacOS/...`.
+ */
+export function resolveMacosAppBundlePath(binaryOrAppPath: string): string | null {
+	const normalized = binaryOrAppPath.replace(/\/+$/, "");
+	if (normalized.endsWith(".app")) {
+		return normalized;
+	}
+	const marker = ".app/";
+	const idx = normalized.indexOf(marker);
+	if (idx > 0) {
+		return normalized.slice(0, idx + 4);
+	}
+	return null;
+}
+
+/**
+ * Connects over a Unix domain socket to the dedicated `org.rusuban.desktop-qa`
+ * Aqua LaunchAgent so macOS attributes TCC permissions (Accessibility & Screen Recording)
+ * to `org.rusuban.runner.gui` instead of the parent `node` process.
+ */
+export class UnixSocketJsonRpcHelper implements MacosDesktopRpcTransport {
+	private nextId = 0;
+
+	constructor(private readonly socketPath: string) {}
+
+	async callTool(name: string, args: Record<string, unknown>): Promise<DesktopToolResult> {
+		const id = ++this.nextId;
+		const payload = `${JSON.stringify({
+			jsonrpc: "2.0",
+			id,
+			method: "tools/call",
+			params: { name, arguments: args },
+		})}\n`;
+
+		return new Promise<DesktopToolResult>((resolve, reject) => {
+			let settled = false;
+			const socket = net.createConnection(this.socketPath);
+			const timer = setTimeout(() => {
+				if (settled) return;
+				settled = true;
+				socket.destroy();
+				reject(new Error(`DesktopQA Unix socket timed out on ${name}`));
+			}, 30_000);
+
+			const finish = (err: Error | null, result?: DesktopToolResult) => {
+				if (settled) return;
+				settled = true;
+				clearTimeout(timer);
+				socket.end();
+				if (err) {
+					reject(err);
+				} else if (result) {
+					resolve(result);
+				}
+			};
+
+			const rl = readline.createInterface({ input: socket, crlfDelay: Infinity });
+			rl.on("line", (line) => {
+				if (!line.trim()) return;
+				try {
+					const msg = JSON.parse(line) as {
+						id?: number;
+						result?: DesktopToolResult;
+						error?: { message?: string };
+					};
+					if (msg.id !== id) return;
+					if (msg.error) {
+						finish(new Error(msg.error.message ?? "DesktopQA socket error"));
+					} else if (msg.result) {
+						finish(null, msg.result);
+					}
+				} catch {
+					// ignore non-json lines
+				}
+			});
+
+			socket.on("connect", () => {
+				socket.write(payload);
+			});
+			socket.on("error", (err) => {
+				finish(new Error(`DesktopQA Unix socket error (${this.socketPath}): ${err.message}`));
+			});
+			socket.on("close", () => {
+				if (!settled) {
+					finish(new Error(`DesktopQA Unix socket closed before replying to ${name}`));
+				}
+			});
+		});
+	}
+
+	async close(): Promise<void> {}
+}
+
+/**
+ * Fallback LaunchServices transport (`open -n -W -g -i <in> -o <out> <App>.app`)
+ * used when running ad-hoc on macOS without the dedicated `org.rusuban.desktop-qa` socket daemon.
+ * Avoids direct fork/exec from `node`, which causes macOS TCC to attribute permissions to `node`.
+ */
+export class LaunchServicesJsonRpcHelper implements MacosDesktopRpcTransport {
+	private nextId = 0;
+
+	constructor(
+		private readonly appBundlePath: string,
+		private readonly exec: ExecFn,
+	) {}
+
+	async callTool(name: string, args: Record<string, unknown>): Promise<DesktopToolResult> {
+		const id = ++this.nextId;
+		const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "rusuban-ls-rpc-"));
+		const inFile = path.join(tmpDir, "req.jsonl");
+		const outFile = path.join(tmpDir, "res.jsonl");
+		try {
+			await fsp.writeFile(
+				inFile,
+				`${JSON.stringify({
+					jsonrpc: "2.0",
+					id,
+					method: "tools/call",
+					params: { name, arguments: args },
+				})}\n`,
+				"utf8",
+			);
+			await fsp.writeFile(outFile, "", "utf8");
+			const res = await this.exec(
+				"/usr/bin/open",
+				["-n", "-W", "-g", "-i", inFile, "-o", outFile, this.appBundlePath],
+				{ timeoutMs: 30_000 },
+			);
+			if (res.code !== 0) {
+				throw new Error(`LaunchServices open failed (${res.code}): ${res.stderr}`);
+			}
+			const raw = await fsp.readFile(outFile, "utf8");
+			for (const line of raw.split(/\r?\n/)) {
+				if (!line.trim()) continue;
+				try {
+					const msg = JSON.parse(line) as {
+						id?: number;
+						result?: DesktopToolResult;
+						error?: { message?: string };
+					};
+					if (msg.id !== id) continue;
+					if (msg.error) {
+						throw new Error(msg.error.message ?? "DesktopQA LaunchServices error");
+					}
+					if (msg.result) {
+						return msg.result;
+					}
+				} catch (err) {
+					if (err instanceof Error && err.message.startsWith("DesktopQA")) {
+						throw err;
+					}
+				}
+			}
+			throw new Error(`DesktopQA LaunchServices returned no JSON-RPC response for ${name}`);
+		} finally {
+			await fsp.rm(tmpDir, { recursive: true, force: true });
+		}
+	}
+
+	async close(): Promise<void> {}
+}
+
+class PersistentJsonRpcHelper implements MacosDesktopRpcTransport {
 	private child: ChildProcess | null = null;
 	private nextId = 0;
 	private pending = new Map<
@@ -124,7 +295,7 @@ export class NativeDesktopDriver implements DesktopDriver {
 	private readonly osName: RunnerOs;
 	private readonly exec: ExecFn;
 	private readonly recorder: VideoRecorderManager;
-	private readonly macHelper: PersistentJsonRpcHelper | null;
+	private readonly macHelper: MacosDesktopRpcTransport | null;
 
 	constructor(options: NativeDriverOptions = {}) {
 		this.osName = options.os ?? mapNodePlatform();
@@ -133,9 +304,16 @@ export class NativeDesktopDriver implements DesktopDriver {
 		this.backendName = `native-${this.osName}`;
 
 		if (this.osName === "macos") {
-			const binary =
-				options.macosGuiBinary ?? "/Applications/RusubanRunnerGUI.app/Contents/MacOS/DesktopQA";
-			this.macHelper = new PersistentJsonRpcHelper(binary, []);
+			if (options.macosGuiSocket) {
+				this.macHelper = new UnixSocketJsonRpcHelper(options.macosGuiSocket);
+			} else {
+				const binary =
+					options.macosGuiBinary ?? "/Applications/RusubanRunnerGUI.app/Contents/MacOS/DesktopQA";
+				const appBundle = resolveMacosAppBundlePath(binary);
+				this.macHelper = appBundle
+					? new LaunchServicesJsonRpcHelper(appBundle, this.exec)
+					: new PersistentJsonRpcHelper(binary, []);
+			}
 		} else {
 			this.macHelper = null;
 		}

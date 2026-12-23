@@ -14,6 +14,7 @@ export interface GuiAgentConfig {
 	preferCua?: boolean;
 	cuaAvailable?: boolean;
 	macosGuiBinary?: string;
+	macosGuiSocket?: string;
 	omniparserUrl?: string;
 	omniparserApiKey?: string;
 	exec?: ExecFn;
@@ -42,6 +43,7 @@ export class RusubanGuiAgent {
 			new NativeDesktopDriver({
 				os: this.osName,
 				macosGuiBinary: config.macosGuiBinary,
+				macosGuiSocket: config.macosGuiSocket,
 				exec: this.exec,
 			});
 

@@ -12,6 +12,7 @@ const agent = new RusubanGuiAgent({
 	omniparserUrl: readArg("--omniparser-url") ?? process.env.RUSUBAN_OMNIPARSER_URL,
 	omniparserApiKey: process.env.RUSUBAN_OMNIPARSER_API_KEY,
 	macosGuiBinary: process.env.RUSUBAN_MACOS_GUI_BIN,
+	macosGuiSocket: readArg("--macos-gui-socket") ?? process.env.RUSUBAN_MACOS_GUI_SOCKET,
 });
 
 for (const sig of ["SIGINT", "SIGTERM"] as const) {

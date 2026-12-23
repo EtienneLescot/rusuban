@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import fsp from "node:fs/promises";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import { describe, it } from "vitest";
 import type { ExecFn } from "./capabilities.js";
 import { CuaDriverAdapter } from "./drivers/cua-adapter.js";
-import { NativeDesktopDriver } from "./drivers/native-driver.js";
+import { NativeDesktopDriver, resolveMacosAppBundlePath } from "./drivers/native-driver.js";
 import { interpolateTrajectory } from "./drivers/types.js";
 import { findOmniElement, OmniParserClient } from "./omniparser.js";
 import { runRefractCapture } from "./refract-runner.js";
@@ -271,5 +272,116 @@ describe("Video analyzer, trajectory driver, OmniParser, and Refract R2 runner",
 		const imgItem = res.content.find((c) => c.type === "image");
 		assert.ok(imgItem?.data);
 		assert.deepEqual(Buffer.from(imgItem.data, "base64"), rawPng);
+	});
+
+	it("routes macOS DesktopQA via Unix socket or LaunchServices open (never direct node spawn on .app)", async () => {
+		assert.equal(
+			resolveMacosAppBundlePath("/Applications/RusubanRunnerGUI.app/Contents/MacOS/DesktopQA"),
+			"/Applications/RusubanRunnerGUI.app",
+		);
+		assert.equal(
+			resolveMacosAppBundlePath("/Applications/RusubanRunnerGUI.app"),
+			"/Applications/RusubanRunnerGUI.app",
+		);
+		assert.equal(resolveMacosAppBundlePath("/usr/local/bin/custom-helper"), null);
+
+		// 1. LaunchServices fallback when .app bundle is configured without a dedicated socket
+		const seenCalls: Array<{ cmd: string; args: string[] }> = [];
+		const lsDriver = new NativeDesktopDriver({
+			os: "macos",
+			macosGuiBinary: "/Applications/RusubanRunnerGUI.app/Contents/MacOS/DesktopQA",
+			exec: async (cmd, args) => {
+				seenCalls.push({ cmd, args });
+				const inIdx = args.indexOf("-i");
+				const outIdx = args.indexOf("-o");
+				assert.ok(inIdx >= 0 && outIdx >= 0);
+				const reqRaw = await fsp.readFile(args[inIdx + 1] ?? "", "utf8");
+				const req = JSON.parse(reqRaw.trim()) as {
+					id: number;
+					params: { name: string };
+				};
+				assert.equal(req.params.name, "doctor");
+				await fsp.writeFile(
+					args[outIdx + 1] ?? "",
+					`${JSON.stringify({
+						jsonrpc: "2.0",
+						id: req.id,
+						result: {
+							content: [
+								{
+									type: "text",
+									text: JSON.stringify({ screenRecording: true, accessibility: true }),
+								},
+							],
+						},
+					})}\n`,
+					"utf8",
+				);
+				return { code: 0, stdout: "", stderr: "" };
+			},
+		});
+		const lsRes = await lsDriver.call("doctor", {});
+		assert.equal(seenCalls[0]?.cmd, "/usr/bin/open");
+		assert.ok(seenCalls[0]?.args.includes("-n"));
+		assert.ok(seenCalls[0]?.args.includes("-W"));
+		assert.ok(seenCalls[0]?.args.includes("-g"));
+		assert.equal(seenCalls[0]?.args.at(-1), "/Applications/RusubanRunnerGUI.app");
+		assert.equal(JSON.parse(lsRes.content[0]?.text ?? "{}").accessibility, true);
+
+		// 2. Dedicated Unix/IPC socket transport (org.rusuban.desktop-qa LaunchAgent)
+		const sockPath =
+			process.platform === "win32"
+				? `\\\\.\\pipe\\rusuban-test-desktop-qa-${process.pid}-${Date.now()}`
+				: path.join(os.tmpdir(), `rusuban-test-desktop-qa-${process.pid}-${Date.now()}.sock`);
+		const mockServer = net.createServer((socket) => {
+			let buf = "";
+			socket.on("data", (chunk) => {
+				buf += chunk.toString("utf8");
+				const nl = buf.indexOf("\n");
+				if (nl === -1) return;
+				const req = JSON.parse(buf.slice(0, nl)) as { id: number; params: { name: string } };
+				socket.write(
+					`${JSON.stringify({
+						jsonrpc: "2.0",
+						id: req.id,
+						result: {
+							content: [
+								{
+									type: "text",
+									text: JSON.stringify({
+										os: "macos",
+										screenRecording: true,
+										accessibility: true,
+										postEvent: true,
+									}),
+								},
+							],
+						},
+					})}\n`,
+				);
+			});
+		});
+		await new Promise<void>((resolve) => mockServer.listen(sockPath, resolve));
+		try {
+			const sockDriver = new NativeDesktopDriver({
+				os: "macos",
+				macosGuiSocket: sockPath,
+			});
+			const sockRes = await sockDriver.call("doctor", {});
+			const parsed = JSON.parse(sockRes.content[0]?.text ?? "{}") as {
+				screenRecording?: boolean;
+				accessibility?: boolean;
+				postEvent?: boolean;
+			};
+			assert.equal(parsed.screenRecording, true);
+			assert.equal(parsed.accessibility, true);
+			assert.equal(parsed.postEvent, true);
+			await sockDriver.close();
+		} finally {
+			await new Promise<void>((resolve) => mockServer.close(() => resolve()));
+			if (process.platform !== "win32") {
+				await fsp.rm(sockPath, { force: true });
+			}
+		}
 	});
 });

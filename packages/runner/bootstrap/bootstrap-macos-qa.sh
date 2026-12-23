@@ -61,7 +61,9 @@ RUN_DIR="/var/run/rusuban"
 CONFIG_DIR="/etc/rusuban"
 GUI_APP="/Applications/RusubanRunnerGUI.app"
 GUI_BINARY="$GUI_APP/Contents/MacOS/DesktopQA"
+DESKTOP_QA_SOCK="$RUN_DIR/desktop-qa.sock"
 SUPERVISOR_PLIST="/Library/LaunchDaemons/org.rusuban.supervisor.plist"
+DESKTOP_QA_PLIST="/Library/LaunchAgents/org.rusuban.desktop-qa.plist"
 GUI_AGENT_PLIST="/Library/LaunchAgents/org.rusuban.gui-agent.plist"
 
 # 1. Ensure dedicated QA user + autologin Aqua session
@@ -191,7 +193,36 @@ PLIST
 /bin/launchctl bootout system/org.rusuban.supervisor 2>/dev/null || true
 /bin/launchctl bootstrap system "$SUPERVISOR_PLIST"
 
-# 7. Install Aqua LaunchAgent (org.rusuban.gui-agent)
+# 7. Install dedicated DesktopQA Aqua LaunchAgent (org.rusuban.desktop-qa)
+# Runs DesktopQA directly as org.rusuban.runner.gui so macOS TCC attributes Accessibility
+# and Screen Recording permissions to the signed app bundle rather than parent node.
+cat > "$DESKTOP_QA_PLIST" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>org.rusuban.desktop-qa</string>
+  <key>LimitLoadToSessionType</key><string>Aqua</string>
+  <key>AssociatedBundleIdentifiers</key>
+  <array>
+    <string>org.rusuban.runner.gui</string>
+  </array>
+  <key>ProgramArguments</key>
+  <array>
+    <string>$GUI_BINARY</string>
+    <string>--socket</string>
+    <string>$DESKTOP_QA_SOCK</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>$LOG_DIR/desktop-qa.log</string>
+  <key>StandardErrorPath</key><string>$LOG_DIR/desktop-qa.err.log</string>
+</dict>
+</plist>
+PLIST
+/usr/bin/plutil -lint "$DESKTOP_QA_PLIST"
+
+# 8. Install Aqua LaunchAgent (org.rusuban.gui-agent)
 cat > "$GUI_AGENT_PLIST" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -205,11 +236,14 @@ cat > "$GUI_AGENT_PLIST" <<PLIST
     <string>$INSTALL_DIR/dist/cli-gui-agent.js</string>
     <string>--ipc</string>
     <string>$RUN_DIR/gui-agent.sock</string>
+    <string>--macos-gui-socket</string>
+    <string>$DESKTOP_QA_SOCK</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>
-    <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <key>PATH</key><string>/Users/$QA_USER/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
     <key>RUSUBAN_MACOS_GUI_BIN</key><string>$GUI_BINARY</string>
+    <key>RUSUBAN_MACOS_GUI_SOCKET</key><string>$DESKTOP_QA_SOCK</string>
   </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
@@ -222,6 +256,8 @@ PLIST
 
 QA_UID="$(id -u "$QA_USER")"
 if /bin/launchctl print "gui/$QA_UID" >/dev/null 2>&1; then
+	/bin/launchctl bootout "gui/$QA_UID/org.rusuban.desktop-qa" 2>/dev/null || true
+	/bin/launchctl bootstrap "gui/$QA_UID" "$DESKTOP_QA_PLIST"
 	/bin/launchctl bootout "gui/$QA_UID/org.rusuban.gui-agent" 2>/dev/null || true
 	/bin/launchctl bootstrap "gui/$QA_UID" "$GUI_AGENT_PLIST"
 fi
