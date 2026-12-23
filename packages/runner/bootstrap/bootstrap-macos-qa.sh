@@ -107,11 +107,16 @@ quote_env() {
 
 mkdir -p "$INSTALL_DIR" "$LOG_DIR" "$RUN_DIR" "$CONFIG_DIR" "/Users/$QA_USER/rusuban"
 chown -R "$QA_USER:staff" "/Users/$QA_USER/rusuban"
-chown root:staff "$RUN_DIR"
-chmod 0775 "$RUN_DIR"
+chown root:staff "$RUN_DIR" "$LOG_DIR"
+chmod 0775 "$RUN_DIR" "$LOG_DIR"
 
 cp -R "$RUNNER_ROOT/dist" "$INSTALL_DIR/" 2>/dev/null || true
 cp "$RUNNER_ROOT/package.json" "$INSTALL_DIR/package.json"
+if [ -d "$RUNNER_ROOT/node_modules" ]; then
+	ln -sfn "$RUNNER_ROOT/node_modules" "$INSTALL_DIR/node_modules"
+elif [ -d "$RUNNER_ROOT/../../node_modules" ]; then
+	ln -sfn "$(CDPATH='' cd -- "$RUNNER_ROOT/../.." && pwd)/node_modules" "$INSTALL_DIR/node_modules"
+fi
 
 {
 	printf 'RUSUBAN_CLOUD_WSS_URL=%s\n' "$(quote_env "$CLOUD_URL")"
@@ -120,7 +125,7 @@ cp "$RUNNER_ROOT/package.json" "$INSTALL_DIR/package.json"
 	printf 'RUSUBAN_TRUST_MODE=%s\n' "$(quote_env "$TRUST_MODE")"
 	printf 'RUSUBAN_OS_CONTROL=%s\n' "'root-daemon'"
 	printf 'RUSUBAN_IPC_ENDPOINT=%s\n' "$(quote_env "$RUN_DIR/gui-agent.sock")"
-	printf 'PATH=%s\n' "'/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin'"
+	printf 'PATH=%s\n' "$(quote_env "/Users/$QA_USER/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")"
 } > "$CONFIG_DIR/runner.env"
 chmod 0600 "$CONFIG_DIR/runner.env"
 
