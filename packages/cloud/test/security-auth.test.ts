@@ -172,7 +172,8 @@ describe("Security, Web Crypto, and Auth Middleware", () => {
 		expect(enrollJson.token).toMatch(/^rsb_enr_macos_/);
 		expect(enrollJson.command).toContain(enrollJson.token);
 
-		// Access JWT accepted on dashboard overview
+		// Access JWT accepted on dashboard overview AND on CI routes (Cloudflare Access strips
+		// CF-Access-Client-Secret at the edge and forwards Cf-Access-Jwt-Assertion to the origin)
 		const jwtRes = await app.fetch(
 			new Request("https://cloud.example.test/api/v1/dashboard/overview?project=demo-app", {
 				headers: { "Cf-Access-Jwt-Assertion": jwt },
@@ -180,6 +181,22 @@ describe("Security, Web Crypto, and Auth Middleware", () => {
 			cloudEnv,
 		);
 		expect(jwtRes.status).toBe(200);
+
+		const ciJwtRes = await app.fetch(
+			new Request("https://cloud.example.test/api/v1/projects/demo-app/evidence/upload-urls", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					"Cf-Access-Jwt-Assertion": jwt,
+				},
+				body: JSON.stringify({
+					bundleId: "bnd-jwt-test",
+					files: [{ filename: "screen.png", contentType: "image/png" }],
+				}),
+			}),
+			cloudEnv,
+		);
+		expect(ciJwtRes.status).toBe(200);
 
 		// Sensitive media, gate, and run SSE/WS endpoints reject unauthenticated requests with 401
 		const unauthMedia = await app.fetch(
