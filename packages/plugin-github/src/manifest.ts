@@ -42,7 +42,10 @@ export function buildGitHubAppManifest(options: {
 		},
 		redirect_url: `${origin}/api/v1/plugins/github/callback`,
 		callback_urls: [`${origin}/api/v1/plugins/github/callback`],
-		public: options.publicApp ?? false,
+		// Public by default so a single GitHub App can be installed across a personal account
+		// AND multiple GitHub organizations (selecting exact repos per org). Rusuban Cloud
+		// ignores webhooks for any repo not explicitly registered in the user's workspace.
+		public: options.publicApp ?? true,
 		default_permissions: {
 			metadata: "read",
 			contents: "read",

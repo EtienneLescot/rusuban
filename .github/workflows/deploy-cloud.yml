@@ -1,0 +1,207 @@
+name: Deploy Rusuban Cloud
+
+on:
+  workflow_dispatch:
+    inputs:
+      sync_secrets:
+        description: "Push configured GitHub Environment secrets to Cloudflare Worker via wrangler secret bulk"
+        type: boolean
+        required: false
+        default: true
+  push:
+    branches: [main]
+    paths:
+      - "packages/protocol/**"
+      - "packages/triage/**"
+      - "packages/plugin-github/**"
+      - "packages/cloud/**"
+      - "packages/web/**"
+      - ".github/workflows/deploy-cloud.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-rusuban-cloud
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy Worker & Seal Secrets
+    runs-on: ubuntu-latest
+    environment: production
+    # Safe for forks & self-hosters: auto-deploy on push only runs when explicitly enabled in the repo's production environment.
+    if: github.event_name == 'workflow_dispatch' || vars.RUSUBAN_CLOUD_DEPLOY_ENABLED == 'true'
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build workspaces & web dashboard
+        run: |
+          npm --workspace=@rusuban/protocol run build
+          npm --workspace=@rusuban/triage run build
+          npm --workspace=@rusuban/plugin-github run build
+          npm --workspace=@rusuban/web run build
+
+      - name: Generate ephemeral wrangler config from environment vars & secrets
+        env:
+          CF_WORKER_NAME: ${{ vars.CF_WORKER_NAME || 'rusuban-cloud' }}
+          CF_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+          CF_CUSTOM_DOMAIN: ${{ vars.CF_CUSTOM_DOMAIN }}
+          CF_ZONE_NAME: ${{ vars.CF_ZONE_NAME }}
+          CF_D1_DATABASE_NAME: ${{ vars.CF_D1_DATABASE_NAME || 'rusuban-db' }}
+          CF_D1_DATABASE_ID: ${{ secrets.CF_D1_DATABASE_ID || vars.CF_D1_DATABASE_ID }}
+          CF_R2_BUCKET_NAME: ${{ vars.CF_R2_BUCKET_NAME || 'rusuban-evidence' }}
+          CF_ACCESS_TEAM_DOMAIN: ${{ vars.CF_ACCESS_TEAM_DOMAIN }}
+          CF_ACCESS_AUD: ${{ secrets.CF_ACCESS_AUD || vars.CF_ACCESS_AUD }}
+          CF_CRON_SCHEDULE: ${{ vars.CF_CRON_SCHEDULE || '*/5 * * * *' }}
+          GITHUB_ALLOWED_OWNERS: ${{ vars.GITHUB_ALLOWED_OWNERS || secrets.GITHUB_ALLOWED_OWNERS }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const required = ["CF_ACCOUNT_ID", "CF_D1_DATABASE_ID"];
+            const missing = required.filter((k) => !process.env[k]?.trim());
+            if (missing.length > 0) {
+              console.error("Missing required production environment secrets:", missing.join(", "));
+              process.exit(1);
+            }
+            const customDomain = (process.env.CF_CUSTOM_DOMAIN || "").trim();
+            const zoneName = (process.env.CF_ZONE_NAME || "").trim() || (customDomain.split(".").length > 2 ? customDomain.split(".").slice(1).join(".") : customDomain);
+            const vars = {
+              ENVIRONMENT: "production",
+              ...(customDomain ? { RUSUBAN_DOMAIN: customDomain } : {}),
+              ...(zoneName ? { RUSUBAN_ZONE: zoneName } : {}),
+              ...(process.env.CF_ACCESS_TEAM_DOMAIN ? { CF_ACCESS_TEAM_DOMAIN: process.env.CF_ACCESS_TEAM_DOMAIN.trim() } : {}),
+              ...(process.env.CF_ACCESS_AUD ? { CF_ACCESS_AUD: process.env.CF_ACCESS_AUD.trim() } : {}),
+              ...(process.env.GITHUB_ALLOWED_OWNERS ? { GITHUB_ALLOWED_OWNERS: process.env.GITHUB_ALLOWED_OWNERS.trim() } : {}),
+            };
+            const cfg = {
+              $schema: "node_modules/wrangler/config-schema.json",
+              name: (process.env.CF_WORKER_NAME || "rusuban-cloud").trim(),
+              account_id: process.env.CF_ACCOUNT_ID.trim(),
+              main: "src/index.ts",
+              compatibility_date: "2026-04-01",
+              compatibility_flags: ["nodejs_compat"],
+              observability: { enabled: true },
+              workers_dev: false,
+              ...(customDomain ? { routes: [{ pattern: customDomain, custom_domain: true }] } : {}),
+              triggers: { crons: [(process.env.CF_CRON_SCHEDULE || "*/5 * * * *").trim()] },
+              assets: {
+                directory: "../web/dist",
+                binding: "ASSETS",
+                not_found_handling: "single-page-application",
+                run_worker_first: ["/api/*", "/mcp", "/mcp/*", "/bootstrap/*", "/health", "/openapi.json"],
+              },
+              durable_objects: {
+                bindings: [
+                  { name: "FLEET_COORDINATOR", class_name: "FleetCoordinatorDO" },
+                  { name: "PROJECT_DO", class_name: "ProjectDO" },
+                  { name: "RUN_DO", class_name: "RunDO" },
+                ],
+              },
+              migrations: [
+                { tag: "v1", new_sqlite_classes: ["FleetCoordinatorDO", "ProjectDO", "RunDO"] },
+              ],
+              d1_databases: [
+                {
+                  binding: "DB",
+                  database_name: (process.env.CF_D1_DATABASE_NAME || "rusuban-db").trim(),
+                  database_id: process.env.CF_D1_DATABASE_ID.trim(),
+                  migrations_dir: "migrations",
+                },
+              ],
+              r2_buckets: [
+                { binding: "EVIDENCE_BUCKET", bucket_name: (process.env.CF_R2_BUCKET_NAME || "rusuban-evidence").trim() },
+              ],
+              vars,
+            };
+            fs.writeFileSync("packages/cloud/wrangler.ci.jsonc", JSON.stringify(cfg, null, 2));
+            console.log("Generated ephemeral packages/cloud/wrangler.ci.jsonc");
+          '
+
+      - name: Deploy Worker to Cloudflare
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          WRANGLER_HIDE_BANNER: "true"
+        run: npx wrangler deploy -c packages/cloud/wrangler.ci.jsonc
+
+      - name: Seal configured Worker secrets via wrangler secret bulk
+        if: github.event_name != 'workflow_dispatch' || inputs.sync_secrets != false
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+          WRANGLER_HIDE_BANNER: "true"
+          SECRET_GITHUB_APP_ID: ${{ secrets.GITHUB_APP_ID || vars.GITHUB_APP_ID }}
+          SECRET_GITHUB_APP_SLUG: ${{ secrets.GITHUB_APP_SLUG || vars.GITHUB_APP_SLUG }}
+          SECRET_GITHUB_WEBHOOK_SECRET: ${{ secrets.GITHUB_WEBHOOK_SECRET }}
+          SECRET_GITHUB_APP_PRIVATE_KEY: ${{ secrets.GITHUB_APP_PRIVATE_KEY }}
+          SECRET_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SECRET_RUNNER_BOOTSTRAP_SECRET: ${{ secrets.RUNNER_BOOTSTRAP_SECRET }}
+          SECRET_CI_AUTH_TOKEN: ${{ secrets.CI_AUTH_TOKEN }}
+          SECRET_MCP_AUTH_SECRET: ${{ secrets.MCP_AUTH_SECRET }}
+          SECRET_CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          SECRET_CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const os = require("node:os");
+            const path = require("node:path");
+            const { execFileSync } = require("node:child_process");
+            const keys = [
+              "GITHUB_APP_ID",
+              "GITHUB_APP_SLUG",
+              "GITHUB_WEBHOOK_SECRET",
+              "GITHUB_APP_PRIVATE_KEY",
+              "GITHUB_TOKEN",
+              "RUNNER_BOOTSTRAP_SECRET",
+              "CI_AUTH_TOKEN",
+              "MCP_AUTH_SECRET",
+              "CF_ACCESS_CLIENT_ID",
+              "CF_ACCESS_CLIENT_SECRET",
+            ];
+            const payload = {};
+            for (const k of keys) {
+              const v = process.env["SECRET_" + k];
+              if (v && v.trim()) {
+                payload[k] = k === "GITHUB_APP_PRIVATE_KEY" ? v : v.trim();
+              }
+            }
+            const names = Object.keys(payload);
+            if (names.length === 0) {
+              console.log("No Worker secrets provided in production environment; skipping secret bulk sync.");
+              process.exit(0);
+            }
+            console.log("Sealing Worker secrets:", names.join(", "));
+            const tmpFile = path.join(os.tmpdir(), `rusuban-secrets-${process.pid}.json`);
+            try {
+              fs.writeFileSync(tmpFile, JSON.stringify(payload), { mode: 0o600 });
+              execFileSync(
+                "npx",
+                ["wrangler", "secret", "bulk", tmpFile, "-c", "packages/cloud/wrangler.ci.jsonc"],
+                { stdio: "inherit" },
+              );
+            } finally {
+              try { fs.unlinkSync(tmpFile); } catch {}
+            }
+          '
+
+      - name: Verify live health endpoint
+        if: vars.CF_CUSTOM_DOMAIN != ''
+        env:
+          CF_CUSTOM_DOMAIN: ${{ vars.CF_CUSTOM_DOMAIN }}
+        run: |
+          curl -fsSL "https://${CF_CUSTOM_DOMAIN}/health"
+          echo ""
+
+      - name: Clean up ephemeral config
+        if: always()
+        run: rm -f packages/cloud/wrangler.ci.jsonc

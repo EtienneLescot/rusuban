@@ -111,6 +111,34 @@ export async function createGitHubAppJwt(
 	return `${signingInput}.${base64UrlEncodeBytes(new Uint8Array(sig))}`;
 }
 
+export interface GitHubInstallationInfo {
+	id: number;
+	accountLogin: string;
+	accountType: string;
+	appSlug?: string;
+	repositorySelection: "all" | "selected";
+	htmlUrl: string;
+	avatarUrl?: string;
+}
+
+export interface GitHubAccessibleRepo {
+	id: number;
+	name: string;
+	fullName: string;
+	owner: string;
+	defaultBranch: string;
+	private: boolean;
+	description: string;
+	htmlUrl: string;
+	archived: boolean;
+	installationId: number;
+}
+
+export interface GitHubInstallationCatalog extends GitHubInstallationInfo {
+	repositories: GitHubAccessibleRepo[];
+	error?: string;
+}
+
 export interface GitHubAuthConfig {
 	appId?: string;
 	privateKeyPem?: string;
@@ -155,9 +183,7 @@ export class GitHubAuthManager {
 		return createGitHubAppJwt(this.config.appId, this.config.privateKeyPem);
 	}
 
-	async listInstallations(): Promise<
-		Array<{ id: number; accountLogin: string; accountType: string; appSlug?: string }>
-	> {
+	async listInstallations(): Promise<GitHubInstallationInfo[]> {
 		if (this.mode !== "github-app") return [];
 		const jwt = await this.getAppJwt();
 		const res = await this.fetchFn(`${this.apiBase}/app/installations?per_page=100`, {
@@ -174,14 +200,127 @@ export class GitHubAuthManager {
 		const items = (await res.json()) as Array<{
 			id: number;
 			app_slug?: string;
-			account?: { login?: string; type?: string };
+			repository_selection?: string;
+			html_url?: string;
+			account?: { login?: string; type?: string; avatar_url?: string };
 		}>;
-		return items.map((i) => ({
-			id: i.id,
-			accountLogin: i.account?.login ?? "unknown",
-			accountType: i.account?.type ?? "User",
-			appSlug: i.app_slug,
-		}));
+		return items.map((i) => {
+			const accountLogin = i.account?.login ?? "unknown";
+			const accountType = i.account?.type ?? "User";
+			const fallbackUrl =
+				accountType === "Organization"
+					? `https://github.com/organizations/${encodeURIComponent(accountLogin)}/settings/installations/${i.id}`
+					: `https://github.com/settings/installations/${i.id}`;
+			return {
+				id: i.id,
+				accountLogin,
+				accountType,
+				appSlug: i.app_slug,
+				repositorySelection: i.repository_selection === "all" ? "all" : "selected",
+				htmlUrl: i.html_url || fallbackUrl,
+				avatarUrl: i.account?.avatar_url,
+			};
+		});
+	}
+
+	async listInstallationRepositories(installationId: number): Promise<GitHubAccessibleRepo[]> {
+		if (this.mode !== "github-app") return [];
+		const jwt = await this.getAppJwt();
+		const tokRes = await this.fetchFn(
+			`${this.apiBase}/app/installations/${installationId}/access_tokens`,
+			{
+				method: "POST",
+				headers: {
+					Accept: "application/vnd.github+json",
+					Authorization: `Bearer ${jwt}`,
+					"User-Agent": "rusuban-cloud",
+					"X-GitHub-Api-Version": "2022-11-28",
+				},
+			},
+		);
+		if (!tokRes.ok) {
+			throw new Error(
+				`Failed to mint GitHub installation token for #${installationId} (${tokRes.status})`,
+			);
+		}
+		const tokData = (await tokRes.json()) as { token: string };
+		const repos: GitHubAccessibleRepo[] = [];
+		for (let page = 1; page <= 5; page += 1) {
+			const res = await this.fetchFn(
+				`${this.apiBase}/installation/repositories?per_page=100&page=${page}`,
+				{
+					headers: {
+						Accept: "application/vnd.github+json",
+						Authorization: `Bearer ${tokData.token}`,
+						"User-Agent": "rusuban-cloud",
+						"X-GitHub-Api-Version": "2022-11-28",
+					},
+				},
+			);
+			if (!res.ok) {
+				throw new Error(
+					`GitHub list installation repositories failed for #${installationId} (${res.status})`,
+				);
+			}
+			const data = (await res.json()) as {
+				total_count?: number;
+				repositories?: Array<{
+					id: number;
+					name: string;
+					full_name: string;
+					owner?: { login?: string };
+					default_branch?: string;
+					private?: boolean;
+					description?: string | null;
+					html_url?: string;
+					archived?: boolean;
+				}>;
+			};
+			const batch = data.repositories ?? [];
+			for (const r of batch) {
+				repos.push({
+					id: r.id,
+					name: r.name,
+					fullName: r.full_name,
+					owner: r.owner?.login ?? r.full_name.split("/")[0] ?? "",
+					defaultBranch: r.default_branch || "main",
+					private: Boolean(r.private),
+					description: r.description ?? "",
+					htmlUrl: r.html_url || `https://github.com/${r.full_name}`,
+					archived: Boolean(r.archived),
+					installationId,
+				});
+			}
+			if (batch.length < 100 || (data.total_count && repos.length >= data.total_count)) {
+				break;
+			}
+		}
+		return repos.sort((a, b) => a.fullName.localeCompare(b.fullName));
+	}
+
+	async listCatalog(allowedOwners: string[] = []): Promise<GitHubInstallationCatalog[]> {
+		if (this.mode !== "github-app") return [];
+		const allowSet = new Set(allowedOwners.map((o) => o.trim().toLowerCase()).filter(Boolean));
+		const allInstallations = await this.listInstallations();
+		const installations =
+			allowSet.size > 0
+				? allInstallations.filter((i) => allowSet.has(i.accountLogin.toLowerCase()))
+				: allInstallations;
+
+		return Promise.all(
+			installations.map(async (inst) => {
+				try {
+					const repositories = await this.listInstallationRepositories(inst.id);
+					return { ...inst, repositories };
+				} catch (err) {
+					return {
+						...inst,
+						repositories: [],
+						error: err instanceof Error ? err.message : String(err),
+					};
+				}
+			}),
+		);
 	}
 
 	/**

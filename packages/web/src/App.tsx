@@ -16,6 +16,7 @@ import {
 	releaseRunnerLease,
 	setMergeSwitchApi,
 	syncProjectSourceApi,
+	unregisterProjectApi,
 } from "./api/client";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { PluginsRulesView } from "./components/PluginsRulesView";
@@ -532,6 +533,55 @@ export function App() {
 		}
 	}
 
+	async function handleActivateCatalogRepo(repo: {
+		id: string;
+		name: string;
+		fullName: string;
+		defaultBranch: string;
+		workflowMode: WorkflowMode;
+	}) {
+		try {
+			const created = await registerProjectApi(
+				{
+					id: repo.id,
+					name: repo.name,
+					repo: repo.fullName,
+					defaultBranch: repo.defaultBranch,
+					workflowMode: repo.workflowMode,
+				},
+				overview.mode === "demo",
+			);
+			showToast(`Projet « ${created.name} » (${created.repo}) activé dans Rusuban.`);
+			await loadOverview(overview.project.id, route.demo);
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : "Erreur d'activation";
+			showToast(`Impossible d'activer ${repo.fullName} : ${msg}`, "error");
+		}
+	}
+
+	async function handleUnregisterProject(projectId: string) {
+		try {
+			await unregisterProjectApi(projectId, overview.mode === "demo");
+			showToast(`Projet « ${projectId} » retiré de l'espace Rusuban.`);
+			const remaining = overview.projects.filter((p) => p.id !== projectId);
+			const nextProjectId =
+				projectId === overview.project.id ? remaining[0]?.id : overview.project.id;
+			if (nextProjectId && nextProjectId !== overview.project.id) {
+				navigate({
+					projectId: nextProjectId,
+					intentRef: undefined,
+					bundleId: undefined,
+					releaseTag: undefined,
+				});
+			} else {
+				await loadOverview(nextProjectId, route.demo);
+			}
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : "Erreur de retrait";
+			showToast(`Impossible de retirer ${projectId} : ${msg}`, "error");
+		}
+	}
+
 	const activeReleaseTag = route.releaseTag || overview.activeReleaseTag;
 	const activeRelease =
 		overview.releases.find((r) => r.tag === activeReleaseTag) ?? overview.releases[0];
@@ -754,12 +804,25 @@ export function App() {
 						{route.pillar === "plugins" && (
 							<PluginsRulesView
 								project={overview.project}
+								projects={overview.projects}
 								maintainer={overview.maintainer}
 								demoMode={overview.mode === "demo"}
 								onSyncNow={handleSyncGitHub}
 								onToggleMergeSwitch={handleToggleMergeSwitch}
 								onChangeWorkflowMode={handleChangeWorkflowMode}
 								onImportJudgments={handleImportJudgments}
+								onActivateRepo={handleActivateCatalogRepo}
+								onUnregisterProject={handleUnregisterProject}
+								onSelectProject={(projectId) =>
+									navigate({
+										projectId,
+										pillar: "workflow",
+										intentRef: undefined,
+										bundleId: undefined,
+										releaseTag: undefined,
+										seekSec: null,
+									})
+								}
 							/>
 						)}
 					</ErrorBoundary>
