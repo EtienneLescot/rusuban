@@ -1,0 +1,60 @@
+{
+	"name": "@rusuban/protocol",
+	"version": "0.1.0",
+	"private": true,
+	"description": "Strict TypeScript + Zod SSOT protocol for Rusuban Cloud and Rusuban Runner",
+	"license": "MIT",
+	"type": "module",
+	"main": "./dist/index.js",
+	"types": "./dist/index.d.ts",
+	"exports": {
+		".": {
+			"types": "./dist/index.d.ts",
+			"import": "./dist/index.js"
+		},
+		"./common": {
+			"types": "./dist/common.d.ts",
+			"import": "./dist/common.js"
+		},
+		"./workflow": {
+			"types": "./dist/workflow.d.ts",
+			"import": "./dist/workflow.js"
+		},
+		"./runners": {
+			"types": "./dist/runners.d.ts",
+			"import": "./dist/runners.js"
+		},
+		"./wire": {
+			"types": "./dist/wire.d.ts",
+			"import": "./dist/wire.js"
+		},
+		"./evidence": {
+			"types": "./dist/evidence.d.ts",
+			"import": "./dist/evidence.js"
+		},
+		"./rc": {
+			"types": "./dist/rc.d.ts",
+			"import": "./dist/rc.js"
+		},
+		"./mcp": {
+			"types": "./dist/mcp.d.ts",
+			"import": "./dist/mcp.js"
+		}
+	},
+	"files": [
+		"dist"
+	],
+	"scripts": {
+		"build": "tsc -p tsconfig.json",
+		"typecheck": "tsc -p tsconfig.json --noEmit",
+		"test": "vitest run",
+		"lint": "biome check src package.json tsconfig.json vitest.config.ts"
+	},
+	"dependencies": {
+		"zod": "^3.24.2"
+	},
+	"devDependencies": {
+		"typescript": "^5.8.2",
+		"vitest": "^3.1.1"
+	}
+}

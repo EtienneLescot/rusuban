@@ -24,6 +24,9 @@
 		"mcp"
 	],
 	"type": "module",
+	"workspaces": [
+		"packages/*"
+	],
 	"bin": {
 		"rusuban": "bin/rusuban.mjs"
 	},
