@@ -58,6 +58,9 @@ describe("Remote MCP Server (/mcp) & OpenAPI 3.1 Schema", () => {
 		};
 		expect(doc.openapi).toBe("3.1.0");
 		expect(doc.paths).toHaveProperty("/api/v1/dashboard/overview");
+		expect(doc.paths).toHaveProperty("/api/v1/projects");
+		expect(doc.paths).toHaveProperty("/api/v1/projects/{id}/features");
+		expect(doc.paths).toHaveProperty("/api/v1/projects/{id}/rc/cut");
 		expect(doc.paths).toHaveProperty("/api/v1/cards/{id}/answer");
 		expect(doc.paths).toHaveProperty("/api/v1/projects/{id}/releases/{tag}/waivers");
 		expect(doc.paths).toHaveProperty("/api/v1/projects/{id}/releases/{tag}/gate");
@@ -136,13 +139,16 @@ describe("Remote MCP Server (/mcp) & OpenAPI 3.1 Schema", () => {
 		const qaToken = await mintRoleToken("qa-critic");
 		const ownerToken = await mintRoleToken("owner");
 
-		// 1. Discovery sees only 5 workflow/decision tools
+		// 1. Discovery sees only 8 project/workflow/decision tools
 		const discToolsRes = await mcpRpc(discoveryToken, "tools/list");
 		expect(discToolsRes.status).toBe(200);
 		const discTools = (
 			(discToolsRes.body.result as { tools: Array<{ name: string }> })?.tools ?? []
 		).map((t) => t.name);
 		expect(discTools).toEqual([
+			"project_list",
+			"project_register",
+			"feature_create",
 			"feature_status",
 			"feature_check_gate",
 			"feature_advance_phase",
@@ -199,7 +205,10 @@ describe("Remote MCP Server (/mcp) & OpenAPI 3.1 Schema", () => {
 		const ownerTools = (
 			(ownerToolsRes.body.result as { tools: Array<{ name: string }> })?.tools ?? []
 		).map((t) => t.name);
-		expect(ownerTools.length).toBe(19);
+		expect(ownerTools.length).toBe(23);
+		expect(ownerTools).toContain("project_register");
+		expect(ownerTools).toContain("feature_create");
+		expect(ownerTools).toContain("rc_cut");
 		for (const forbidden of MCP_FORBIDDEN_FR091_TOOLS) {
 			expect(ownerTools).not.toContain(forbidden);
 			const callForbidden = await mcpRpc(ownerToken, "tools/call", {

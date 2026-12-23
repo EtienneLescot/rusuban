@@ -45,6 +45,7 @@ export interface CloudEnv {
 	CF_ACCESS_CLIENT_ID?: string;
 	CF_ACCESS_CLIENT_SECRET?: string;
 	GITHUB_WEBHOOK_SECRET?: string;
+	GITHUB_TOKEN?: string;
 	RUNNER_BOOTSTRAP_SECRET?: string;
 	CI_AUTH_TOKEN?: string;
 	MCP_AUTH_SECRET?: string;

@@ -4,11 +4,26 @@ import type { E2eRun } from "../types/factory";
 interface E2eTabProps {
 	runs: E2eRun[];
 	onJumpToEvidence: (bundleId: string, seekSec: number) => void;
+	selectedIntentRef?: string;
+	onClearIntentFilter?: () => void;
 }
 
-export function E2eTab({ runs, onJumpToEvidence }: E2eTabProps) {
-	const outerRuns = runs.filter((r) => r.engine === "e2e-computer-use");
-	const innerProbes = runs.filter((r) => r.engine === "dev-probe");
+export function E2eTab({
+	runs,
+	onJumpToEvidence,
+	selectedIntentRef,
+	onClearIntentFilter,
+}: E2eTabProps) {
+	const filteredRuns = selectedIntentRef
+		? runs.filter((r) => r.featureRef === selectedIntentRef)
+		: runs;
+	const showingFallbackAll = Boolean(
+		selectedIntentRef && filteredRuns.length === 0 && runs.length > 0,
+	);
+	const displayedRuns = showingFallbackAll ? runs : filteredRuns;
+
+	const outerRuns = displayedRuns.filter((r) => r.engine === "e2e-computer-use");
+	const innerProbes = displayedRuns.filter((r) => r.engine === "dev-probe");
 
 	function renderRunCard(run: E2eRun) {
 		const scoreColor =
@@ -28,6 +43,7 @@ export function E2eTab({ runs, onJumpToEvidence }: E2eTabProps) {
 					</span>
 					<span className="tag blue">{PLATFORM_LABELS[run.platform]}</span>
 					<span className="tag mono">{run.runnerName}</span>
+					{run.featureRef && <span className="tag vermilion mono">{run.featureRef}</span>}
 					<span className={`tag ${scoreColor} mono`} style={{ marginLeft: "auto" }}>
 						Satisfaction : {run.satisfactionScore}/100
 					</span>
@@ -45,11 +61,11 @@ export function E2eTab({ runs, onJumpToEvidence }: E2eTabProps) {
 					}}
 					className="mono"
 				>
-					<span>Durée : {run.durationSec.toFixed(1)}s</span>
-					<span>Freeze max : {run.mechanicalChecks.frozenFrameRuns}</span>
-					<span>Noir : {run.mechanicalChecks.blackFrames}</span>
-					<span>Timecode : {run.mechanicalChecks.monotonicTimecode ? "monotone" : "rupture"}</span>
-					<span>Audio : {run.mechanicalChecks.audioTrackPresent ? "présent" : "absent"}</span>
+					<span>Durée : {Number(run.durationSec ?? 0).toFixed(1)}s</span>
+					<span>Freeze max : {run.mechanicalChecks?.frozenFrameRuns ?? 0}</span>
+					<span>Noir : {run.mechanicalChecks?.blackFrames ?? 0}</span>
+					<span>Timecode : {run.mechanicalChecks?.monotonicTimecode ? "monotone" : "rupture"}</span>
+					<span>Audio : {run.mechanicalChecks?.audioTrackPresent ? "présent" : "absent"}</span>
 					<span>{run.createdAt}</span>
 				</div>
 
@@ -91,28 +107,86 @@ export function E2eTab({ runs, onJumpToEvidence }: E2eTabProps) {
 						))}
 					</div>
 				) : (
-					<div style={{ fontSize: 12, color: "var(--green-text)" }}>
-						Aucun défaut horodaté détecté par le critique.
+					<div
+						style={{
+							display: "flex",
+							alignItems: "center",
+							justifyContent: "space-between",
+							gap: 8,
+							fontSize: 12,
+							color: "var(--green-text)",
+						}}
+					>
+						<span>Aucun défaut horodaté détecté par le critique.</span>
+						{run.evidenceBundleId && (
+							<button
+								type="button"
+								className="btn btn-sm"
+								onClick={() => onJumpToEvidence(run.evidenceBundleId ?? "", 0)}
+							>
+								Voir le dossier de preuve ↗
+							</button>
+						)}
 					</div>
 				)}
 			</article>
 		);
 	}
 
+	if (displayedRuns.length === 0) {
+		return (
+			<div className="empty-state">
+				<strong>Aucun run E2E computer-use enregistré pour ce projet</strong>
+				<p>
+					Lancez un parcours critique via MCP (<code className="mono">qa_run_e2e_critical</code> ou{" "}
+					<code className="mono">dev_probe_run</code>) sur vos runners connectés pour alimenter
+					cette vue.
+				</p>
+			</div>
+		);
+	}
+
 	return (
 		<div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
+			{selectedIntentRef && (
+				<div className="context-banner">
+					<span>
+						{showingFallbackAll
+							? `Aucun run E2E rattaché à l'intention ${selectedIntentRef} — affichage de tous les runs du projet.`
+							: `Filtré sur l'intention ${selectedIntentRef} (${displayedRuns.length} run(s)).`}
+					</span>
+					{onClearIntentFilter && (
+						<button type="button" className="btn btn-sm" onClick={onClearIntentFilter}>
+							Voir tout le projet
+						</button>
+					)}
+				</div>
+			)}
+
 			<section aria-label="Boucle externe critique E2E computer-use">
 				<h3 style={{ margin: "0 0 10px", fontSize: 15, color: "var(--text-hi)" }}>
 					Parcours critiques utilisateurs (Outer-loop Computer-Use)
 				</h3>
-				<div className="qc-grid-2">{outerRuns.map(renderRunCard)}</div>
+				{outerRuns.length === 0 ? (
+					<p style={{ color: "var(--text-3)", margin: 0 }}>
+						Aucun parcours critique externe exécuté pour le moment.
+					</p>
+				) : (
+					<div className="qc-grid-2">{outerRuns.map(renderRunCard)}</div>
+				)}
 			</section>
 
 			<section aria-label="Sondes boucle interne dev">
 				<h3 style={{ margin: "0 0 10px", fontSize: 15, color: "var(--text-hi)" }}>
 					Sondes boucle interne dev (Inner-loop Probes)
 				</h3>
-				<div className="qc-grid-2">{innerProbes.map(renderRunCard)}</div>
+				{innerProbes.length === 0 ? (
+					<p style={{ color: "var(--text-3)", margin: 0 }}>
+						Aucune sonde interne dev exécutée pour le moment.
+					</p>
+				) : (
+					<div className="qc-grid-2">{innerProbes.map(renderRunCard)}</div>
+				)}
 			</section>
 		</div>
 	);

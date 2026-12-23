@@ -1,4 +1,11 @@
-import type { PillarId, ProjectSummary, QualitySubTab, RcVerdict } from "../types/factory";
+import { buildDashboardHref, isModifiedNavigationClick } from "../lib/router";
+import type {
+	FeaturePipelineItem,
+	PillarId,
+	ProjectSummary,
+	QualitySubTab,
+	RcVerdict,
+} from "../types/factory";
 
 interface SidebarProps {
 	activePillar: PillarId;
@@ -8,6 +15,11 @@ interface SidebarProps {
 	projects: ProjectSummary[];
 	activeProjectId: string;
 	onSelectProject: (projectId: string) => void;
+	onOpenNewProject: () => void;
+	features: FeaturePipelineItem[];
+	selectedIntentRef?: string;
+	onSelectIntent: (intentRef: string | undefined) => void;
+	onOpenNewIntent: () => void;
 	pendingCardsCount: number;
 	onlineRunnersCount: number;
 	totalRunnersCount: number;
@@ -31,6 +43,11 @@ export function Sidebar({
 	projects,
 	activeProjectId,
 	onSelectProject,
+	onOpenNewProject,
+	features,
+	selectedIntentRef,
+	onSelectIntent,
+	onOpenNewIntent,
 	pendingCardsCount,
 	onlineRunnersCount,
 	totalRunnersCount,
@@ -40,6 +57,17 @@ export function Sidebar({
 	onToggleDemoMode,
 }: SidebarProps) {
 	const verdictBadge = VERDICT_BADGE[rcVerdict];
+
+	const hrefFor = (pillar: PillarId, subTab: QualitySubTab = qualitySubTab) =>
+		buildDashboardHref({
+			projectId: activeProjectId,
+			intentRef: selectedIntentRef,
+			pillar,
+			qualitySubTab: subTab,
+			releaseTag: pillar === "rc" ? activeReleaseTag || undefined : undefined,
+			seekSec: null,
+			demo: demoMode,
+		});
 
 	return (
 		<aside className="sidebar" aria-label="Navigation principale Rusuban">
@@ -53,29 +81,73 @@ export function Sidebar({
 				</div>
 			</div>
 
-			<div className="project-picker">
-				<label htmlFor="project-select">Projet</label>
-				<select
-					id="project-select"
-					value={activeProjectId}
-					onChange={(e) => onSelectProject(e.target.value)}
-				>
-					{projects.map((p) => (
-						<option key={p.id} value={p.id}>
-							{p.name} ({p.repo})
-						</option>
-					))}
-				</select>
-			</div>
+			<section className="hierarchy-block" aria-label="Hiérarchie Projet et Intention">
+				<div className="project-picker">
+					<div className="picker-head">
+						<label htmlFor="project-select">1 · Projet</label>
+						<button
+							type="button"
+							className="picker-add-btn"
+							onClick={onOpenNewProject}
+							title="Enregistrer un nouveau projet"
+							aria-label="Nouveau projet"
+						>
+							+ Projet
+						</button>
+					</div>
+					<select
+						id="project-select"
+						value={activeProjectId}
+						onChange={(e) => onSelectProject(e.target.value)}
+					>
+						{projects.map((p) => (
+							<option key={p.id} value={p.id}>
+								{p.repo ? `${p.name} (${p.repo})` : p.name}
+							</option>
+						))}
+					</select>
+				</div>
+
+				<div className="intent-picker">
+					<div className="picker-head">
+						<label htmlFor="intent-select">2 · Intention</label>
+						<button
+							type="button"
+							className="picker-add-btn"
+							onClick={onOpenNewIntent}
+							title="Créer une nouvelle intention dans ce projet"
+							aria-label="Nouvelle intention"
+						>
+							+ Intention
+						</button>
+					</div>
+					<select
+						id="intent-select"
+						value={selectedIntentRef ?? ""}
+						onChange={(e) => onSelectIntent(e.target.value || undefined)}
+					>
+						<option value="">Toutes les intentions ({features.length})</option>
+						{features.map((f) => (
+							<option key={f.id} value={f.ref}>
+								{f.ref} · {f.title} (T{f.tier})
+							</option>
+						))}
+					</select>
+				</div>
+			</section>
 
 			<nav className="nav-section" aria-label="Les 4 piliers">
 				<span className="nav-label">Piliers</span>
 
-				<button
-					type="button"
+				<a
+					href={hrefFor("workflow")}
 					className="nav-item"
 					aria-current={activePillar === "workflow" ? "page" : undefined}
-					onClick={() => onSelectPillar("workflow")}
+					onClick={(e) => {
+						if (isModifiedNavigationClick(e)) return;
+						e.preventDefault();
+						onSelectPillar("workflow");
+					}}
 				>
 					<span className="nav-item-main">
 						<span>Workflow</span>
@@ -85,13 +157,17 @@ export function Sidebar({
 							{pendingCardsCount}
 						</span>
 					)}
-				</button>
+				</a>
 
-				<button
-					type="button"
+				<a
+					href={hrefFor("runners")}
 					className="nav-item"
 					aria-current={activePillar === "runners" ? "page" : undefined}
-					onClick={() => onSelectPillar("runners")}
+					onClick={(e) => {
+						if (isModifiedNavigationClick(e)) return;
+						e.preventDefault();
+						onSelectPillar("runners");
+					}}
 				>
 					<span className="nav-item-main">
 						<span>Runners &amp; machines de dev</span>
@@ -99,75 +175,90 @@ export function Sidebar({
 					<span className="nav-badge">
 						{onlineRunnersCount}/{totalRunnersCount}
 					</span>
-				</button>
+				</a>
 
-				<button
-					type="button"
+				<a
+					href={hrefFor("quality", qualitySubTab)}
 					className="nav-item"
 					aria-current={activePillar === "quality" ? "page" : undefined}
-					onClick={() => onSelectPillar("quality")}
+					onClick={(e) => {
+						if (isModifiedNavigationClick(e)) return;
+						e.preventDefault();
+						onSelectPillar("quality");
+					}}
 				>
 					<span className="nav-item-main">
 						<span>Contrôle qualité</span>
 					</span>
 					<span className="nav-badge">Tests</span>
-				</button>
+				</a>
 
 				<fieldset className="nav-sublist fieldset-reset" aria-label="Tests">
-					<button
-						type="button"
+					<a
+						href={hrefFor("quality", "refract")}
 						className="nav-subitem"
 						aria-current={
 							activePillar === "quality" && qualitySubTab === "refract" ? "true" : undefined
 						}
-						onClick={() => {
-							onSelectPillar("quality");
+						onClick={(e) => {
+							if (isModifiedNavigationClick(e)) return;
+							e.preventDefault();
 							onSelectQualitySubTab("refract");
 						}}
 					>
 						<span>Refract</span>
-					</button>
-					<button
-						type="button"
+					</a>
+					<a
+						href={hrefFor("quality", "e2e")}
 						className="nav-subitem"
 						aria-current={
 							activePillar === "quality" && qualitySubTab === "e2e" ? "true" : undefined
 						}
-						onClick={() => {
-							onSelectPillar("quality");
+						onClick={(e) => {
+							if (isModifiedNavigationClick(e)) return;
+							e.preventDefault();
 							onSelectQualitySubTab("e2e");
 						}}
 					>
 						<span>Tests E2E computer-use</span>
-					</button>
-					<button
-						type="button"
+					</a>
+					<a
+						href={hrefFor("quality", "evidence")}
 						className="nav-subitem"
 						aria-current={
 							activePillar === "quality" && qualitySubTab === "evidence" ? "true" : undefined
 						}
-						onClick={() => {
-							onSelectPillar("quality");
+						onClick={(e) => {
+							if (isModifiedNavigationClick(e)) return;
+							e.preventDefault();
 							onSelectQualitySubTab("evidence");
 						}}
 					>
 						<span>Dossier de preuve</span>
-					</button>
+					</a>
 				</fieldset>
 
-				<button
-					type="button"
+				<a
+					href={hrefFor("rc")}
 					className="nav-item"
 					aria-current={activePillar === "rc" ? "page" : undefined}
-					onClick={() => onSelectPillar("rc")}
+					onClick={(e) => {
+						if (isModifiedNavigationClick(e)) return;
+						e.preventDefault();
+						onSelectPillar("rc");
+					}}
 				>
 					<span className="nav-item-main">
 						<span>RC &amp; promotion</span>
 					</span>
-					<span className={`nav-badge ${verdictBadge.cls}`} title={activeReleaseTag}>
-						{verdictBadge.label}
-					</span>
-				</button>
+					{activeReleaseTag ? (
+						<span className={`nav-badge ${verdictBadge.cls}`} title={activeReleaseTag}>
+							{verdictBadge.label}
+						</span>
+					) : (
+						<span className="nav-badge">—</span>
+					)}
+				</a>
 			</nav>
 
 			<div className="sidebar-foot">

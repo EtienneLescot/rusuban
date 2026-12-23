@@ -215,5 +215,120 @@ describe("D1 Schema & End-to-End CI/Human REST API", () => {
 		expect(auditRes.results.map((r) => r.action)).toEqual(
 			expect.arrayContaining(["waiver.grant", "card.answer"]),
 		);
+
+		// 5. Project registration, intention creation, RC cut, and grouped 3-OS live overview
+		const regRes = await SELF.fetch("https://cloud.example.test/api/v1/projects", {
+			method: "POST",
+			headers: humanHeaders,
+			body: JSON.stringify({
+				id: "demo-app",
+				name: "DemoApp",
+				repo: "acme/demo-app",
+				defaultBranch: "main",
+			}),
+		});
+		expect(regRes.status).toBe(201);
+
+		const featRes = await SELF.fetch(
+			"https://cloud.example.test/api/v1/projects/demo-app/features",
+			{
+				method: "POST",
+				headers: humanHeaders,
+				body: JSON.stringify({
+					ref: "#10",
+					title: "Export audio sync",
+					tier: 2,
+					branch: "feat/audio-sync",
+					summary: "Keep audio aligned across 3 OSes",
+				}),
+			},
+		);
+		expect(featRes.status).toBe(201);
+
+		// Submit a 2nd platform screenshot bundle for the same scenario to verify 3-OS grouping
+		const winShotRes = await SELF.fetch(
+			"https://cloud.example.test/api/v1/projects/demo-app/evidence",
+			{
+				method: "POST",
+				headers: ciHeaders,
+				body: JSON.stringify({
+					id: "bundle-rest-win-1",
+					scenarioId: "sc-p1-export",
+					title: "Export audio sync",
+					featureRef: "#10",
+					releaseTag: "v2.6.0-rc.4",
+					platform: "windows",
+					runnerName: "win-qa",
+					engine: "e2e-computer-use",
+					binarySha256: SHA_RC,
+					expectedSha256: SHA_RC,
+					passed: true,
+					durationSec: 1.5,
+					artifacts: [
+						{
+							kind: "screenshot",
+							label: "Desktop Windows",
+							r2Key: "evidence/demo-app/bundle-rest-win-1/shot.png",
+							mediaUrl: "/api/v1/evidence/media/evidence/demo-app/bundle-rest-win-1/shot.png",
+						},
+					],
+				}),
+			},
+		);
+		expect(winShotRes.status).toBe(201);
+
+		const cutRes = await SELF.fetch("https://cloud.example.test/api/v1/projects/demo-app/rc/cut", {
+			method: "POST",
+			headers: humanHeaders,
+			body: JSON.stringify({
+				tag: "v2.6.0-rc.5",
+				prevTag: "v2.6.0-rc.4",
+				bump: "patch",
+				dispatchWorkflow: false,
+			}),
+		});
+		expect(cutRes.status).toBe(201);
+		const cutJson = (await cutRes.json()) as {
+			githubWorkflowUrl: string;
+			promoteWorkflowUrl: string;
+			campaign: { tag: string };
+		};
+		expect(cutJson.campaign.tag).toBe("v2.6.0-rc.5");
+		expect(cutJson.githubWorkflowUrl).toBe(
+			"https://github.com/acme/demo-app/actions/workflows/prerelease.yml",
+		);
+		expect(cutJson.promoteWorkflowUrl).toBe(
+			"https://github.com/acme/demo-app/actions/workflows/promote.yml",
+		);
+
+		const overviewRes = await SELF.fetch(
+			"https://cloud.example.test/api/v1/dashboard/overview?project=demo-app&release=v2.6.0-rc.4",
+			{ headers: humanHeaders },
+		);
+		expect(overviewRes.status).toBe(200);
+		const ov = (await overviewRes.json()) as {
+			projects: Array<{ id: string }>;
+			features: Array<{ ref: string; gates: unknown[] }>;
+			evidenceBundles: Array<{
+				id: string;
+				sourceBundleIds: string[];
+				platforms: {
+					macos: { hasEvidence: boolean };
+					linux: { hasEvidence: boolean };
+					windows: { hasEvidence: boolean; screenshots: Array<{ url: string }> };
+				};
+			}>;
+			e2eRuns: Array<{ id: string; platform: string }>;
+			refract: { states: Array<{ id: string }> };
+		};
+		expect(ov.projects.map((p) => p.id)).toContain("demo-app");
+		expect(ov.features.some((f) => f.ref === "#10")).toBe(true);
+		expect(ov.evidenceBundles).toHaveLength(1);
+		expect(ov.evidenceBundles[0]?.platforms.macos.hasEvidence).toBe(true);
+		expect(ov.evidenceBundles[0]?.platforms.windows.hasEvidence).toBe(true);
+		expect(ov.evidenceBundles[0]?.platforms.linux.hasEvidence).toBe(false);
+		expect(ov.evidenceBundles[0]?.platforms.windows.screenshots).toHaveLength(1);
+		expect(ov.e2eRuns.some((r) => r.id === "bundle-rest-win-1")).toBe(true);
+		expect(ov.refract.states.some((s) => s.id === "sc-p1-export")).toBe(true);
 	});
 });

@@ -2,9 +2,11 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
 import { buildDemoOverview } from "./data/demoFixtures";
+import type { DashboardOverview } from "./types/factory";
 
 describe("@rusuban/web Dashboard", () => {
 	beforeEach(() => {
+		window.history.replaceState(null, "", "/");
 		vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("Offline demo test mode")));
 	});
 
@@ -14,24 +16,35 @@ describe("@rusuban/web Dashboard", () => {
 		});
 	}
 
-	it("renders the 4-pillar sidebar navigation and OpenScreen demo project", async () => {
+	it("renders the 4-pillar sidebar navigation, Projet/Intention hierarchy, and real URLs", async () => {
 		render(<App />);
 		await waitReady();
 
 		const nav = screen.getByRole("navigation", { name: "Les 4 piliers" });
-		expect(within(nav).getByRole("button", { name: /Workflow/i })).toBeInTheDocument();
-		expect(
-			within(nav).getByRole("button", { name: /Runners & machines de dev/i }),
-		).toBeInTheDocument();
-		expect(within(nav).getByRole("button", { name: /Contrôle qualité/i })).toBeInTheDocument();
-		expect(within(nav).getByRole("button", { name: /Refract/i })).toBeInTheDocument();
-		expect(
-			within(nav).getByRole("button", { name: /Tests E2E computer-use/i }),
-		).toBeInTheDocument();
-		expect(within(nav).getByRole("button", { name: /Dossier de preuve/i })).toBeInTheDocument();
-		expect(within(nav).getByRole("button", { name: /RC & promotion/i })).toBeInTheDocument();
+		const workflowLink = within(nav).getByRole("link", { name: /Workflow/i });
+		const runnersLink = within(nav).getByRole("link", { name: /Runners & machines de dev/i });
+		const qualityLink = within(nav).getByRole("link", { name: /Contrôle qualité/i });
+		const refractLink = within(nav).getByRole("link", { name: /Refract/i });
+		const e2eLink = within(nav).getByRole("link", { name: /Tests E2E computer-use/i });
+		const evidenceLink = within(nav).getByRole("link", { name: /Dossier de preuve/i });
+		const rcLink = within(nav).getByRole("link", { name: /RC & promotion/i });
+
+		expect(workflowLink).toHaveAttribute("href", "/p/openscreen/workflow?demo=1");
+		expect(runnersLink).toHaveAttribute("href", "/p/openscreen/runners?demo=1");
+		expect(qualityLink).toBeInTheDocument();
+		expect(refractLink).toHaveAttribute("href", "/p/openscreen/quality/refract?demo=1");
+		expect(e2eLink).toHaveAttribute("href", "/p/openscreen/quality/e2e?demo=1");
+		expect(evidenceLink).toHaveAttribute("href", "/p/openscreen/quality/evidence?demo=1");
+		expect(rcLink).toHaveAttribute("href", "/p/openscreen/releases/v2.6.0-rc.2?demo=1");
+
 		expect(screen.getByText("Mode Démo")).toBeInTheDocument();
-		expect(screen.getByDisplayValue(/OpenScreen/i)).toBeInTheDocument();
+		expect(screen.getByLabelText(/1 · Projet/i)).toHaveValue("openscreen");
+		expect(screen.getByLabelText(/2 · Intention/i)).toHaveValue("");
+
+		// Selecting an intention updates the URL and topbar breadcrumb
+		fireEvent.change(screen.getByLabelText(/2 · Intention/i), { target: { value: "FEAT-412" } });
+		expect(window.location.pathname).toBe("/p/openscreen/intents/FEAT-412");
+		expect(screen.getByText(/Intention active · FEAT-412/i)).toBeInTheDocument();
 	});
 
 	it("displays SDLC phases, clickable blocking gate reasons, and Human Decision Inbox approval", async () => {
@@ -45,12 +58,13 @@ describe("@rusuban/web Dashboard", () => {
 		expect(screen.getByText(/rapid-seek 00:02\.8s/i)).toBeInTheDocument();
 
 		// Tier filtering
-		fireEvent.click(screen.getByRole("button", { name: /Tier 0 \(1\)/i }));
-		expect(screen.getByText(/Correctif index seek WebM sous Linux/i)).toBeInTheDocument();
+		const main = screen.getByRole("main");
+		fireEvent.click(within(main).getByRole("button", { name: /Tier 0 \(1\)/i }));
+		expect(within(main).getByText(/Correctif index seek WebM sous Linux/i)).toBeInTheDocument();
 		expect(
-			screen.queryByText(/Timeline Scrubbing 60fps & Compositor Sync/i),
+			within(main).queryByText(/Timeline Scrubbing 60fps & Compositor Sync/i),
 		).not.toBeInTheDocument();
-		fireEvent.click(screen.getByRole("button", { name: /Tous \(/i }));
+		fireEvent.click(within(main).getByRole("button", { name: /Tous \(/i }));
 
 		// Human Decision Inbox approval
 		const inbox = screen.getByRole("complementary", { name: "Human Decision Inbox" });
@@ -62,10 +76,48 @@ describe("@rusuban/web Dashboard", () => {
 		expect(await within(inbox).findByText(/En attente \(2\)/i)).toBeInTheDocument();
 	});
 
+	it("creates a new intention and a new project from the hierarchy modals", async () => {
+		render(<App />);
+		await waitReady();
+
+		// Create new intention
+		fireEvent.click(screen.getByRole("button", { name: "Nouvelle intention" }));
+		const intentDialog = screen.getByRole("dialog", { name: "Nouvelle intention" });
+		fireEvent.change(within(intentDialog).getByLabelText(/Référence/i), {
+			target: { value: "#1999" },
+		});
+		fireEvent.change(within(intentDialog).getByLabelText(/Titre de l'intention/i), {
+			target: { value: "Export HDR 60fps" },
+		});
+		fireEvent.click(within(intentDialog).getByRole("button", { name: /Créer l'intention/i }));
+
+		expect(await screen.findByText(/Intention active · #1999/i)).toBeInTheDocument();
+		expect(window.location.pathname).toBe("/p/openscreen/intents/%231999");
+
+		// Register new project
+		fireEvent.click(screen.getByRole("button", { name: "Nouveau projet" }));
+		const projDialog = screen.getByRole("dialog", { name: "Enregistrer un projet" });
+		fireEvent.change(within(projDialog).getByLabelText(/Identifiant/i), {
+			target: { value: "refract" },
+		});
+		fireEvent.change(within(projDialog).getByLabelText(/Nom d'affichage/i), {
+			target: { value: "Refract" },
+		});
+		fireEvent.change(within(projDialog).getByLabelText(/Dépôt GitHub/i), {
+			target: { value: "example-org/refract" },
+		});
+		fireEvent.click(within(projDialog).getByRole("button", { name: /Enregistrer le projet/i }));
+
+		await waitFor(() => {
+			expect(window.location.pathname).toBe("/p/refract/workflow");
+		});
+	});
+
 	it("renders Runners & machines de dev with leases, VNC links, and bootstrap modal", async () => {
 		render(<App />);
 		await waitReady();
-		fireEvent.click(screen.getByRole("button", { name: /Runners & machines de dev/i }));
+		fireEvent.click(screen.getByRole("link", { name: /Runners & machines de dev/i }));
+		expect(window.location.pathname).toBe("/p/openscreen/runners");
 
 		expect(screen.getByText("Mac Cloud")).toBeInTheDocument();
 		expect(screen.getByText("Vivo Linux")).toBeInTheDocument();
@@ -97,14 +149,17 @@ describe("@rusuban/web Dashboard", () => {
 		const nav = screen.getByRole("navigation", { name: "Les 4 piliers" });
 
 		// Refract tab
-		fireEvent.click(within(nav).getByRole("button", { name: "Refract" }));
+		fireEvent.click(within(nav).getByRole("link", { name: "Refract" }));
+		expect(window.location.pathname).toBe("/p/openscreen/quality/refract");
 		expect(screen.getByText(/États de parité \(Refract\)/i)).toBeInTheDocument();
 		expect(screen.getByText(/monotone-timecode/i)).toBeInTheDocument();
 
 		// E2E tab and jump to defect timestamp
-		fireEvent.click(within(nav).getByRole("button", { name: "Tests E2E computer-use" }));
+		fireEvent.click(within(nav).getByRole("link", { name: "Tests E2E computer-use" }));
+		expect(window.location.pathname).toBe("/p/openscreen/quality/e2e");
 		expect(screen.getByText(/Satisfaction : 96\/100/i)).toBeInTheDocument();
 		fireEvent.click(screen.getByRole("button", { name: /Voir à 00:02\.8/i }));
+		expect(window.location.pathname).toBe("/p/openscreen/quality/evidence/bundle-scrubbing");
 
 		// Now in Dossier de preuve (3-OS Side-by-Side Evidence Viewer)
 		const macVideo = screen.getByLabelText("Vidéo preuve macOS Cloud") as HTMLVideoElement;
@@ -137,10 +192,173 @@ describe("@rusuban/web Dashboard", () => {
 		fireEvent.click(screen.getByRole("button", { name: "Fermer" }));
 	});
 
-	it("renders RC & Promotion matrix, filters, and P1/P2 waiver workflow updating verdict", async () => {
+	it("renders screenshot-only live 3-OS evidence bundles without crashing on missing video or OS", async () => {
+		window.history.replaceState(null, "", "/p/openscreen/quality/evidence");
+		const liveOverview: DashboardOverview = {
+			mode: "live",
+			project: {
+				id: "openscreen",
+				name: "OpenScreen",
+				repo: "example-org/openscreen",
+				defaultBranch: "main",
+			},
+			projects: [
+				{
+					id: "openscreen",
+					name: "OpenScreen",
+					repo: "example-org/openscreen",
+					defaultBranch: "main",
+				},
+			],
+			features: [],
+			cards: [],
+			runners: [],
+			refract: {
+				runId: "aucun-run",
+				commitSha: "",
+				executedAt: "2026-12-23T15:00:00Z",
+				states: [],
+				invariants: [],
+				contracts: {
+					totalContracts: 0,
+					cleanContracts: 0,
+					brokenContracts: 0,
+					diffCoreSummary: "",
+					changedFiles: [],
+				},
+			},
+			e2eRuns: [],
+			evidenceBundles: [
+				{
+					id: "ev:v2.6.0-rc.1:desktop-smoke",
+					sourceBundleIds: ["b-mac-1", "b-win-1"],
+					scenarioId: "desktop-smoke",
+					title: "Live 3-OS Desktop Smoke",
+					featureRef: "",
+					releaseTag: "v2.6.0-rc.1",
+					createdAt: "2026-12-23T15:00:00Z",
+					platforms: {
+						macos: {
+							platform: "macos",
+							runnerName: "Mac Cloud",
+							osLabel: "e2e-computer-use",
+							hasEvidence: true,
+							binarySha256: "a".repeat(64),
+							expectedSha256: "a".repeat(64),
+							sha256Verified: true,
+							videoUrl: "",
+							contactSheetUrl: "",
+							screenshots: [
+								{
+									id: "s1",
+									label: "Desktop macOS",
+									url: "/api/v1/evidence/media/evidence/openscreen/b-mac-1/mac.png",
+									timestampSec: 0,
+								},
+							],
+							metrics: {
+								codec: "PNG",
+								resolution: "1920x1080",
+								fps: 0,
+								durationSec: 0.4,
+								ssimAvg: 1,
+								ssimMin: 1,
+								maxFrozenFrameRun: 0,
+								decodeExitCode: 0,
+								monotonicTimecode: true,
+								cpuPeakPct: 0,
+								ramPeakMb: 0,
+							},
+						},
+						linux: {
+							platform: "linux",
+							runnerName: "Non exécuté",
+							osLabel: "En attente de preuve",
+							hasEvidence: false,
+							binarySha256: "",
+							expectedSha256: "",
+							sha256Verified: false,
+							videoUrl: "",
+							contactSheetUrl: "",
+							screenshots: [],
+							metrics: {
+								codec: "—",
+								resolution: "—",
+								fps: 0,
+								durationSec: 0,
+								ssimAvg: 0,
+								ssimMin: 0,
+								maxFrozenFrameRun: 0,
+								decodeExitCode: 0,
+								monotonicTimecode: true,
+								cpuPeakPct: 0,
+								ramPeakMb: 0,
+							},
+						},
+						windows: {
+							platform: "windows",
+							runnerName: "Windows QA VM",
+							osLabel: "e2e-computer-use",
+							hasEvidence: true,
+							binarySha256: "b".repeat(64),
+							expectedSha256: "b".repeat(64),
+							sha256Verified: true,
+							videoUrl: "",
+							contactSheetUrl: "",
+							screenshots: [
+								{
+									id: "s2",
+									label: "Desktop Windows",
+									url: "/api/v1/evidence/media/evidence/openscreen/b-win-1/win.png",
+									timestampSec: 0,
+								},
+							],
+							metrics: {
+								codec: "PNG",
+								resolution: "1920x1080",
+								fps: 0,
+								durationSec: 1.3,
+								ssimAvg: 1,
+								ssimMin: 1,
+								maxFrozenFrameRun: 0,
+								decodeExitCode: 0,
+								monotonicTimecode: true,
+								cpuPeakPct: 0,
+								ramPeakMb: 0,
+							},
+						},
+					},
+				},
+			],
+			releases: [],
+			activeReleaseTag: "",
+			fetchedAt: "2026-12-23T15:00:00Z",
+		};
+
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(
+				async () =>
+					new Response(JSON.stringify(liveOverview), {
+						status: 200,
+						headers: { "Content-Type": "application/json" },
+					}),
+			),
+		);
+
+		render(<App />);
+		expect(await screen.findByText(/Preuves R2 3-OS/i)).toBeInTheDocument();
+		expect(screen.getByText(/Aucune preuve soumise sur Linux/i)).toBeInTheDocument();
+		const macShot = screen.getByRole("button", { name: /macOS Cloud - Desktop macOS/i });
+		fireEvent.click(macShot);
+		expect(screen.getByRole("dialog", { name: "Capture plein écran" })).toBeInTheDocument();
+	});
+
+	it("renders RC & Promotion matrix, filters, waiver workflow, Promote button, and RC cut modal", async () => {
 		render(<App />);
 		await waitReady();
-		fireEvent.click(screen.getByRole("button", { name: /RC & promotion/i }));
+		fireEvent.click(screen.getByRole("link", { name: /RC & promotion/i }));
+		expect(window.location.pathname).toBe("/p/openscreen/releases/v2.6.0-rc.2");
 
 		// Initial rc.2 verdict is NEEDS_OWNER_DECISION
 		expect(
@@ -151,6 +369,7 @@ describe("@rusuban/web Dashboard", () => {
 		// Switching to rc.1 shows BLOCKED_CUT_NEXT_RC
 		const releaseSelect = screen.getByLabelText(/Release Candidate/i);
 		fireEvent.change(releaseSelect, { target: { value: "v2.6.0-rc.1" } });
+		expect(window.location.pathname).toBe("/p/openscreen/releases/v2.6.0-rc.1");
 		expect(
 			screen.getByRole("status", { name: /Verdict RC : BLOCKED_CUT_NEXT_RC/i }),
 		).toBeInTheDocument();
@@ -172,9 +391,22 @@ describe("@rusuban/web Dashboard", () => {
 		});
 		fireEvent.click(within(waiverDialog).getByRole("button", { name: "Confirmer le waiver" }));
 
-		// Verdict flips deterministically to PROMOTE_READY!
+		// Verdict flips deterministically to PROMOTE_READY and reveals Promote CTA!
 		expect(
 			await screen.findByRole("status", { name: /Verdict RC : PROMOTE_READY/i }),
+		).toBeInTheDocument();
+		expect(screen.getByRole("link", { name: /Promouvoir sur GitHub/i })).toHaveAttribute(
+			"href",
+			"https://github.com/example-org/openscreen/actions/workflows/promote.yml",
+		);
+
+		// Open "+ Couper une RC" modal and cut v2.6.0-rc.3
+		fireEvent.click(screen.getByRole("button", { name: /\+ Couper une RC/i }));
+		const cutDialog = screen.getByRole("dialog", { name: "Couper une Release Candidate" });
+		expect(within(cutDialog).getByLabelText(/Tag RC/i)).toHaveValue("v2.6.0-rc.3");
+		fireEvent.click(within(cutDialog).getByRole("button", { name: /Initialiser la RC/i }));
+		expect(
+			await within(cutDialog).findByText(/Campagne v2\.6\.0-rc\.3 prête/i),
 		).toBeInTheDocument();
 	});
 
@@ -220,7 +452,7 @@ describe("@rusuban/web Dashboard", () => {
 		expect(within(inbox).getByText(/En attente \(3\)/i)).toBeInTheDocument();
 
 		// Live 500 on waiver must NOT grant waiver, and date input converts to ISO-8601 datetime
-		fireEvent.click(screen.getByRole("button", { name: /RC & promotion/i }));
+		fireEvent.click(screen.getByRole("link", { name: /RC & promotion/i }));
 		fireEvent.click(screen.getByRole("button", { name: "P1" }));
 		fireEvent.click(screen.getByRole("button", { name: /Décalage curseur \+6px/i }));
 		const drawer = screen.getByRole("dialog", {

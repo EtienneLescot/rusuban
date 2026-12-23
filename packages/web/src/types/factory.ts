@@ -38,6 +38,7 @@ export interface FeaturePipelineItem {
 	ownerAgent: string;
 	branch: string;
 	summary: string;
+	rcTag?: string;
 	updatedAt: string;
 	gates: DeterministicGate[];
 }
@@ -154,6 +155,9 @@ export interface E2eRun {
 	id: string;
 	engine: "dev-probe" | "e2e-computer-use";
 	title: string;
+	featureRef?: string;
+	releaseTag?: string;
+	evidenceBundleId?: string;
 	platform: RunnerOs;
 	runnerName: string;
 	status: "PASS" | "WARN" | "FAIL";
@@ -181,6 +185,8 @@ export interface PlatformEvidence {
 	platform: RunnerOs;
 	runnerName: string;
 	osLabel: string;
+	hasEvidence?: boolean;
+	sourceBundleId?: string;
 	binarySha256: string;
 	expectedSha256: string;
 	sha256Verified: boolean;
@@ -204,6 +210,7 @@ export interface PlatformEvidence {
 
 export interface EvidenceBundle {
 	id: string;
+	sourceBundleIds?: string[];
 	scenarioId: string;
 	title: string;
 	featureRef: string;
@@ -285,6 +292,16 @@ export interface ProjectSummary {
 	name: string;
 	repo: string;
 	defaultBranch: string;
+}
+
+export interface CutRcResponse {
+	campaign: RcReleaseCampaign;
+	repo: string;
+	workflowDispatched: boolean;
+	dispatchError?: string;
+	githubWorkflowUrl: string;
+	promoteWorkflowUrl: string;
+	ghCommand: string;
 }
 
 export interface DashboardOverview {

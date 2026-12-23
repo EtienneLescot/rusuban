@@ -4,6 +4,9 @@ import type { EvidenceBundle } from "./evidence.js";
 import type { ScenarioCatalogEntry } from "./rc.js";
 
 export const MCP_TOOL_NAMES = [
+	"project_list",
+	"project_register",
+	"feature_create",
 	"feature_status",
 	"feature_check_gate",
 	"feature_advance_phase",
@@ -20,6 +23,7 @@ export const MCP_TOOL_NAMES = [
 	"evidence_create_upload_urls",
 	"evidence_submit",
 	"evidence_inspect",
+	"rc_cut",
 	"rc_start_campaign",
 	"rc_evaluate_gate",
 	"rc_request_waiver",
@@ -68,8 +72,11 @@ export const MCP_ROLE_PROFILES: Record<McpRole, McpRoleProfile> = {
 	discovery: {
 		role: "discovery",
 		description:
-			"Discovery & specification agent: reads project status and creates decision cards.",
+			"Discovery & specification agent: reads project status, registers projects/intents, and creates decision cards.",
 		tools: [
+			"project_list",
+			"project_register",
+			"feature_create",
 			"feature_status",
 			"feature_check_gate",
 			"feature_advance_phase",
@@ -85,6 +92,8 @@ export const MCP_ROLE_PROFILES: Record<McpRole, McpRoleProfile> = {
 		description:
 			"Developer agent: runs dev probes, ACP tasks, and uploads evidence. Holdout internals are hidden.",
 		tools: [
+			"project_list",
+			"feature_create",
 			"feature_status",
 			"feature_check_gate",
 			"feature_advance_phase",
@@ -114,6 +123,7 @@ export const MCP_ROLE_PROFILES: Record<McpRole, McpRoleProfile> = {
 		description:
 			"Independent outer-loop QA critic: executes Refract + holdout E2E scenarios and files defects.",
 		tools: [
+			"project_list",
 			"feature_status",
 			"feature_check_gate",
 			"feature_advance_phase",
@@ -143,8 +153,10 @@ export const MCP_ROLE_PROFILES: Record<McpRole, McpRoleProfile> = {
 	release: {
 		role: "release",
 		description:
-			"Release coordinator agent: starts RC campaigns, evaluates deterministic gates, and requests waivers.",
+			"Release coordinator agent: cuts and starts RC campaigns, evaluates deterministic gates, and requests waivers.",
 		tools: [
+			"project_list",
+			"project_register",
 			"feature_status",
 			"feature_check_gate",
 			"feature_advance_phase",
@@ -156,6 +168,7 @@ export const MCP_ROLE_PROFILES: Record<McpRole, McpRoleProfile> = {
 			"qa_run_refract",
 			"qa_run_e2e_critical",
 			"evidence_inspect",
+			"rc_cut",
 			"rc_start_campaign",
 			"rc_evaluate_gate",
 			"rc_request_waiver",

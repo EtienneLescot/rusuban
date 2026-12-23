@@ -9,6 +9,12 @@ import {
 	McpAccessDeniedError,
 } from "../lib/mcp-guards.js";
 import { isMcpResourceAllowed, isMcpToolAllowed } from "../lib/project-helpers.js";
+import {
+	createProjectFeature,
+	cutProjectRc,
+	listRegisteredProjects,
+	registerProject,
+} from "../lib/projects-store.js";
 import { sanitizeArtifactFilename } from "../lib/r2-streaming.js";
 import { signMcpToken } from "../middleware/auth.js";
 import type { AuthPrincipal, CloudEnv, McpRole, RunnerOs } from "../types/env.js";
@@ -262,7 +268,68 @@ export function createRusubanMcpServer(env: CloudEnv, principal: AuthPrincipal):
 		);
 	}
 
-	// ── Pillar 1: Workflow & Decisions ────────────────────────────────────────────────────────
+	// ── Pillar 1: Projects, Workflow & Decisions ──────────────────────────────────────────────
+
+	registerScopedTool(
+		"project_list",
+		"List all projects registered on Rusuban Cloud.",
+		z.object({}),
+		async () => {
+			const projects = await listRegisteredProjects(env);
+			const scoped = principal.projectId
+				? projects.filter((p) => p.id === principal.projectId)
+				: projects;
+			return jsonContent({ projects: scoped });
+		},
+	);
+
+	registerScopedTool(
+		"project_register",
+		"Register or update a project (id, display name, GitHub owner/repo, default branch) on Rusuban Cloud.",
+		z.object({
+			id: z.string().min(1),
+			name: z.string().min(1),
+			repo: z.string().default(""),
+			defaultBranch: z.string().default("main"),
+		}),
+		async ({ id, name, repo, defaultBranch }) => {
+			assertProjectScope(principal, id);
+			const project = await registerProject(env, { id, name, repo, defaultBranch });
+			return jsonContent({ ok: true, project });
+		},
+	);
+
+	registerScopedTool(
+		"feature_create",
+		"Create or update an intention (feature) in a project's SDLC workflow pipeline (Tier 0/1/2).",
+		z.object({
+			projectId: z.string().min(1),
+			ref: z.string().min(1),
+			title: z.string().min(1),
+			tier: z.union([z.literal(0), z.literal(1), z.literal(2)]).default(1),
+			phase: z
+				.enum(["discovery", "mockup", "spec", "dev", "ci", "qa_critical", "rc", "delivered"])
+				.default("discovery"),
+			branch: z.string().default(""),
+			summary: z.string().default(""),
+			rcTag: z.string().optional(),
+		}),
+		async ({ projectId, ref, title, tier, phase, branch, summary, rcTag }) => {
+			assertProjectScope(principal, projectId);
+			const feature = await createProjectFeature(env, {
+				projectId,
+				ref,
+				title,
+				tier,
+				phase,
+				ownerAgent: principal.actor,
+				branch,
+				summary,
+				rcTag,
+			});
+			return jsonContent({ ok: true, feature });
+		},
+	);
 
 	registerScopedTool(
 		"feature_status",
@@ -781,6 +848,25 @@ export function createRusubanMcpServer(env: CloudEnv, principal: AuthPrincipal):
 	);
 
 	// ── Pillar 4: RC & Promotion ──────────────────────────────────────────────────────────────
+
+	registerScopedTool(
+		"rc_cut",
+		"Cut / initialize a new Release Candidate (RC) campaign and optionally dispatch GitHub prerelease.yml.",
+		z.object({
+			projectId: z.string().min(1),
+			tag: z.string().min(1),
+			commitSha: z.string().optional(),
+			prevTag: z.string().optional(),
+			changedFiles: z.array(z.string()).default([]),
+			bump: z.enum(["patch", "minor", "major"]).optional(),
+			dispatchWorkflow: z.boolean().default(true),
+		}),
+		async (args) => {
+			assertProjectScope(principal, args.projectId);
+			const result = await cutProjectRc(env, args);
+			return jsonContent(result);
+		},
+	);
 
 	registerScopedTool(
 		"rc_start_campaign",
