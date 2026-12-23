@@ -132,7 +132,7 @@ export function createApiApp(options: ApiAppOptions = {}): OpenAPIHono<{
 		env: CloudEnv;
 		json: (data: unknown, status: number) => Response;
 	}): Promise<Response | null> => {
-		const ok = await authenticateCiRequest(c.req.raw, c.env);
+		const ok = await authenticateCiRequest(c.req.raw, c.env, options.jwksFetcher);
 		if (!ok) {
 			return c.json({ error: "Valid CI Bearer token or Access Service Token required" }, 401);
 		}

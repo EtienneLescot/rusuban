@@ -229,7 +229,11 @@ export async function authenticateHumanRequest(
 	return null;
 }
 
-export async function authenticateCiRequest(request: Request, env: CloudEnv): Promise<boolean> {
+export async function authenticateCiRequest(
+	request: Request,
+	env: CloudEnv,
+	jwksFetcher?: JwksFetcher,
+): Promise<boolean> {
 	const auth = request.headers.get("Authorization");
 	if (auth?.startsWith("Bearer ") && env.CI_AUTH_TOKEN) {
 		const token = auth.slice("Bearer ".length).trim();
@@ -238,7 +242,19 @@ export async function authenticateCiRequest(request: Request, env: CloudEnv): Pr
 		}
 	}
 	const service = await verifyCfServiceToken(request, env);
-	return service !== null;
+	if (service !== null) {
+		return true;
+	}
+	// Cloudflare Access verifies Service Tokens at the edge, strips CF-Access-Client-Secret
+	// before forwarding to the origin, and injects a signed Cf-Access-Jwt-Assertion.
+	const jwt = getJwtFromRequest(request);
+	if (jwt) {
+		const principal = await verifyCfAccessJwt(jwt, env, jwksFetcher);
+		if (principal) {
+			return true;
+		}
+	}
+	return false;
 }
 
 export async function authenticateHumanOrCiRequest(
