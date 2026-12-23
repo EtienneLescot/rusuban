@@ -1,0 +1,303 @@
+export type PillarId = "workflow" | "runners" | "quality" | "rc";
+
+export type QualitySubTab = "refract" | "e2e" | "evidence";
+
+export type Tier = 0 | 1 | 2;
+
+export type SdlcPhase =
+	| "discovery"
+	| "mockup"
+	| "spec"
+	| "dev"
+	| "ci"
+	| "qa_critical"
+	| "rc"
+	| "delivered";
+
+export interface PhaseDefinition {
+	id: SdlcPhase;
+	label: string;
+	shortLabel: string;
+}
+
+export interface DeterministicGate {
+	id: string;
+	label: string;
+	rule: string;
+	passed: boolean;
+	blockingReason?: string;
+	checkedAt: string;
+}
+
+export interface FeaturePipelineItem {
+	id: string;
+	ref: string;
+	title: string;
+	tier: Tier;
+	phase: SdlcPhase;
+	ownerAgent: string;
+	branch: string;
+	summary: string;
+	updatedAt: string;
+	gates: DeterministicGate[];
+}
+
+export type DecisionCardKind = "brief" | "mockup" | "waiver" | "rule" | "spec";
+
+export interface DecisionCardOption {
+	id: string;
+	label: string;
+	effect: string;
+	recommended?: boolean;
+}
+
+export interface DecisionCard {
+	id: string;
+	kind: DecisionCardKind;
+	featureRef: string;
+	title: string;
+	context: string;
+	authorAgent: string;
+	createdAt: string;
+	status: "pending" | "approved" | "rejected";
+	options: DecisionCardOption[];
+	previewMeta?: string;
+	answerNote?: string;
+	answeredAt?: string;
+	answeredBy?: string;
+}
+
+export type RunnerOs = "macos" | "linux" | "windows";
+export type TrustMode = "dedicated-qa" | "ephemeral-vm" | "personal";
+export type OsControlMode = "root-daemon" | "standard";
+
+export interface RunnerLease {
+	id: string;
+	jobId: string;
+	holder: string;
+	featureRef: string;
+	acquiredAt: string;
+	expiresAt: string;
+}
+
+export interface RunnerNode {
+	id: string;
+	name: string;
+	os: RunnerOs;
+	osVersion: string;
+	arch: string;
+	status: "online" | "offline" | "busy";
+	trust: TrustMode;
+	osControl: OsControlMode;
+	capabilities: string[];
+	hardware: string;
+	heartbeatAt: string;
+	tccReady: boolean;
+	lease?: RunnerLease;
+	vncUrl?: string;
+}
+
+export interface EnrollTokenResponse {
+	token: string;
+	expiresAt: string;
+	os: RunnerOs;
+	trust: TrustMode;
+	command: string;
+}
+
+export interface RefractStateEntry {
+	id: string;
+	group: string;
+	surface: string;
+	status: "PASS" | "DRIFT" | "FAIL";
+	diffRatio: number;
+	baselineLabel: string;
+	candidateLabel: string;
+	message: string;
+}
+
+export interface RefractInvariant {
+	id: string;
+	name: string;
+	file: string;
+	status: "PASS" | "FAIL";
+	detail: string;
+}
+
+export interface RefractContractSummary {
+	totalContracts: number;
+	cleanContracts: number;
+	brokenContracts: number;
+	diffCoreSummary: string;
+	changedFiles: string[];
+}
+
+export interface RefractSummary {
+	runId: string;
+	commitSha: string;
+	executedAt: string;
+	states: RefractStateEntry[];
+	invariants: RefractInvariant[];
+	contracts: RefractContractSummary;
+}
+
+export interface TimestampedDefect {
+	id: string;
+	timestampSec: number;
+	timestampLabel: string;
+	severity: "critical" | "major" | "minor";
+	summary: string;
+	evidenceBundleId: string;
+}
+
+export interface E2eRun {
+	id: string;
+	engine: "dev-probe" | "e2e-computer-use";
+	title: string;
+	platform: RunnerOs;
+	runnerName: string;
+	status: "PASS" | "WARN" | "FAIL";
+	satisfactionScore: number;
+	durationSec: number;
+	createdAt: string;
+	mechanicalChecks: {
+		frozenFrameRuns: number;
+		blackFrames: number;
+		decodeExitCode: number;
+		monotonicTimecode: boolean;
+		audioTrackPresent: boolean;
+	};
+	defects: TimestampedDefect[];
+}
+
+export interface EvidenceScreenshot {
+	id: string;
+	label: string;
+	url: string;
+	timestampSec: number;
+}
+
+export interface PlatformEvidence {
+	platform: RunnerOs;
+	runnerName: string;
+	osLabel: string;
+	binarySha256: string;
+	expectedSha256: string;
+	sha256Verified: boolean;
+	videoUrl: string;
+	contactSheetUrl: string;
+	screenshots: EvidenceScreenshot[];
+	metrics: {
+		codec: string;
+		resolution: string;
+		fps: number;
+		durationSec: number;
+		ssimAvg: number;
+		ssimMin: number;
+		maxFrozenFrameRun: number;
+		decodeExitCode: number;
+		monotonicTimecode: boolean;
+		cpuPeakPct: number;
+		ramPeakMb: number;
+	};
+}
+
+export interface EvidenceBundle {
+	id: string;
+	scenarioId: string;
+	title: string;
+	featureRef: string;
+	releaseTag: string;
+	createdAt: string;
+	platforms: Record<RunnerOs, PlatformEvidence>;
+}
+
+export type RcVerdict = "PROMOTE_READY" | "BLOCKED_CUT_NEXT_RC" | "NEEDS_OWNER_DECISION";
+export type RcPriority = "P0" | "P1" | "P2" | "P3";
+export type RcGateKind = "smoke-core" | "release-blocker" | "core" | "advisory";
+export type RcCellStatus =
+	| "PASS"
+	| "FAIL"
+	| "CARRIED_OVER"
+	| "STALE"
+	| "SKIP_ENV"
+	| "WAIVED"
+	| "NOT_RUN";
+
+export interface RcWaiver {
+	id: string;
+	scenarioId: string;
+	platform: RunnerOs;
+	reason: string;
+	grantedBy: string;
+	grantedAt: string;
+	expiresAt?: string;
+}
+
+export interface RcMatrixCell {
+	scenarioId: string;
+	platform: RunnerOs;
+	status: RcCellStatus;
+	carriedOverFrom?: string;
+	staleReason?: string;
+	waiver?: RcWaiver;
+	evidenceBundleId?: string;
+	binarySha256: string;
+	sha256Verified: boolean;
+	durationSec: number;
+	summary: string;
+}
+
+export interface RcScenarioRow {
+	id: string;
+	domain: string;
+	title: string;
+	priority: RcPriority;
+	gate: RcGateKind;
+	mode: "static" | "animated-sequence" | "measurement" | "human-only";
+	watchPaths: string[];
+	cells: Record<RunnerOs, RcMatrixCell>;
+}
+
+export interface RcReleaseCampaign {
+	tag: string;
+	project: string;
+	commitSha: string;
+	verdict: RcVerdict;
+	blockingReasons: string[];
+	githubIssueNumber: number;
+	githubIssueUrl: string;
+	createdAt: string;
+	expectedSha256: Record<RunnerOs, string>;
+	counts: {
+		p0Passed: number;
+		p0Total: number;
+		carriedOver: number;
+		stale: number;
+		waived: number;
+		failed: number;
+	};
+	scenarios: RcScenarioRow[];
+}
+
+export interface ProjectSummary {
+	id: string;
+	name: string;
+	repo: string;
+	defaultBranch: string;
+}
+
+export interface DashboardOverview {
+	mode: "live" | "demo";
+	project: ProjectSummary;
+	projects: ProjectSummary[];
+	features: FeaturePipelineItem[];
+	cards: DecisionCard[];
+	runners: RunnerNode[];
+	refract: RefractSummary;
+	e2eRuns: E2eRun[];
+	evidenceBundles: EvidenceBundle[];
+	releases: RcReleaseCampaign[];
+	activeReleaseTag: string;
+	fetchedAt: string;
+}
