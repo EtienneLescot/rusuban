@@ -9,6 +9,7 @@ function readArg(flag: string): string | undefined {
 const agent = new RusubanGuiAgent({
 	ipcEndpoint: readArg("--ipc") ?? process.env.RUSUBAN_IPC_ENDPOINT,
 	preferCua: process.argv.includes("--prefer-cua") || process.env.RUSUBAN_PREFER_CUA === "1",
+	cuaBin: readArg("--cua-bin") ?? process.env.RUSUBAN_CUA_BIN,
 	omniparserUrl: readArg("--omniparser-url") ?? process.env.RUSUBAN_OMNIPARSER_URL,
 	omniparserApiKey: process.env.RUSUBAN_OMNIPARSER_API_KEY,
 	macosGuiBinary: process.env.RUSUBAN_MACOS_GUI_BIN,

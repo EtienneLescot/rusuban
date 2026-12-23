@@ -90,11 +90,27 @@ async function findExecutable(
 	if (res.code === 0 && res.stdout.trim()) {
 		return res.stdout.trim().split(/\r?\n/)[0]?.trim();
 	}
+	const home = os.homedir();
 	if (osName === "macos") {
-		for (const prefix of ["/opt/homebrew/bin", "/usr/local/bin"]) {
+		for (const prefix of [`${home}/.local/bin`, "/opt/homebrew/bin", "/usr/local/bin"]) {
 			const candidate = `${prefix}/${bin}`;
 			const check = await exec("test", ["-x", candidate]);
 			if (check.code === 0) return candidate;
+		}
+	} else if (osName === "linux") {
+		for (const prefix of [`${home}/.local/bin`, "/usr/local/bin"]) {
+			const candidate = `${prefix}/${bin}`;
+			const check = await exec("test", ["-x", candidate]);
+			if (check.code === 0) return candidate;
+		}
+	} else if (osName === "windows" && bin === "cua-driver") {
+		const localAppData = process.env.LOCALAPPDATA ?? `${home}\\AppData\\Local`;
+		for (const candidate of [
+			`${localAppData}\\Programs\\Cua\\cua-driver\\bin\\cua-driver.exe`,
+			`${home}\\.cua-driver\\packages\\current\\cua-driver.exe`,
+		]) {
+			const check = await exec("cmd", ["/c", "if", "exist", candidate, "echo", "ok"]);
+			if (check.code === 0 && check.stdout.includes("ok")) return candidate;
 		}
 	}
 	return undefined;

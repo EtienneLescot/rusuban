@@ -13,6 +13,7 @@ export interface GuiAgentConfig {
 	os?: RunnerOs;
 	preferCua?: boolean;
 	cuaAvailable?: boolean;
+	cuaBin?: string;
 	macosGuiBinary?: string;
 	macosGuiSocket?: string;
 	omniparserUrl?: string;
@@ -48,7 +49,10 @@ export class RusubanGuiAgent {
 			});
 
 		this.cuaDriver =
-			config.cuaDriver ?? (config.cuaAvailable ? new CuaDriverAdapter({ exec: this.exec }) : null);
+			config.cuaDriver ??
+			(config.cuaAvailable || config.preferCua || config.cuaBin
+				? new CuaDriverAdapter({ cuaBin: config.cuaBin, exec: this.exec })
+				: null);
 
 		this.omniparser = config.omniparserUrl
 			? new OmniParserClient({

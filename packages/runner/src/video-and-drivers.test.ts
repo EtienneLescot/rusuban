@@ -168,15 +168,40 @@ describe("Video analyzer, trajectory driver, OmniParser, and Refract R2 runner",
 		await cua.call("scrub", {
 			points: [
 				{ x: 50, y: 60 },
-				{ x: 150, y: 60, delayMs: 1 },
-				{ x: 250, y: 60, delayMs: 1 },
+				{ x: 150, y: 60, delayMs: 20 },
+				{ x: 250, y: 60, delayMs: 20 },
 			],
 		});
-		assert.deepEqual(cuaCalls[0], ["move", "50", "60"]);
-		assert.deepEqual(cuaCalls[1], ["mouse-down", "left"]);
-		assert.deepEqual(cuaCalls[2], ["move", "150", "60"]);
-		assert.deepEqual(cuaCalls[3], ["move", "250", "60"]);
-		assert.deepEqual(cuaCalls[4], ["mouse-up", "left"]);
+		assert.equal(cuaCalls[0]?.[0], "call");
+		assert.equal(cuaCalls[0]?.[1], "run_steps");
+		const parsedRunSteps = JSON.parse(cuaCalls[0]?.[2] ?? "{}") as {
+			steps: Array<{ tool: string; args: { from_x: number; to_x: number } }>;
+		};
+		assert.equal(parsedRunSteps.steps.length, 2);
+		assert.equal(parsedRunSteps.steps[0]?.tool, "drag");
+		assert.equal(parsedRunSteps.steps[0]?.args.from_x, 50);
+		assert.equal(parsedRunSteps.steps[0]?.args.to_x, 150);
+		assert.equal(parsedRunSteps.steps[1]?.args.from_x, 150);
+		assert.equal(parsedRunSteps.steps[1]?.args.to_x, 250);
+
+		await cua.call("drag_trajectory", {
+			start_x: 100,
+			start_y: 500,
+			end_x: 400,
+			end_y: 500,
+			steps: 10,
+			duration_ms: 200,
+		});
+		assert.equal(cuaCalls[1]?.[0], "call");
+		assert.equal(cuaCalls[1]?.[1], "drag");
+		const parsedDrag = JSON.parse(cuaCalls[1]?.[2] ?? "{}") as {
+			from_x: number;
+			to_x: number;
+			duration_ms: number;
+		};
+		assert.equal(parsedDrag.from_x, 100);
+		assert.equal(parsedDrag.to_x, 400);
+		assert.equal(parsedDrag.duration_ms, 200);
 	});
 
 	it("grounds UI elements with OmniParserClient and uploads Refract artifacts to R2", async () => {
