@@ -161,7 +161,7 @@ export class GitHubAuthManager {
 
 	constructor(private readonly config: GitHubAuthConfig) {
 		this.apiBase = (config.apiBaseUrl ?? "https://api.github.com").replace(/\/+$/, "");
-		this.fetchFn = config.fetchImpl ?? fetch;
+		this.fetchFn = config.fetchImpl ?? ((input, init) => fetch(input, init));
 	}
 
 	get mode(): "github-app" | "token" | "unconfigured" {

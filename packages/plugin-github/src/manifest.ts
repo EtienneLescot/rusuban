@@ -76,7 +76,7 @@ export async function exchangeGitHubAppManifestCode(
 	options: { apiBaseUrl?: string; fetchImpl?: typeof fetch } = {},
 ): Promise<GitHubAppConversionResult> {
 	const apiBase = (options.apiBaseUrl ?? "https://api.github.com").replace(/\/+$/, "");
-	const fetchFn = options.fetchImpl ?? fetch;
+	const fetchFn = options.fetchImpl ?? ((input, init) => fetch(input, init));
 	const res = await fetchFn(`${apiBase}/app-manifests/${encodeURIComponent(code)}/conversions`, {
 		method: "POST",
 		headers: {
