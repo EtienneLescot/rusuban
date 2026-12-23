@@ -1,0 +1,887 @@
+import { type CallToolResult, McpServer, ResourceTemplate } from "@modelcontextprotocol/server";
+import { createMcpHandler } from "agents/mcp/server";
+import { z } from "zod";
+import { resolveUploadSigningSecret, signUploadToken } from "../lib/crypto.js";
+import {
+	assertMcpResourceAccess,
+	assertMcpToolAccess,
+	FR091_SAFE_CARD_NOTE,
+	McpAccessDeniedError,
+} from "../lib/mcp-guards.js";
+import { isMcpResourceAllowed, isMcpToolAllowed } from "../lib/project-helpers.js";
+import { sanitizeArtifactFilename } from "../lib/r2-streaming.js";
+import { signMcpToken } from "../middleware/auth.js";
+import type { AuthPrincipal, CloudEnv, McpRole, RunnerOs } from "../types/env.js";
+
+function jsonContent(data: unknown): CallToolResult {
+	return {
+		content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
+	};
+}
+
+function errorContent(message: string): CallToolResult {
+	return {
+		content: [{ type: "text", text: JSON.stringify({ error: message }) }],
+		isError: true,
+	};
+}
+
+function parseProjectResourceId(projectIdParam: string | string[] | undefined): string {
+	const raw = Array.isArray(projectIdParam) ? projectIdParam[0] : projectIdParam;
+	return raw || "default";
+}
+
+function parseSingleVar(val: string | string[] | undefined): string {
+	return (Array.isArray(val) ? val[0] : val) ?? "";
+}
+
+function assertProjectScope(principal: AuthPrincipal, projectId: string): void {
+	if (principal.projectId && principal.projectId !== projectId) {
+		throw new McpAccessDeniedError(
+			`Token is scoped to project "${principal.projectId}", cannot access "${projectId}".`,
+		);
+	}
+}
+
+/**
+ * Builds a role-scoped MCP Server instance per request (stateless Workers pattern).
+ * Enforces role tool/resource visibility, project token scoping, and FR-091 (no MCP tool
+ * can ever approve cards, grant waivers, or bypass gates).
+ */
+export function createRusubanMcpServer(env: CloudEnv, principal: AuthPrincipal): McpServer {
+	const server = new McpServer(
+		{
+			name: "rusuban-cloud",
+			version: "0.1.0",
+		},
+		{
+			instructions:
+				"Rusuban Cloud Control Plane (MCP-Native). Tools are strictly scoped by role and project. FR-091: No MCP tool can approve human decision cards, grant waivers, or bypass deterministic gates.",
+		},
+	);
+
+	const role: McpRole = principal.role;
+
+	const registerScopedTool = <TShape extends z.ZodRawShape>(
+		name: string,
+		description: string,
+		inputSchema: z.ZodObject<TShape>,
+		handler: (args: z.infer<z.ZodObject<TShape>>) => Promise<CallToolResult>,
+	): void => {
+		if (!isMcpToolAllowed(role, name)) {
+			return;
+		}
+		server.registerTool(
+			name,
+			{
+				description,
+				inputSchema,
+			},
+			async (args) => {
+				try {
+					assertMcpToolAccess(role, name);
+					return await handler(args as z.infer<z.ZodObject<TShape>>);
+				} catch (error) {
+					return errorContent(error instanceof Error ? error.message : String(error));
+				}
+			},
+		);
+	};
+
+	// ── Resources (Role-Scoped) ───────────────────────────────────────────────────────────────
+
+	if (isMcpResourceAllowed(role, "rusuban://projects/{id}/status")) {
+		server.registerResource(
+			"project-status",
+			new ResourceTemplate("rusuban://projects/{id}/status", { list: undefined }),
+			{
+				title: "Project SDLC Status",
+				description: "Project metadata, features pipeline, and pending human cards.",
+				mimeType: "application/json",
+			},
+			async (uri, vars) => {
+				assertMcpResourceAccess(role, uri.href);
+				const projectId = parseProjectResourceId(vars.id);
+				assertProjectScope(principal, projectId);
+				const stub = env.PROJECT_DO.getByName(projectId);
+				const [meta, features, cards] = await Promise.all([
+					stub.getProjectMeta(),
+					stub.listFeatures(),
+					stub.listCards(),
+				]);
+				return {
+					contents: [
+						{
+							uri: uri.href,
+							mimeType: "application/json",
+							text: JSON.stringify({ project: meta ?? { id: projectId }, features, cards }),
+						},
+					],
+				};
+			},
+		);
+	}
+
+	if (isMcpResourceAllowed(role, "rusuban://projects/{id}/features/{featId}")) {
+		server.registerResource(
+			"feature-detail",
+			new ResourceTemplate("rusuban://projects/{id}/features/{featId}", { list: undefined }),
+			{
+				title: "Feature Detail & Gate Evaluation",
+				description: "SDLC feature phase, tier, and deterministic gate checks.",
+				mimeType: "application/json",
+			},
+			async (uri, vars) => {
+				assertMcpResourceAccess(role, uri.href);
+				const projectId = parseProjectResourceId(vars.id);
+				assertProjectScope(principal, projectId);
+				const featId = parseSingleVar(vars.featId);
+				const gate = await env.PROJECT_DO.getByName(projectId).checkFeatureGate(featId);
+				return {
+					contents: [
+						{
+							uri: uri.href,
+							mimeType: "application/json",
+							text: JSON.stringify(gate),
+						},
+					],
+				};
+			},
+		);
+	}
+
+	if (isMcpResourceAllowed(role, "rusuban://projects/{id}/releases/{tag}/gate")) {
+		server.registerResource(
+			"release-gate",
+			new ResourceTemplate("rusuban://projects/{id}/releases/{tag}/gate", { list: undefined }),
+			{
+				title: "RC Gate Evaluation Matrix",
+				description: "Deterministic RC campaign verdict and multi-OS scenario matrix.",
+				mimeType: "application/json",
+			},
+			async (uri, vars) => {
+				assertMcpResourceAccess(role, uri.href);
+				const projectId = parseProjectResourceId(vars.id);
+				assertProjectScope(principal, projectId);
+				const tag = parseSingleVar(vars.tag);
+				const campaign = await env.PROJECT_DO.getByName(projectId).getRcCampaign(tag);
+				return {
+					contents: [
+						{
+							uri: uri.href,
+							mimeType: "application/json",
+							text: JSON.stringify(campaign ?? { error: `RC campaign ${tag} not found` }),
+						},
+					],
+				};
+			},
+		);
+	}
+
+	if (isMcpResourceAllowed(role, "rusuban://evidence/{bundleId}")) {
+		server.registerResource(
+			"evidence-bundle",
+			new ResourceTemplate("rusuban://evidence/{bundleId}", { list: undefined }),
+			{
+				title: "Evidence Bundle",
+				description: "CTRF-compatible QA evidence bundle (redacted for dev role on holdouts).",
+				mimeType: "application/json",
+			},
+			async (uri, vars) => {
+				assertMcpResourceAccess(role, uri.href);
+				const bundleId = parseSingleVar(vars.bundleId);
+				const projectId =
+					new URL(uri.href).searchParams.get("projectId") ?? principal.projectId ?? "default";
+				assertProjectScope(principal, projectId);
+				const bundle = await env.PROJECT_DO.getByName(projectId).getEvidenceBundle(bundleId, role);
+				return {
+					contents: [
+						{
+							uri: uri.href,
+							mimeType: "application/json",
+							text: JSON.stringify(bundle ?? { error: `Bundle ${bundleId} not found` }),
+						},
+					],
+				};
+			},
+		);
+	}
+
+	if (isMcpResourceAllowed(role, "rusuban://fleet/runners")) {
+		server.registerResource(
+			"fleet-runners",
+			"rusuban://fleet/runners",
+			{
+				title: "Runner Fleet Inventory",
+				description: "Connected OS runners, trust modes, capabilities, and active leases.",
+				mimeType: "application/json",
+			},
+			async (uri) => {
+				assertMcpResourceAccess(role, uri.href);
+				const runners = await env.FLEET_COORDINATOR.getByName("global").listRunners();
+				return {
+					contents: [
+						{
+							uri: uri.href,
+							mimeType: "application/json",
+							text: JSON.stringify({ runners }),
+						},
+					],
+				};
+			},
+		);
+	}
+
+	if (isMcpResourceAllowed(role, "rusuban://projects/{id}/holdouts")) {
+		server.registerResource(
+			"project-holdouts",
+			new ResourceTemplate("rusuban://projects/{id}/holdouts", { list: undefined }),
+			{
+				title: "Holdout Scenarios",
+				description: "Holdout QA scenarios (never accessible to dev or discovery roles).",
+				mimeType: "application/json",
+			},
+			async (uri, vars) => {
+				assertMcpResourceAccess(role, uri.href);
+				const projectId = parseProjectResourceId(vars.id);
+				assertProjectScope(principal, projectId);
+				const scenarios = await env.PROJECT_DO.getByName(projectId).listHoldoutScenarios(
+					true,
+					role,
+				);
+				return {
+					contents: [
+						{
+							uri: uri.href,
+							mimeType: "application/json",
+							text: JSON.stringify({ scenarios }),
+						},
+					],
+				};
+			},
+		);
+	}
+
+	// ── Pillar 1: Workflow & Decisions ────────────────────────────────────────────────────────
+
+	registerScopedTool(
+		"feature_status",
+		"Get SDLC feature status, phase, tier, and deterministic gate checks.",
+		z.object({
+			projectId: z.string().min(1).default("default"),
+			featureId: z.string().min(1).optional(),
+		}),
+		async ({ projectId, featureId }) => {
+			assertProjectScope(principal, projectId);
+			const stub = env.PROJECT_DO.getByName(projectId);
+			if (featureId) {
+				const feature = await stub.getFeature(featureId);
+				return jsonContent(feature ?? { error: `Feature ${featureId} not found` });
+			}
+			return jsonContent({ features: await stub.listFeatures() });
+		},
+	);
+
+	registerScopedTool(
+		"feature_check_gate",
+		"Evaluate deterministic gate requirements for a feature's next SDLC phase.",
+		z.object({
+			projectId: z.string().min(1),
+			featureId: z.string().min(1),
+		}),
+		async ({ projectId, featureId }) => {
+			assertProjectScope(principal, projectId);
+			const result = await env.PROJECT_DO.getByName(projectId).checkFeatureGate(featureId);
+			return jsonContent(result);
+		},
+	);
+
+	registerScopedTool(
+		"feature_advance_phase",
+		"Advance a feature to its next SDLC phase when all deterministic gates pass.",
+		z.object({
+			projectId: z.string().min(1),
+			featureId: z.string().min(1),
+			targetPhase: z
+				.enum(["discovery", "mockup", "spec", "dev", "ci", "qa_critical", "rc", "delivered"])
+				.optional(),
+		}),
+		async ({ projectId, featureId, targetPhase }) => {
+			assertProjectScope(principal, projectId);
+			const result = await env.PROJECT_DO.getByName(projectId).advanceFeaturePhase(
+				featureId,
+				targetPhase,
+			);
+			return jsonContent(result);
+		},
+	);
+
+	registerScopedTool(
+		"decision_create_card",
+		"Create a pending human decision card (brief, mockup, spec, rule, or waiver). Agents can never approve cards (FR-091).",
+		z.object({
+			projectId: z.string().min(1),
+			kind: z.enum(["brief", "mockup", "waiver", "rule", "spec"]),
+			featureRef: z.string().min(1),
+			title: z.string().min(1),
+			context: z.string().min(1),
+			options: z
+				.array(
+					z.object({
+						id: z.string().min(1),
+						label: z.string().min(1),
+						effect: z.string().min(1),
+						recommended: z.boolean().optional(),
+					}),
+				)
+				.min(1),
+			previewMeta: z.string().optional(),
+		}),
+		async ({ projectId, kind, featureRef, title, context, options, previewMeta }) => {
+			assertProjectScope(principal, projectId);
+			const card = await env.PROJECT_DO.getByName(projectId).createDecisionCard({
+				kind,
+				featureRef,
+				title,
+				context,
+				authorAgent: principal.actor,
+				options,
+				previewMeta,
+			});
+			return jsonContent({
+				state: "pending",
+				card,
+				note: FR091_SAFE_CARD_NOTE,
+			});
+		},
+	);
+
+	registerScopedTool(
+		"decision_list",
+		"List decision cards for a project (optionally filtered by status).",
+		z.object({
+			projectId: z.string().min(1),
+			status: z.enum(["pending", "approved", "rejected"]).optional(),
+		}),
+		async ({ projectId, status }) => {
+			assertProjectScope(principal, projectId);
+			const cards = await env.PROJECT_DO.getByName(projectId).listCards(status);
+			return jsonContent({ cards });
+		},
+	);
+
+	// ── Pillar 2: Fleet & Runners ─────────────────────────────────────────────────────────────
+
+	registerScopedTool(
+		"fleet_find_runner",
+		"Find online runners filtered by OS, trust mode, capability, or status.",
+		z.object({
+			os: z.enum(["macos", "windows", "linux"]).optional(),
+			trust: z.enum(["dedicated-qa", "ephemeral-vm", "personal"]).optional(),
+			capability: z.string().optional(),
+			status: z.enum(["online", "offline", "busy"]).optional(),
+		}),
+		async (filter) => {
+			const runners = await env.FLEET_COORDINATOR.getByName("global").listRunners(filter);
+			return jsonContent({ runners });
+		},
+	);
+
+	registerScopedTool(
+		"runner_lease",
+		"Atomically acquire an exclusive lease on a runner (or enqueue in FIFO queue if busy).",
+		z.object({
+			runnerId: z.string().optional(),
+			os: z.enum(["macos", "windows", "linux"]).optional(),
+			trust: z.enum(["dedicated-qa", "ephemeral-vm", "personal"]).optional(),
+			capabilities: z.array(z.string()).optional(),
+			jobId: z.string().min(1),
+			featureRef: z.string().min(1),
+			ttlMs: z.number().int().min(10_000).max(3_600_000).optional(),
+			enqueue: z.boolean().optional(),
+		}),
+		async (args) => {
+			const result = await env.FLEET_COORDINATOR.getByName("global").acquireLease({
+				...args,
+				holder: principal.actor,
+			});
+			return jsonContent(result);
+		},
+	);
+
+	registerScopedTool(
+		"runner_release",
+		"Release an active runner lease and promote the next compatible queued job.",
+		z.object({
+			leaseId: z.string().optional(),
+			runnerId: z.string().optional(),
+		}),
+		async ({ leaseId, runnerId }) => {
+			const result = await env.FLEET_COORDINATOR.getByName("global").releaseLease({
+				leaseId,
+				runnerId,
+				holder: principal.actor,
+			});
+			return jsonContent(result);
+		},
+	);
+
+	// ── Pillar 3: Dev Probe, Desktop QA, ACP, Quality Control ────────────────────────────────
+
+	registerScopedTool(
+		"dev_probe_run",
+		"Dispatch a fast developer probe job to a leased runner.",
+		z.object({
+			projectId: z.string().min(1),
+			runnerId: z.string().min(1),
+			leaseId: z.string().min(1),
+			featureRef: z.string().min(1),
+			command: z.string().min(1),
+		}),
+		async ({ projectId, runnerId, leaseId, featureRef, command }) => {
+			assertProjectScope(principal, projectId);
+			const runId = `run_probe_${crypto.randomUUID().slice(0, 8)}`;
+			await env.RUN_DO.getByName(runId).initRun({
+				id: runId,
+				projectId,
+				featureRef,
+				runnerId,
+				engine: "dev-probe",
+				title: `Dev probe: ${command}`,
+				status: "running",
+			});
+			const rpc = await env.FLEET_COORDINATOR.getByName("global").dispatchRpc({
+				runnerId,
+				method: "job.dispatch",
+				paramsJson: JSON.stringify({
+					jobId: `job_${runId}`,
+					runId,
+					leaseId,
+					projectId,
+					kind: "dev-probe",
+					payload: { command },
+				}),
+			});
+			return jsonContent({ runId, rpc });
+		},
+	);
+
+	registerScopedTool(
+		"desktop_qa_call",
+		"Invoke a desktop.rpc action on a leased runner (e.g. screenshot, click, drag, parity_capture).",
+		z.object({
+			runnerId: z.string().min(1),
+			leaseId: z.string().min(1),
+			runId: z.string().min(1),
+			action: z.enum([
+				"doctor",
+				"launch_app",
+				"list_windows",
+				"activate_window",
+				"screenshot",
+				"click",
+				"drag",
+				"drag_trajectory",
+				"scrub",
+				"scroll",
+				"press_key",
+				"type_text",
+				"record_start",
+				"record_stop",
+				"parity_capture",
+			]),
+			args: z.record(z.string(), z.unknown()).default({}),
+		}),
+		async ({ runnerId, leaseId, runId, action, args }) => {
+			const rpc = await env.FLEET_COORDINATOR.getByName("global").dispatchRpc({
+				runnerId,
+				method: "desktop.rpc",
+				paramsJson: JSON.stringify({ leaseId, runId, action, args }),
+			});
+			return jsonContent(rpc);
+		},
+	);
+
+	registerScopedTool(
+		"acp_run_start",
+		"Start an ACP (codex / claude / opencode) run on a connected runner and stream events via RunDO.",
+		z.object({
+			projectId: z.string().min(1),
+			runnerId: z.string().min(1),
+			leaseId: z.string().min(1),
+			featureRef: z.string().min(1),
+			harness: z.enum(["codex", "claude", "opencode"]).default("claude"),
+			role: z.enum(["discovery", "dev", "qa-critic", "release"]).default("dev"),
+			repoUrl: z.string().min(1),
+			branch: z.string().min(1),
+			prompt: z.string().min(1),
+			worktreeRef: z.string().min(1).optional(),
+			model: z.string().min(1).optional(),
+		}),
+		async ({
+			projectId,
+			runnerId,
+			leaseId,
+			featureRef,
+			harness,
+			role: acpRole,
+			repoUrl,
+			branch,
+			prompt,
+			worktreeRef,
+			model,
+		}) => {
+			assertProjectScope(principal, projectId);
+			if (principal.role !== "owner" && acpRole !== principal.role) {
+				throw new McpAccessDeniedError(
+					`Role "${principal.role}" cannot start an ACP session with elevated role "${acpRole}".`,
+				);
+			}
+			if (!env.MCP_AUTH_SECRET) {
+				throw new Error("MCP_AUTH_SECRET is required to mint scoped ACP session tokens");
+			}
+			const runId = `run_acp_${crypto.randomUUID().slice(0, 8)}`;
+			const mcpToken = await signMcpToken(env.MCP_AUTH_SECRET, {
+				sub: `acp:${runId}`,
+				role: acpRole,
+				projectId,
+				exp: Math.floor(Date.now() / 1000) + 3600,
+			});
+			const mcpUrl = `https://${env.RUSUBAN_DOMAIN || "localhost"}/mcp`;
+			await env.RUN_DO.getByName(runId).initRun({
+				id: runId,
+				projectId,
+				featureRef,
+				runnerId,
+				engine: "acp",
+				title: `ACP (${harness}): ${featureRef}`,
+				status: "running",
+			});
+			const rpc = await env.FLEET_COORDINATOR.getByName("global").dispatchRpc({
+				runnerId,
+				method: "acp.start",
+				paramsJson: JSON.stringify({
+					runId,
+					projectId,
+					leaseId,
+					harness,
+					role: acpRole,
+					mcpUrl,
+					mcpToken,
+					repoUrl,
+					branch,
+					prompt,
+					...(worktreeRef ? { worktreeRef } : {}),
+					...(model ? { model } : {}),
+				}),
+			});
+			return jsonContent({ runId, wsPath: `/ws/runs/${runId}`, rpc });
+		},
+	);
+
+	registerScopedTool(
+		"qa_run_refract",
+		"Dispatch a Refract v2 visual & sequence parity run on a leased QA runner.",
+		z.object({
+			projectId: z.string().min(1),
+			runnerId: z.string().min(1),
+			leaseId: z.string().min(1),
+			featureRef: z.string().min(1),
+			releaseTag: z.string().optional(),
+			sequences: z.boolean().default(true),
+		}),
+		async ({ projectId, runnerId, leaseId, featureRef, releaseTag, sequences }) => {
+			assertProjectScope(principal, projectId);
+			const runId = `run_refract_${crypto.randomUUID().slice(0, 8)}`;
+			await env.RUN_DO.getByName(runId).initRun({
+				id: runId,
+				projectId,
+				featureRef,
+				runnerId,
+				engine: "refract",
+				title: `Refract parity (${releaseTag ?? featureRef})`,
+				status: "running",
+			});
+			const rpc = await env.FLEET_COORDINATOR.getByName("global").dispatchRpc({
+				runnerId,
+				method: "job.dispatch",
+				paramsJson: JSON.stringify({
+					jobId: `job_${runId}`,
+					runId,
+					leaseId,
+					projectId,
+					kind: "refract",
+					payload: { featureRef, releaseTag, sequences },
+				}),
+			});
+			return jsonContent({ runId, rpc });
+		},
+	);
+
+	registerScopedTool(
+		"qa_run_e2e_critical",
+		"Execute critical outer-loop E2E computer-use QA against holdout scenarios.",
+		z.object({
+			projectId: z.string().min(1),
+			runnerId: z.string().min(1),
+			leaseId: z.string().min(1),
+			featureRef: z.string().min(1),
+			scenarioIds: z.array(z.string().min(1)).optional(),
+			releaseTag: z.string().optional(),
+		}),
+		async ({ projectId, runnerId, leaseId, featureRef, scenarioIds, releaseTag }) => {
+			assertProjectScope(principal, projectId);
+			const runId = `run_e2e_${crypto.randomUUID().slice(0, 8)}`;
+			await env.RUN_DO.getByName(runId).initRun({
+				id: runId,
+				projectId,
+				featureRef,
+				runnerId,
+				engine: "e2e-computer-use",
+				title: `Critical E2E QA (${releaseTag ?? featureRef})`,
+				status: "running",
+			});
+			const rpc = await env.FLEET_COORDINATOR.getByName("global").dispatchRpc({
+				runnerId,
+				method: "job.dispatch",
+				paramsJson: JSON.stringify({
+					jobId: `job_${runId}`,
+					runId,
+					leaseId,
+					projectId,
+					kind: "e2e-computer-use",
+					payload: { featureRef, scenarioIds, releaseTag },
+				}),
+			});
+			return jsonContent({ runId, rpc });
+		},
+	);
+
+	registerScopedTool(
+		"evidence_create_upload_urls",
+		"Mint signed streaming upload URLs (PUT /api/v1/evidence/upload/:token) for R2 media artifacts.",
+		z.object({
+			projectId: z.string().min(1),
+			bundleId: z.string().min(1),
+			files: z
+				.array(
+					z.object({
+						filename: z.string().min(1),
+						contentType: z.string().min(1),
+						maxBytes: z
+							.number()
+							.int()
+							.positive()
+							.max(500 * 1024 * 1024)
+							.default(100 * 1024 * 1024),
+					}),
+				)
+				.min(1),
+		}),
+		async ({ projectId, bundleId, files }) => {
+			assertProjectScope(principal, projectId);
+			const secret = resolveUploadSigningSecret(env);
+			if (!secret) {
+				throw new Error("Upload signing secret is not configured");
+			}
+			const exp = Math.floor(Date.now() / 1000) + 900;
+			const uploads = await Promise.all(
+				files.map(async (f) => {
+					const safeName = sanitizeArtifactFilename(f.filename);
+					if (!safeName) {
+						throw new Error(`Invalid artifact filename: ${f.filename}`);
+					}
+					const r2Key = `evidence/${projectId}/${bundleId}/${safeName}`;
+					const token = await signUploadToken(secret, {
+						key: r2Key,
+						contentType: f.contentType,
+						projectId,
+						bundleId,
+						maxBytes: f.maxBytes,
+						exp,
+					});
+					return {
+						filename: f.filename,
+						r2Key,
+						uploadUrl: `/api/v1/evidence/upload/${token}`,
+						mediaUrl: `/api/v1/evidence/media/${r2Key}`,
+						expiresAt: new Date(exp * 1000).toISOString(),
+					};
+				}),
+			);
+			return jsonContent({ bundleId, uploads });
+		},
+	);
+
+	registerScopedTool(
+		"evidence_submit",
+		"Submit an evidence bundle metadata record to ProjectDO.",
+		z.object({
+			id: z.string().min(1),
+			projectId: z.string().min(1),
+			scenarioId: z.string().min(1),
+			title: z.string().min(1),
+			featureRef: z.string().default(""),
+			releaseTag: z.string().default(""),
+			platform: z.enum(["macos", "windows", "linux"]),
+			runnerName: z.string().default(""),
+			engine: z.enum(["refract", "e2e-computer-use", "dev-probe", "ci"]),
+			binarySha256: z.string().regex(/^[a-fA-F0-9]{64}$/),
+			expectedSha256: z.string().default(""),
+			passed: z.boolean().default(true),
+			durationSec: z.number().nonnegative().default(0),
+			artifacts: z
+				.array(
+					z.object({
+						kind: z.enum(["screenshot", "video", "contact-sheet", "metrics", "log"]),
+						label: z.string().optional(),
+						r2Key: z.string().min(1),
+						mediaUrl: z.string().min(1),
+						timestampSec: z.number().optional(),
+						contentType: z.string().optional(),
+						sizeBytes: z.number().optional(),
+					}),
+				)
+				.default([]),
+			mechanicalChecks: z.record(z.string(), z.unknown()).default({}),
+			criticalReview: z
+				.object({
+					satisfactionScore: z.number().min(0).max(100),
+					defects: z.array(
+						z.object({
+							id: z.string().min(1),
+							timestampSec: z.number().nonnegative(),
+							timestampLabel: z.string().min(1),
+							severity: z.enum(["critical", "major", "minor"]),
+							summary: z.string().min(1),
+						}),
+					),
+				})
+				.optional(),
+		}),
+		async (args) => {
+			assertProjectScope(principal, args.projectId);
+			const bundle = await env.PROJECT_DO.getByName(args.projectId).submitEvidenceBundle(args);
+			return jsonContent({ bundle });
+		},
+	);
+
+	registerScopedTool(
+		"evidence_inspect",
+		"Inspect an evidence bundle (holdout internals automatically redacted for dev role).",
+		z.object({
+			projectId: z.string().min(1),
+			bundleId: z.string().min(1),
+		}),
+		async ({ projectId, bundleId }) => {
+			assertProjectScope(principal, projectId);
+			const bundle = await env.PROJECT_DO.getByName(projectId).getEvidenceBundle(bundleId, role);
+			return jsonContent(bundle ?? { error: `Bundle ${bundleId} not found` });
+		},
+	);
+
+	// ── Pillar 4: RC & Promotion ──────────────────────────────────────────────────────────────
+
+	registerScopedTool(
+		"rc_start_campaign",
+		"Start or refresh a release candidate (RC) campaign with expected binary SHA-256 digests.",
+		z.object({
+			projectId: z.string().min(1),
+			tag: z.string().min(1),
+			commitSha: z.string().min(1),
+			expectedSha256: z.object({
+				macos: z.string().optional(),
+				windows: z.string().optional(),
+				linux: z.string().optional(),
+			}),
+			changedFiles: z.array(z.string()).default([]),
+			prevTag: z.string().optional(),
+			githubIssueNumber: z.number().int().optional(),
+			githubIssueUrl: z.string().optional(),
+		}),
+		async (args) => {
+			assertProjectScope(principal, args.projectId);
+			const campaign = await env.PROJECT_DO.getByName(args.projectId).startRcCampaign({
+				...args,
+				expectedSha256: args.expectedSha256 as Partial<Record<RunnerOs, string>>,
+			});
+			return jsonContent({ campaign });
+		},
+	);
+
+	registerScopedTool(
+		"rc_evaluate_gate",
+		"Run deterministic RC gate evaluation (P0 100%, SHA-256 verification, Smart Carry-Over, waivers).",
+		z.object({
+			projectId: z.string().min(1),
+			tag: z.string().min(1),
+		}),
+		async ({ projectId, tag }) => {
+			assertProjectScope(principal, projectId);
+			const campaign = await env.PROJECT_DO.getByName(projectId).evaluateRcCampaign(tag);
+			return jsonContent(campaign ?? { error: `RC campaign ${tag} not found` });
+		},
+	);
+
+	registerScopedTool(
+		"rc_request_waiver",
+		"Request a human waiver for a non-blocker scenario by opening a pending decision card (FR-091: never grants the waiver).",
+		z.object({
+			projectId: z.string().min(1),
+			releaseTag: z.string().min(1),
+			scenarioId: z.string().min(1),
+			platform: z.enum(["macos", "windows", "linux"]),
+			reason: z.string().min(1),
+		}),
+		async ({ projectId, releaseTag, scenarioId, platform, reason }) => {
+			assertProjectScope(principal, projectId);
+			const card = await env.PROJECT_DO.getByName(projectId).createDecisionCard({
+				kind: "waiver",
+				featureRef: releaseTag,
+				title: `Waiver request: ${scenarioId} (${platform}) on ${releaseTag}`,
+				context: reason,
+				authorAgent: principal.actor,
+				options: [
+					{
+						id: "grant-waiver",
+						label: "Grant waiver",
+						effect: `Grant waiver for ${scenarioId} on ${platform} in ${releaseTag}`,
+					},
+					{
+						id: "deny-waiver",
+						label: "Deny & re-test",
+						effect: "Keep scenario blocking until fixed",
+						recommended: true,
+					},
+				],
+				previewMeta: `release=${releaseTag};scenario=${scenarioId};platform=${platform}`,
+			});
+			return jsonContent({
+				state: "pending",
+				waiverGranted: false,
+				card,
+				note: FR091_SAFE_CARD_NOTE,
+			});
+		},
+	);
+
+	return server;
+}
+
+export async function handleMcpRequest(
+	request: Request,
+	env: CloudEnv,
+	ctx: ExecutionContext,
+	principal: AuthPrincipal,
+): Promise<Response> {
+	const handler = createMcpHandler(() => createRusubanMcpServer(env, principal), {
+		route: "/mcp",
+		allowedOriginHostnames: "*",
+		corsOptions: {
+			origin: "*",
+			methods: "GET, POST, DELETE, OPTIONS",
+			headers: "Content-Type, Authorization, X-Rusuban-Role, mcp-session-id, mcp-protocol-version",
+		},
+	});
+	return handler(request, env, ctx);
+}

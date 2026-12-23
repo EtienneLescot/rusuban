@@ -1,0 +1,1185 @@
+import { DurableObject } from "cloudflare:workers";
+import {
+	evaluateFeatureGateForDo,
+	evaluateRcGate,
+	filterCatalogForRole,
+	type GateCheckResult,
+	ProtocolMatrixCellAdapter,
+	redactEvidenceForRole,
+} from "../lib/project-helpers.js";
+import type {
+	CloudEnv,
+	McpRole,
+	RcCellStatus,
+	RcGateKind,
+	RcPriority,
+	RcVerdict,
+	RunnerOs,
+	SdlcPhase,
+	Tier,
+} from "../types/env.js";
+
+export interface FeatureRecord {
+	id: string;
+	ref: string;
+	title: string;
+	tier: Tier;
+	phase: SdlcPhase;
+	ownerAgent: string;
+	branch: string;
+	summary: string;
+	ciGreen: boolean;
+	qaCriticalPassed: boolean;
+	rcTag?: string;
+	gates: GateCheckResult[];
+	createdAt: string;
+	updatedAt: string;
+}
+
+export interface DecisionCardOption {
+	id: string;
+	label: string;
+	effect: string;
+	recommended?: boolean;
+}
+
+export interface DecisionCardRecord {
+	id: string;
+	kind: "brief" | "mockup" | "waiver" | "rule" | "spec";
+	featureRef: string;
+	title: string;
+	context: string;
+	authorAgent: string;
+	createdAt: string;
+	status: "pending" | "approved" | "rejected";
+	options: DecisionCardOption[];
+	previewMeta?: string;
+	answerDecision?: "approve" | "reject" | "custom";
+	answerOptionId?: string;
+	answerNote?: string;
+	answeredAt?: string;
+	answeredBy?: string;
+}
+
+export interface EvidenceBundleRecord {
+	id: string;
+	projectId: string;
+	scenarioId: string;
+	title: string;
+	featureRef: string;
+	releaseTag: string;
+	platform: RunnerOs;
+	runnerName: string;
+	engine: "refract" | "e2e-computer-use" | "dev-probe" | "ci";
+	binarySha256: string;
+	expectedSha256: string;
+	sha256Verified: boolean;
+	passed: boolean;
+	durationSec: number;
+	artifacts: Array<{
+		kind: "screenshot" | "video" | "contact-sheet" | "metrics" | "log";
+		label?: string;
+		r2Key: string;
+		mediaUrl: string;
+		timestampSec?: number;
+		contentType?: string;
+		sizeBytes?: number;
+	}>;
+	mechanicalChecks: Record<string, unknown>;
+	criticalReview?: {
+		satisfactionScore: number;
+		defects: Array<{
+			id: string;
+			timestampSec: number;
+			timestampLabel: string;
+			severity: "critical" | "major" | "minor";
+			summary: string;
+		}>;
+	};
+	createdAt: string;
+}
+
+export interface RcScenarioCell {
+	scenarioId: string;
+	platform: RunnerOs;
+	status: RcCellStatus;
+	carriedOverFrom?: string;
+	staleReason?: string;
+	waiver?: {
+		id: string;
+		scenarioId: string;
+		platform: RunnerOs;
+		reason: string;
+		grantedBy: string;
+		grantedAt: string;
+		expiresAt?: string;
+	};
+	evidenceBundleId?: string;
+	binarySha256: string;
+	sha256Verified: boolean;
+	durationSec: number;
+	summary: string;
+}
+
+export interface RcScenarioRow {
+	id: string;
+	domain: string;
+	title: string;
+	priority: RcPriority;
+	gate: RcGateKind;
+	mode: "static" | "animated-sequence" | "measurement" | "human-only";
+	watchPaths: string[];
+	cells: Record<RunnerOs, RcScenarioCell>;
+}
+
+export interface RcCampaignRecord {
+	tag: string;
+	project: string;
+	commitSha: string;
+	verdict: RcVerdict;
+	blockingReasons: string[];
+	githubIssueNumber: number;
+	githubIssueUrl: string;
+	createdAt: string;
+	expectedSha256: Partial<Record<RunnerOs, string>>;
+	counts: {
+		p0Passed: number;
+		p0Total: number;
+		carriedOver: number;
+		stale: number;
+		waived: number;
+		failed: number;
+	};
+	scenarios: RcScenarioRow[];
+}
+
+export interface HoldoutScenarioRecord {
+	id: string;
+	domain: string;
+	title: string;
+	priority: RcPriority;
+	gate: RcGateKind;
+	mode: "static" | "animated-sequence" | "measurement" | "human-only";
+	watchPaths: string[];
+	platforms: RunnerOs[];
+	holdout: boolean;
+	spec?: Record<string, unknown>;
+}
+
+/**
+ * ProjectDO (sharded one per project via `env.PROJECT_DO.getByName(projectId)`):
+ * Owns SDLC feature state machine (Tier 0/1/2), deterministic gate checks, human decision cards,
+ * Holdout scenario registry, evidence bundles, waivers, and RC campaign evaluation via `@rusuban/protocol`.
+ */
+export class ProjectDO extends DurableObject<CloudEnv> {
+	constructor(ctx: DurableObjectState, env: CloudEnv) {
+		super(ctx, env);
+		this.ctx.blockConcurrencyWhile(async () => {
+			this.ctx.storage.sql.exec(`
+				CREATE TABLE IF NOT EXISTS project_meta (
+					id TEXT PRIMARY KEY,
+					name TEXT NOT NULL,
+					repo TEXT NOT NULL,
+					default_branch TEXT NOT NULL DEFAULT 'main',
+					updated_at TEXT NOT NULL
+				);
+				CREATE TABLE IF NOT EXISTS features (
+					id TEXT PRIMARY KEY,
+					ref TEXT UNIQUE NOT NULL,
+					title TEXT NOT NULL,
+					tier INTEGER NOT NULL,
+					phase TEXT NOT NULL,
+					owner_agent TEXT NOT NULL,
+					branch TEXT NOT NULL DEFAULT '',
+					summary TEXT NOT NULL DEFAULT '',
+					ci_green INTEGER NOT NULL DEFAULT 0,
+					qa_critical_passed INTEGER NOT NULL DEFAULT 0,
+					rc_tag TEXT,
+					gates_json TEXT NOT NULL DEFAULT '[]',
+					created_at TEXT NOT NULL,
+					updated_at TEXT NOT NULL
+				);
+				CREATE TABLE IF NOT EXISTS cards (
+					id TEXT PRIMARY KEY,
+					feature_ref TEXT NOT NULL,
+					kind TEXT NOT NULL,
+					title TEXT NOT NULL,
+					context TEXT NOT NULL,
+					author_agent TEXT NOT NULL,
+					status TEXT NOT NULL DEFAULT 'pending',
+					options_json TEXT NOT NULL DEFAULT '[]',
+					preview_meta TEXT,
+					answer_decision TEXT,
+					answer_option_id TEXT,
+					answer_note TEXT,
+					answered_by TEXT,
+					answered_at TEXT,
+					created_at TEXT NOT NULL
+				);
+				CREATE TABLE IF NOT EXISTS holdout_scenarios (
+					id TEXT PRIMARY KEY,
+					domain TEXT NOT NULL,
+					title TEXT NOT NULL,
+					priority TEXT NOT NULL,
+					gate TEXT NOT NULL,
+					mode TEXT NOT NULL,
+					watch_paths_json TEXT NOT NULL DEFAULT '[]',
+					platforms_json TEXT NOT NULL DEFAULT '[]',
+					holdout INTEGER NOT NULL DEFAULT 1,
+					spec_json TEXT NOT NULL DEFAULT '{}',
+					updated_at TEXT NOT NULL
+				);
+				CREATE TABLE IF NOT EXISTS evidence_bundles (
+					id TEXT PRIMARY KEY,
+					project_id TEXT NOT NULL,
+					scenario_id TEXT NOT NULL,
+					title TEXT NOT NULL,
+					feature_ref TEXT NOT NULL DEFAULT '',
+					release_tag TEXT NOT NULL DEFAULT '',
+					platform TEXT NOT NULL,
+					runner_name TEXT NOT NULL DEFAULT '',
+					engine TEXT NOT NULL,
+					binary_sha256 TEXT NOT NULL,
+					expected_sha256 TEXT NOT NULL DEFAULT '',
+					sha256_verified INTEGER NOT NULL DEFAULT 0,
+					passed INTEGER NOT NULL DEFAULT 1,
+					duration_sec REAL NOT NULL DEFAULT 0,
+					artifacts_json TEXT NOT NULL DEFAULT '[]',
+					mechanical_checks_json TEXT NOT NULL DEFAULT '{}',
+					critical_review_json TEXT,
+					created_at TEXT NOT NULL
+				);
+				CREATE TABLE IF NOT EXISTS rc_campaigns (
+					tag TEXT PRIMARY KEY,
+					project_id TEXT NOT NULL,
+					commit_sha TEXT NOT NULL,
+					verdict TEXT NOT NULL,
+					blocking_reasons_json TEXT NOT NULL DEFAULT '[]',
+					github_issue_number INTEGER NOT NULL DEFAULT 0,
+					github_issue_url TEXT NOT NULL DEFAULT '',
+					expected_sha256_json TEXT NOT NULL DEFAULT '{}',
+					changed_files_json TEXT NOT NULL DEFAULT '[]',
+					prev_tag TEXT,
+					counts_json TEXT NOT NULL DEFAULT '{}',
+					matrix_json TEXT NOT NULL DEFAULT '[]',
+					created_at TEXT NOT NULL,
+					updated_at TEXT NOT NULL
+				);
+				CREATE TABLE IF NOT EXISTS waivers (
+					id TEXT PRIMARY KEY,
+					release_tag TEXT NOT NULL,
+					scenario_id TEXT NOT NULL,
+					platform TEXT NOT NULL,
+					reason TEXT NOT NULL,
+					granted_by TEXT NOT NULL,
+					granted_at TEXT NOT NULL,
+					expires_at TEXT
+				);
+			`);
+		});
+	}
+
+	initProject(input: { id: string; name: string; repo: string; defaultBranch?: string }): void {
+		const now = new Date().toISOString();
+		this.ctx.storage.sql.exec(
+			`INSERT INTO project_meta (id, name, repo, default_branch, updated_at)
+			 VALUES (?, ?, ?, ?, ?)
+			 ON CONFLICT(id) DO UPDATE SET
+			   name = excluded.name,
+			   repo = excluded.repo,
+			   default_branch = excluded.default_branch,
+			   updated_at = excluded.updated_at`,
+			input.id,
+			input.name,
+			input.repo,
+			input.defaultBranch ?? "main",
+			now,
+		);
+	}
+
+	getProjectMeta(): { id: string; name: string; repo: string; defaultBranch: string } | null {
+		const row = this.ctx.storage.sql
+			.exec<{ id: string; name: string; repo: string; default_branch: string }>(
+				"SELECT id, name, repo, default_branch FROM project_meta LIMIT 1",
+			)
+			.toArray()[0];
+		if (!row) return null;
+		return {
+			id: row.id,
+			name: row.name,
+			repo: row.repo,
+			defaultBranch: row.default_branch,
+		};
+	}
+
+	upsertFeature(input: {
+		id: string;
+		ref: string;
+		title: string;
+		tier: Tier;
+		phase?: SdlcPhase;
+		ownerAgent: string;
+		branch?: string;
+		summary?: string;
+		ciGreen?: boolean;
+		qaCriticalPassed?: boolean;
+		rcTag?: string;
+	}): FeatureRecord {
+		const now = new Date().toISOString();
+		this.ctx.storage.sql.exec(
+			`INSERT INTO features (id, ref, title, tier, phase, owner_agent, branch, summary, ci_green, qa_critical_passed, rc_tag, created_at, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(id) DO UPDATE SET
+			   title = excluded.title,
+			   tier = excluded.tier,
+			   owner_agent = excluded.owner_agent,
+			   branch = COALESCE(NULLIF(excluded.branch, ''), features.branch),
+			   summary = COALESCE(NULLIF(excluded.summary, ''), features.summary),
+			   ci_green = excluded.ci_green,
+			   qa_critical_passed = excluded.qa_critical_passed,
+			   rc_tag = COALESCE(excluded.rc_tag, features.rc_tag),
+			   updated_at = excluded.updated_at`,
+			input.id,
+			input.ref,
+			input.title,
+			input.tier,
+			input.phase ?? "discovery",
+			input.ownerAgent,
+			input.branch ?? "",
+			input.summary ?? "",
+			input.ciGreen ? 1 : 0,
+			input.qaCriticalPassed ? 1 : 0,
+			input.rcTag ?? null,
+			now,
+			now,
+		);
+		const feat = this.getFeature(input.id);
+		if (!feat) throw new Error(`Feature ${input.id} missing after upsert`);
+		return feat;
+	}
+
+	getFeature(idOrRef: string): FeatureRecord | null {
+		const row = this.ctx.storage.sql
+			.exec<{
+				id: string;
+				ref: string;
+				title: string;
+				tier: Tier;
+				phase: SdlcPhase;
+				owner_agent: string;
+				branch: string;
+				summary: string;
+				ci_green: number;
+				qa_critical_passed: number;
+				rc_tag: string | null;
+				created_at: string;
+				updated_at: string;
+			}>("SELECT * FROM features WHERE id = ? OR ref = ? LIMIT 1", idOrRef, idOrRef)
+			.toArray()[0];
+		if (!row) return null;
+		const gateEval = this.evaluateFeatureGateInternal(row);
+		return {
+			id: row.id,
+			ref: row.ref,
+			title: row.title,
+			tier: row.tier,
+			phase: row.phase,
+			ownerAgent: row.owner_agent,
+			branch: row.branch,
+			summary: row.summary,
+			ciGreen: row.ci_green === 1,
+			qaCriticalPassed: row.qa_critical_passed === 1,
+			rcTag: row.rc_tag ?? undefined,
+			gates: gateEval.checks,
+			createdAt: row.created_at,
+			updatedAt: row.updated_at,
+		};
+	}
+
+	listFeatures(): FeatureRecord[] {
+		const rows = this.ctx.storage.sql
+			.exec<{ id: string }>("SELECT id FROM features ORDER BY updated_at DESC")
+			.toArray();
+		return rows.map((r) => this.getFeature(r.id)).filter((f): f is FeatureRecord => f !== null);
+	}
+
+	private evaluateFeatureGateInternal(row: {
+		id: string;
+		ref: string;
+		title: string;
+		tier: Tier;
+		phase: SdlcPhase;
+		ci_green: number;
+		qa_critical_passed: number;
+		rc_tag: string | null;
+	}) {
+		const approvedKinds = new Set(
+			this.ctx.storage.sql
+				.exec<{ kind: string }>(
+					"SELECT kind FROM cards WHERE feature_ref = ? AND status = 'approved'",
+					row.ref,
+				)
+				.toArray()
+				.map((c) => c.kind),
+		);
+		const pendingCardIds = this.ctx.storage.sql
+			.exec<{ id: string }>(
+				"SELECT id FROM cards WHERE feature_ref = ? AND status = 'pending'",
+				row.ref,
+			)
+			.toArray()
+			.map((c) => c.id);
+		let rcVerdict: RcVerdict | undefined;
+		if (row.rc_tag) {
+			const rcRow = this.ctx.storage.sql
+				.exec<{ verdict: RcVerdict }>("SELECT verdict FROM rc_campaigns WHERE tag = ?", row.rc_tag)
+				.toArray()[0];
+			rcVerdict = rcRow?.verdict;
+		}
+		const projectId = this.getProjectMeta()?.id ?? "default";
+		return evaluateFeatureGateForDo({
+			featureId: row.id,
+			projectId,
+			title: row.title,
+			tier: row.tier,
+			phase: row.phase,
+			hasApprovedBriefCard: approvedKinds.has("brief"),
+			hasApprovedMockupCard: approvedKinds.has("mockup"),
+			hasApprovedSpecCard: approvedKinds.has("spec"),
+			openCardIds: pendingCardIds,
+			ciGreen: row.ci_green === 1,
+			qaCriticalPassed: row.qa_critical_passed === 1,
+			rcVerdict,
+		});
+	}
+
+	checkFeatureGate(idOrRef: string) {
+		const feat = this.getFeature(idOrRef);
+		if (!feat) {
+			return { found: false as const, error: `Feature ${idOrRef} not found` };
+		}
+		const row = this.ctx.storage.sql
+			.exec<{
+				id: string;
+				ref: string;
+				title: string;
+				tier: Tier;
+				phase: SdlcPhase;
+				ci_green: number;
+				qa_critical_passed: number;
+				rc_tag: string | null;
+			}>(
+				"SELECT id, ref, title, tier, phase, ci_green, qa_critical_passed, rc_tag FROM features WHERE id = ?",
+				feat.id,
+			)
+			.one();
+		const evaluation = this.evaluateFeatureGateInternal(row);
+		return { found: true as const, feature: feat, ...evaluation };
+	}
+
+	advanceFeaturePhase(
+		idOrRef: string,
+		targetPhase?: SdlcPhase,
+	): {
+		ok: boolean;
+		feature?: FeatureRecord;
+		blockingReasons?: string[];
+		error?: string;
+	} {
+		const check = this.checkFeatureGate(idOrRef);
+		if (!check.found) {
+			return { ok: false, error: check.error };
+		}
+		if (!check.canAdvance || !check.nextPhase) {
+			return {
+				ok: false,
+				feature: check.feature,
+				blockingReasons: check.blockingReasons,
+				error:
+					check.blockingReasons.length > 0
+						? `Gate blocked: ${check.blockingReasons.join("; ")}`
+						: "Feature is already at terminal phase",
+			};
+		}
+		if (targetPhase && targetPhase !== check.nextPhase) {
+			return {
+				ok: false,
+				feature: check.feature,
+				blockingReasons: [
+					`Next valid phase for tier ${check.feature.tier} is ${check.nextPhase}, not ${targetPhase}`,
+				],
+				error: `Invalid target phase ${targetPhase}; expected ${check.nextPhase}`,
+			};
+		}
+		const now = new Date().toISOString();
+		this.ctx.storage.sql.exec(
+			"UPDATE features SET phase = ?, gates_json = ?, updated_at = ? WHERE id = ?",
+			check.nextPhase,
+			JSON.stringify(check.checks),
+			now,
+			check.feature.id,
+		);
+		const updatedFeat = this.getFeature(check.feature.id);
+		if (!updatedFeat) return { ok: false, error: "Feature missing after update" };
+		return { ok: true, feature: updatedFeat };
+	}
+
+	markFeatureChecks(
+		idOrRef: string,
+		updates: { ciGreen?: boolean; qaCriticalPassed?: boolean; rcTag?: string },
+	): FeatureRecord | null {
+		const feat = this.getFeature(idOrRef);
+		if (!feat) return null;
+		const now = new Date().toISOString();
+		this.ctx.storage.sql.exec(
+			`UPDATE features SET
+			   ci_green = COALESCE(?, ci_green),
+			   qa_critical_passed = COALESCE(?, qa_critical_passed),
+			   rc_tag = COALESCE(?, rc_tag),
+			   updated_at = ?
+			 WHERE id = ?`,
+			updates.ciGreen === undefined ? null : updates.ciGreen ? 1 : 0,
+			updates.qaCriticalPassed === undefined ? null : updates.qaCriticalPassed ? 1 : 0,
+			updates.rcTag ?? null,
+			now,
+			feat.id,
+		);
+		return this.getFeature(feat.id);
+	}
+
+	createDecisionCard(input: {
+		id?: string;
+		kind: DecisionCardRecord["kind"];
+		featureRef: string;
+		title: string;
+		context: string;
+		authorAgent: string;
+		options: DecisionCardOption[];
+		previewMeta?: string;
+	}): DecisionCardRecord {
+		const id = input.id ?? `card_${crypto.randomUUID().slice(0, 10)}`;
+		const now = new Date().toISOString();
+		this.ctx.storage.sql.exec(
+			`INSERT INTO cards (id, feature_ref, kind, title, context, author_agent, status, options_json, preview_meta, created_at)
+			 VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
+			id,
+			input.featureRef,
+			input.kind,
+			input.title,
+			input.context,
+			input.authorAgent,
+			JSON.stringify(input.options),
+			input.previewMeta ?? null,
+			now,
+		);
+		const created = this.getCard(id);
+		if (!created) throw new Error(`Card ${id} missing after insert`);
+		return created;
+	}
+
+	getCard(cardId: string): DecisionCardRecord | null {
+		const r = this.ctx.storage.sql
+			.exec<{
+				id: string;
+				feature_ref: string;
+				kind: DecisionCardRecord["kind"];
+				title: string;
+				context: string;
+				author_agent: string;
+				status: DecisionCardRecord["status"];
+				options_json: string;
+				preview_meta: string | null;
+				answer_decision: "approve" | "reject" | "custom" | null;
+				answer_option_id: string | null;
+				answer_note: string | null;
+				answered_by: string | null;
+				answered_at: string | null;
+				created_at: string;
+			}>("SELECT * FROM cards WHERE id = ?", cardId)
+			.toArray()[0];
+		if (!r) return null;
+		return {
+			id: r.id,
+			kind: r.kind,
+			featureRef: r.feature_ref,
+			title: r.title,
+			context: r.context,
+			authorAgent: r.author_agent,
+			createdAt: r.created_at,
+			status: r.status,
+			options: JSON.parse(r.options_json) as DecisionCardOption[],
+			previewMeta: r.preview_meta ?? undefined,
+			answerDecision: r.answer_decision ?? undefined,
+			answerOptionId: r.answer_option_id ?? undefined,
+			answerNote: r.answer_note ?? undefined,
+			answeredBy: r.answered_by ?? undefined,
+			answeredAt: r.answered_at ?? undefined,
+		};
+	}
+
+	listCards(status?: "pending" | "approved" | "rejected"): DecisionCardRecord[] {
+		const rows = status
+			? this.ctx.storage.sql
+					.exec<{ id: string }>(
+						"SELECT id FROM cards WHERE status = ? ORDER BY created_at DESC",
+						status,
+					)
+					.toArray()
+			: this.ctx.storage.sql
+					.exec<{ id: string }>("SELECT id FROM cards ORDER BY created_at DESC")
+					.toArray();
+		return rows.map((r) => this.getCard(r.id)).filter((c): c is DecisionCardRecord => c !== null);
+	}
+
+	/**
+	 * Human-only method invoked exclusively by `POST /api/v1/cards/:id/answer`
+	 * (behind Cloudflare Access auth). Never exposed to MCP (FR-091).
+	 */
+	answerDecisionCard(
+		cardId: string,
+		input: {
+			decision: "approve" | "reject" | "custom";
+			optionId?: string;
+			note?: string;
+			answeredBy: string;
+		},
+	): { ok: boolean; card?: DecisionCardRecord; error?: string } {
+		const card = this.getCard(cardId);
+		if (!card) {
+			return { ok: false, error: `Card ${cardId} not found` };
+		}
+		if (card.status !== "pending") {
+			return { ok: false, error: `Card ${cardId} is already ${card.status}` };
+		}
+		const newStatus = input.decision === "reject" ? "rejected" : "approved";
+		const now = new Date().toISOString();
+		this.ctx.storage.sql.exec(
+			`UPDATE cards
+			 SET status = ?, answer_decision = ?, answer_option_id = ?, answer_note = ?, answered_by = ?, answered_at = ?
+			 WHERE id = ?`,
+			newStatus,
+			input.decision,
+			input.optionId ?? null,
+			input.note ?? null,
+			input.answeredBy,
+			now,
+			cardId,
+		);
+		const updatedCard = this.getCard(cardId);
+		if (!updatedCard) return { ok: false, error: `Card ${cardId} missing after update` };
+		return { ok: true, card: updatedCard };
+	}
+
+	upsertHoldoutScenario(input: {
+		id: string;
+		domain: string;
+		title: string;
+		priority: RcPriority;
+		gate: RcGateKind;
+		mode: "static" | "animated-sequence" | "measurement" | "human-only";
+		watchPaths: string[];
+		platforms: RunnerOs[];
+		holdout?: boolean;
+		spec?: Record<string, unknown>;
+	}): void {
+		const now = new Date().toISOString();
+		this.ctx.storage.sql.exec(
+			`INSERT INTO holdout_scenarios (id, domain, title, priority, gate, mode, watch_paths_json, platforms_json, holdout, spec_json, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(id) DO UPDATE SET
+			   domain = excluded.domain,
+			   title = excluded.title,
+			   priority = excluded.priority,
+			   gate = excluded.gate,
+			   mode = excluded.mode,
+			   watch_paths_json = excluded.watch_paths_json,
+			   platforms_json = excluded.platforms_json,
+			   holdout = excluded.holdout,
+			   spec_json = excluded.spec_json,
+			   updated_at = excluded.updated_at`,
+			input.id,
+			input.domain,
+			input.title,
+			input.priority,
+			input.gate,
+			input.mode,
+			JSON.stringify(input.watchPaths),
+			JSON.stringify(input.platforms),
+			input.holdout === false ? 0 : 1,
+			JSON.stringify(input.spec ?? {}),
+			now,
+		);
+	}
+
+	listHoldoutScenarios(includeSpec = false, role?: McpRole): HoldoutScenarioRecord[] {
+		const rows = this.ctx.storage.sql
+			.exec<{
+				id: string;
+				domain: string;
+				title: string;
+				priority: RcPriority;
+				gate: RcGateKind;
+				mode: HoldoutScenarioRecord["mode"];
+				watch_paths_json: string;
+				platforms_json: string;
+				holdout: number;
+				spec_json: string;
+			}>("SELECT * FROM holdout_scenarios ORDER BY priority ASC, id ASC")
+			.toArray();
+
+		const all = rows.map((r) => ({
+			id: r.id,
+			domain: r.domain,
+			title: r.title,
+			priority: r.priority,
+			gate: r.gate,
+			mode: r.mode,
+			watchPaths: JSON.parse(r.watch_paths_json) as string[],
+			platforms: JSON.parse(r.platforms_json) as RunnerOs[],
+			holdout: r.holdout === 1,
+			...(includeSpec ? { spec: JSON.parse(r.spec_json) as Record<string, unknown> } : {}),
+		}));
+
+		if (!role) return all;
+		const visibleIds = new Set(filterCatalogForRole(role, all).map((e) => e.id));
+		return all.filter((s) => visibleIds.has(s.id));
+	}
+
+	submitEvidenceBundle(
+		input: Omit<EvidenceBundleRecord, "createdAt" | "sha256Verified">,
+	): EvidenceBundleRecord {
+		const now = new Date().toISOString();
+		const shaVerified =
+			!input.expectedSha256 ||
+			input.binarySha256.toLowerCase() === input.expectedSha256.toLowerCase();
+
+		this.ctx.storage.sql.exec(
+			`INSERT INTO evidence_bundles (
+				id, project_id, scenario_id, title, feature_ref, release_tag, platform, runner_name,
+				engine, binary_sha256, expected_sha256, sha256_verified, passed, duration_sec,
+				artifacts_json, mechanical_checks_json, critical_review_json, created_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(id) DO UPDATE SET
+			  passed = excluded.passed,
+			  sha256_verified = excluded.sha256_verified,
+			  artifacts_json = excluded.artifacts_json,
+			  mechanical_checks_json = excluded.mechanical_checks_json,
+			  critical_review_json = excluded.critical_review_json`,
+			input.id,
+			input.projectId,
+			input.scenarioId,
+			input.title,
+			input.featureRef,
+			input.releaseTag,
+			input.platform,
+			input.runnerName,
+			input.engine,
+			input.binarySha256,
+			input.expectedSha256,
+			shaVerified ? 1 : 0,
+			input.passed ? 1 : 0,
+			input.durationSec,
+			JSON.stringify(input.artifacts),
+			JSON.stringify(input.mechanicalChecks),
+			input.criticalReview ? JSON.stringify(input.criticalReview) : null,
+			now,
+		);
+
+		const bundle = this.getEvidenceBundle(input.id);
+		if (!bundle) throw new Error(`Evidence bundle ${input.id} missing after submit`);
+		return bundle;
+	}
+
+	getEvidenceBundle(bundleId: string, role?: McpRole): EvidenceBundleRecord | null {
+		const r = this.ctx.storage.sql
+			.exec<{
+				id: string;
+				project_id: string;
+				scenario_id: string;
+				title: string;
+				feature_ref: string;
+				release_tag: string;
+				platform: RunnerOs;
+				runner_name: string;
+				engine: EvidenceBundleRecord["engine"];
+				binary_sha256: string;
+				expected_sha256: string;
+				sha256_verified: number;
+				passed: number;
+				duration_sec: number;
+				artifacts_json: string;
+				mechanical_checks_json: string;
+				critical_review_json: string | null;
+				created_at: string;
+			}>("SELECT * FROM evidence_bundles WHERE id = ?", bundleId)
+			.toArray()[0];
+		if (!r) return null;
+
+		const bundle: EvidenceBundleRecord = {
+			id: r.id,
+			projectId: r.project_id,
+			scenarioId: r.scenario_id,
+			title: r.title,
+			featureRef: r.feature_ref,
+			releaseTag: r.release_tag,
+			platform: r.platform,
+			runnerName: r.runner_name,
+			engine: r.engine,
+			binarySha256: r.binary_sha256,
+			expectedSha256: r.expected_sha256,
+			sha256Verified: r.sha256_verified === 1,
+			passed: r.passed === 1,
+			durationSec: r.duration_sec,
+			artifacts: JSON.parse(r.artifacts_json) as EvidenceBundleRecord["artifacts"],
+			mechanicalChecks: JSON.parse(r.mechanical_checks_json) as Record<string, unknown>,
+			criticalReview: r.critical_review_json
+				? (JSON.parse(r.critical_review_json) as EvidenceBundleRecord["criticalReview"])
+				: undefined,
+			createdAt: r.created_at,
+		};
+
+		if (!role) return bundle;
+		const holdoutIds = new Set(
+			this.listHoldoutScenarios(false)
+				.filter((s) => s.holdout)
+				.map((s) => s.id),
+		);
+		return redactEvidenceForRole(role, bundle, holdoutIds);
+	}
+
+	listEvidenceBundles(releaseTag?: string): EvidenceBundleRecord[] {
+		const rows = releaseTag
+			? this.ctx.storage.sql
+					.exec<{ id: string }>(
+						"SELECT id FROM evidence_bundles WHERE release_tag = ? ORDER BY created_at DESC",
+						releaseTag,
+					)
+					.toArray()
+			: this.ctx.storage.sql
+					.exec<{ id: string }>("SELECT id FROM evidence_bundles ORDER BY created_at DESC")
+					.toArray();
+		return rows
+			.map((r) => this.getEvidenceBundle(r.id))
+			.filter((b): b is EvidenceBundleRecord => b !== null);
+	}
+
+	/**
+	 * Human-only method invoked exclusively by `POST /api/v1/projects/:id/releases/:tag/waivers`
+	 * (FR-091). Never exposed to MCP.
+	 */
+	grantWaiver(input: {
+		id?: string;
+		releaseTag: string;
+		scenarioId: string;
+		platform: RunnerOs;
+		reason: string;
+		grantedBy: string;
+		expiresAt?: string;
+	}): {
+		ok: boolean;
+		waiver?: {
+			id: string;
+			scenarioId: string;
+			platform: RunnerOs;
+			reason: string;
+			grantedBy: string;
+			grantedAt: string;
+			expiresAt?: string;
+		};
+		error?: string;
+	} {
+		const scenario = this.ctx.storage.sql
+			.exec<{ priority: RcPriority; gate: RcGateKind }>(
+				"SELECT priority, gate FROM holdout_scenarios WHERE id = ? LIMIT 1",
+				input.scenarioId,
+			)
+			.toArray()[0];
+		if (
+			scenario &&
+			(scenario.priority === "P0" ||
+				scenario.gate === "smoke-core" ||
+				scenario.gate === "release-blocker")
+		) {
+			return {
+				ok: false,
+				error: `Scenario ${input.scenarioId} (${scenario.priority}/${scenario.gate}) cannot be waived`,
+			};
+		}
+
+		const id = input.id ?? `wvr_${crypto.randomUUID().slice(0, 8)}`;
+		const now = new Date().toISOString();
+		this.ctx.storage.sql.exec(
+			`INSERT INTO waivers (id, release_tag, scenario_id, platform, reason, granted_by, granted_at, expires_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			id,
+			input.releaseTag,
+			input.scenarioId,
+			input.platform,
+			input.reason,
+			input.grantedBy,
+			now,
+			input.expiresAt ?? null,
+		);
+		const existingRc = this.ctx.storage.sql
+			.exec<{ tag: string }>("SELECT tag FROM rc_campaigns WHERE tag = ?", input.releaseTag)
+			.toArray()[0];
+		if (existingRc) {
+			this.evaluateRcCampaign(input.releaseTag);
+		}
+		return {
+			ok: true,
+			waiver: {
+				id,
+				scenarioId: input.scenarioId,
+				platform: input.platform,
+				reason: input.reason,
+				grantedBy: input.grantedBy,
+				grantedAt: now,
+				expiresAt: input.expiresAt,
+			},
+		};
+	}
+
+	startRcCampaign(input: {
+		projectId: string;
+		tag: string;
+		commitSha: string;
+		expectedSha256: Partial<Record<RunnerOs, string>>;
+		changedFiles?: string[];
+		prevTag?: string;
+		githubIssueNumber?: number;
+		githubIssueUrl?: string;
+	}): RcCampaignRecord {
+		const now = new Date().toISOString();
+		this.ctx.storage.sql.exec(
+			`INSERT INTO rc_campaigns (tag, project_id, commit_sha, verdict, github_issue_number, github_issue_url, expected_sha256_json, changed_files_json, prev_tag, created_at, updated_at)
+			 VALUES (?, ?, ?, 'NEEDS_OWNER_DECISION', ?, ?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(tag) DO UPDATE SET
+			   commit_sha = excluded.commit_sha,
+			   expected_sha256_json = excluded.expected_sha256_json,
+			   changed_files_json = excluded.changed_files_json,
+			   prev_tag = COALESCE(excluded.prev_tag, rc_campaigns.prev_tag),
+			   github_issue_number = CASE WHEN excluded.github_issue_number > 0 THEN excluded.github_issue_number ELSE rc_campaigns.github_issue_number END,
+			   github_issue_url = CASE WHEN excluded.github_issue_url != '' THEN excluded.github_issue_url ELSE rc_campaigns.github_issue_url END,
+			   updated_at = excluded.updated_at`,
+			input.tag,
+			input.projectId,
+			input.commitSha,
+			input.githubIssueNumber ?? 0,
+			input.githubIssueUrl ?? "",
+			JSON.stringify(input.expectedSha256),
+			JSON.stringify(input.changedFiles ?? []),
+			input.prevTag ?? null,
+			now,
+			now,
+		);
+		const evaluated = this.evaluateRcCampaign(input.tag);
+		if (!evaluated) throw new Error(`RC campaign ${input.tag} missing after start`);
+		return evaluated;
+	}
+
+	evaluateRcCampaign(tag: string): RcCampaignRecord | null {
+		const campaign = this.ctx.storage.sql
+			.exec<{
+				tag: string;
+				project_id: string;
+				commit_sha: string;
+				github_issue_number: number;
+				github_issue_url: string;
+				expected_sha256_json: string;
+				changed_files_json: string;
+				prev_tag: string | null;
+				created_at: string;
+			}>("SELECT * FROM rc_campaigns WHERE tag = ?", tag)
+			.toArray()[0];
+		if (!campaign) return null;
+
+		const scenarios = this.listHoldoutScenarios(false);
+		const bundles = this.listEvidenceBundles(tag);
+		const expectedSha256 = JSON.parse(campaign.expected_sha256_json) as Partial<
+			Record<RunnerOs, string>
+		>;
+		const changedFiles = JSON.parse(campaign.changed_files_json) as string[];
+
+		const previousResults: Array<{
+			scenarioId: string;
+			platform: RunnerOs;
+			status: RcCellStatus;
+			binarySha256?: string;
+			bundleId?: string;
+		}> = [];
+		if (campaign.prev_tag) {
+			const prevRow = this.ctx.storage.sql
+				.exec<{ matrix_json: string }>(
+					"SELECT matrix_json FROM rc_campaigns WHERE tag = ?",
+					campaign.prev_tag,
+				)
+				.toArray()[0];
+			if (prevRow) {
+				const prevMatrix = JSON.parse(prevRow.matrix_json) as RcScenarioRow[];
+				for (const row of prevMatrix) {
+					for (const os of ["macos", "windows", "linux"] as const) {
+						const cell = row.cells[os];
+						if (cell) {
+							previousResults.push({
+								scenarioId: row.id,
+								platform: os,
+								status: cell.status,
+								...(cell.binarySha256 && /^[a-f0-9]{64}$/i.test(cell.binarySha256)
+									? { binarySha256: cell.binarySha256.toLowerCase() }
+									: {}),
+								...(cell.evidenceBundleId ? { bundleId: cell.evidenceBundleId } : {}),
+							});
+						}
+					}
+				}
+			}
+		}
+
+		const waivers = this.ctx.storage.sql
+			.exec<{
+				id: string;
+				scenario_id: string;
+				platform: RunnerOs;
+				reason: string;
+				granted_by: string;
+				granted_at: string;
+				expires_at: string | null;
+			}>("SELECT * FROM waivers WHERE release_tag = ?", tag)
+			.toArray();
+
+		const evaluated = evaluateRcGate({
+			projectId: campaign.project_id,
+			releaseTag: campaign.tag,
+			previousReleaseTag: campaign.prev_tag ?? undefined,
+			catalog: scenarios.map((s) => ({
+				id: s.id,
+				title: s.title,
+				domain: s.domain,
+				priority: s.priority,
+				gate: s.gate,
+				mode: s.mode,
+				watchPaths: s.watchPaths,
+				platforms: s.platforms,
+				holdout: s.holdout,
+			})),
+			expectedSha256ByPlatform: {
+				...(expectedSha256.macos ? { macos: expectedSha256.macos.toLowerCase() } : {}),
+				...(expectedSha256.windows ? { windows: expectedSha256.windows.toLowerCase() } : {}),
+				...(expectedSha256.linux ? { linux: expectedSha256.linux.toLowerCase() } : {}),
+			},
+			currentResults: bundles.map((b) => ({
+				scenarioId: b.scenarioId,
+				platform: b.platform,
+				status: b.passed ? ("PASS" as const) : ("FAIL" as const),
+				binarySha256: b.binarySha256.toLowerCase(),
+				bundleId: b.id,
+				reason: b.criticalReview
+					? `Score ${b.criticalReview.satisfactionScore}/100`
+					: b.passed
+						? "Passed"
+						: "Failed",
+				executedAt: b.createdAt,
+			})),
+			previousResults,
+			changedFiles,
+			waivers: waivers.map((w) => ({
+				id: w.id,
+				projectId: campaign.project_id,
+				releaseTag: tag,
+				scenarioId: w.scenario_id,
+				platform: w.platform,
+				reason: w.reason,
+				approvedBy: { kind: "human" as const, id: w.granted_by, via: "web" as const },
+				signature: `sig_${w.id}`,
+				approvedAt: w.granted_at,
+				...(w.expires_at ? { expiresAt: w.expires_at } : {}),
+			})),
+		});
+
+		const rows: RcScenarioRow[] = ProtocolMatrixCellAdapter(
+			scenarios,
+			evaluated.matrix,
+			waivers,
+			bundles,
+			expectedSha256,
+		);
+
+		const counts = {
+			p0Passed: evaluated.byPriority.P0.passed,
+			p0Total: evaluated.byPriority.P0.total,
+			carriedOver: evaluated.summary.carriedOver,
+			stale: evaluated.summary.stale,
+			waived: evaluated.summary.waived,
+			failed: evaluated.summary.failed,
+		};
+
+		const now = new Date().toISOString();
+		this.ctx.storage.sql.exec(
+			`UPDATE rc_campaigns
+			 SET verdict = ?, blocking_reasons_json = ?, counts_json = ?, matrix_json = ?, updated_at = ?
+			 WHERE tag = ?`,
+			evaluated.verdict,
+			JSON.stringify(evaluated.blockingReasons),
+			JSON.stringify(counts),
+			JSON.stringify(rows),
+			now,
+			tag,
+		);
+
+		return {
+			tag: campaign.tag,
+			project: campaign.project_id,
+			commitSha: campaign.commit_sha,
+			verdict: evaluated.verdict,
+			blockingReasons: evaluated.blockingReasons,
+			githubIssueNumber: campaign.github_issue_number,
+			githubIssueUrl: campaign.github_issue_url,
+			createdAt: campaign.created_at,
+			expectedSha256,
+			counts,
+			scenarios: rows,
+		};
+	}
+
+	getRcCampaign(tag: string): RcCampaignRecord | null {
+		const r = this.ctx.storage.sql
+			.exec<{
+				tag: string;
+				project_id: string;
+				commit_sha: string;
+				verdict: RcVerdict;
+				blocking_reasons_json: string;
+				github_issue_number: number;
+				github_issue_url: string;
+				expected_sha256_json: string;
+				counts_json: string;
+				matrix_json: string;
+				created_at: string;
+			}>("SELECT * FROM rc_campaigns WHERE tag = ?", tag)
+			.toArray()[0];
+		if (!r) return null;
+		return {
+			tag: r.tag,
+			project: r.project_id,
+			commitSha: r.commit_sha,
+			verdict: r.verdict,
+			blockingReasons: JSON.parse(r.blocking_reasons_json) as string[],
+			githubIssueNumber: r.github_issue_number,
+			githubIssueUrl: r.github_issue_url,
+			createdAt: r.created_at,
+			expectedSha256: JSON.parse(r.expected_sha256_json) as Partial<Record<RunnerOs, string>>,
+			counts: JSON.parse(r.counts_json) as RcCampaignRecord["counts"],
+			scenarios: JSON.parse(r.matrix_json) as RcScenarioRow[],
+		};
+	}
+
+	listRcCampaigns(): RcCampaignRecord[] {
+		const rows = this.ctx.storage.sql
+			.exec<{ tag: string }>("SELECT tag FROM rc_campaigns ORDER BY created_at DESC")
+			.toArray();
+		return rows
+			.map((r) => this.getRcCampaign(r.tag))
+			.filter((c): c is RcCampaignRecord => c !== null);
+	}
+}
