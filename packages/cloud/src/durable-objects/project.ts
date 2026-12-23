@@ -1497,23 +1497,23 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 			now,
 		);
 
-		// Keep Human Decision Inbox clean: prune pending external cards for PRs/issues that are no longer open
-		const openExternalCardIds = new Set<string>();
+		// Keep Human Decision Inbox clean: prune pending external cards (including imported
+		// local Rusuban cards whose IDs start with `${repo}#`) for PRs/issues that are no longer open.
+		const openRefs = new Set<string>();
 		for (const pr of input.snapshot.prs) {
-			const k = externalItemKey(pr.repo, pr.n);
-			openExternalCardIds.add(`card_ext_${k.replace(/[^a-zA-Z0-9_-]/g, "_")}`);
+			openRefs.add(`#${pr.n}`);
 		}
 		for (const issue of input.snapshot.issues) {
-			const k = externalItemKey(issue.repo, issue.n);
-			openExternalCardIds.add(`card_ext_${k.replace(/[^a-zA-Z0-9_-]/g, "_")}`);
+			openRefs.add(`#${issue.n}`);
 		}
 		const existingPendingExtCards = this.ctx.storage.sql
-			.exec<{ id: string }>(
-				"SELECT id FROM cards WHERE status = 'pending' AND id LIKE 'card_ext_%'",
+			.exec<{ id: string; feature_ref: string }>(
+				"SELECT id, feature_ref FROM cards WHERE status = 'pending' AND (id LIKE 'card_ext_%' OR id LIKE ?)",
+				`${input.repo}#%`,
 			)
 			.toArray();
 		for (const row of existingPendingExtCards) {
-			if (!openExternalCardIds.has(row.id)) {
+			if (!openRefs.has(row.feature_ref)) {
 				this.ctx.storage.sql.exec("DELETE FROM cards WHERE id = ?", row.id);
 			}
 		}
