@@ -7,7 +7,33 @@ import {
 	type RcVerdictKind,
 } from "./common.js";
 
+export const WORKFLOW_MODES = ["release-train", "continuous"] as const;
+export const WorkflowModeSchema = z.enum(WORKFLOW_MODES);
+export type WorkflowMode = z.infer<typeof WorkflowModeSchema>;
+
 export const WORKFLOW_PHASES = [
+	"discovery",
+	"mockup",
+	"spec",
+	"dev",
+	"ci",
+	"qa_critical",
+	"merged",
+	"rc",
+	"delivered",
+] as const;
+
+export const RELEASE_TRAIN_PHASES = [
+	"discovery",
+	"mockup",
+	"spec",
+	"dev",
+	"ci",
+	"qa_critical",
+	"merged",
+] as const;
+
+export const CONTINUOUS_PHASES = [
 	"discovery",
 	"mockup",
 	"spec",
@@ -17,6 +43,10 @@ export const WORKFLOW_PHASES = [
 	"rc",
 	"delivered",
 ] as const;
+
+export function getWorkflowPhasesForMode(mode: WorkflowMode): readonly WorkflowPhase[] {
+	return mode === "release-train" ? RELEASE_TRAIN_PHASES : CONTINUOUS_PHASES;
+}
 
 export const WorkflowPhaseSchema = z.enum(WORKFLOW_PHASES);
 export type WorkflowPhase = z.infer<typeof WorkflowPhaseSchema>;
@@ -217,21 +247,31 @@ export function answerDecisionCard(
 }
 
 /**
- * Validates SDLC phase progression according to feature tier:
- * - Standard progression: discovery -> mockup -> spec -> dev -> ci -> qa_critical -> rc -> delivered
- * - Tier 0 (hotfix/chore): also permits discovery -> dev (skipping mockup & spec)
+ * Validates SDLC phase progression according to feature tier and project workflowMode:
+ * - `continuous` (SaaS/web): discovery -> mockup -> spec -> dev -> ci -> qa_critical -> rc -> delivered
+ * - `release-train` (desktop/SDK/binary): discovery -> mockup -> spec -> dev -> ci -> qa_critical -> merged
+ *   (then RC & Promotion pillar batches merged intentions into a Release Candidate -> Delivered)
+ * - Tier 0 (hotfix/chore): also permits discovery -> dev (skipping mockup & spec) and ci -> merged/rc
  * - Tier 1 (scoped feature): also permits discovery -> spec (skipping mockup)
  */
 export function canTransitionPhase(
 	from: WorkflowPhase,
 	to: WorkflowPhase,
 	tier: WorkflowTier,
+	mode: WorkflowMode = "continuous",
 ): { allowed: boolean; reason?: string } {
 	if (from === to) {
 		return { allowed: false, reason: `Feature is already in phase "${from}".` };
 	}
-	const fromIdx = WORKFLOW_PHASES.indexOf(from);
-	const toIdx = WORKFLOW_PHASES.indexOf(to);
+	const sequence = getWorkflowPhasesForMode(mode);
+	const fromIdx = sequence.indexOf(from);
+	const toIdx = sequence.indexOf(to);
+	if (fromIdx === -1 || toIdx === -1) {
+		return {
+			allowed: false,
+			reason: `Phase "${fromIdx === -1 ? from : to}" is not part of workflow mode "${mode}".`,
+		};
+	}
 	if (toIdx < fromIdx) {
 		return {
 			allowed: false,
@@ -242,6 +282,9 @@ export function canTransitionPhase(
 		return { allowed: true };
 	}
 	if (tier === 0 && from === "discovery" && to === "dev") {
+		return { allowed: true };
+	}
+	if (tier === 0 && from === "ci" && (to === "merged" || to === "rc")) {
 		return { allowed: true };
 	}
 	if (tier === 1 && from === "discovery" && to === "spec") {
@@ -256,12 +299,13 @@ export function canTransitionPhase(
 export function evaluateFeatureGate(
 	feature: Feature,
 	toPhase: WorkflowPhase,
-	context: FeatureGateContext,
+	context: FeatureGateContext & { workflowMode?: WorkflowMode },
 ): GateEvaluation {
 	const evaluatedAt = context.now ?? new Date().toISOString();
 	const checks: GateCheckResult[] = [];
+	const mode = context.workflowMode ?? "continuous";
 
-	const transition = canTransitionPhase(feature.phase, toPhase, feature.tier);
+	const transition = canTransitionPhase(feature.phase, toPhase, feature.tier, mode);
 	checks.push({
 		id: "phase_transition",
 		label: "SDLC phase transition order",
@@ -357,7 +401,7 @@ export function evaluateFeatureGate(
 		});
 	}
 
-	if (toPhase === "rc") {
+	if (toPhase === "rc" || toPhase === "merged") {
 		const refractOk = context.refractPassed === true;
 		const e2eOk = context.e2eCriticalPassed === true;
 		checks.push({

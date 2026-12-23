@@ -1,9 +1,10 @@
-import { useState } from "react";
+import { type CSSProperties, useState } from "react";
 import type { AnswerCardPayload } from "../api/client";
-import { SDLC_PHASES } from "../data/demoFixtures";
-import type { DecisionCard, FeaturePipelineItem, Tier } from "../types/factory";
+import { getPhasesForMode } from "../data/demoFixtures";
+import type { DecisionCard, FeaturePipelineItem, Tier, WorkflowMode } from "../types/factory";
 
 interface WorkflowViewProps {
+	workflowMode?: WorkflowMode;
 	features: FeaturePipelineItem[];
 	cards: DecisionCard[];
 	selectedIntentRef?: string;
@@ -12,6 +13,7 @@ interface WorkflowViewProps {
 	onJumpToIntentEvidence: (intentRef: string) => void;
 	onJumpToIntentRc: (rcTag?: string) => void;
 	onAnswerCard: (cardId: string, payload: AnswerCardPayload) => Promise<void>;
+	onMergePr?: (prNumber: number, headSha?: string) => Promise<void>;
 }
 
 const CARD_KIND_LABEL: Record<DecisionCard["kind"], string> = {
@@ -22,7 +24,10 @@ const CARD_KIND_LABEL: Record<DecisionCard["kind"], string> = {
 	spec: "Spec",
 };
 
+type OriginFilter = "all" | "pr" | "issue" | "manual";
+
 export function WorkflowView({
+	workflowMode,
 	features,
 	cards,
 	selectedIntentRef,
@@ -31,21 +36,37 @@ export function WorkflowView({
 	onJumpToIntentEvidence,
 	onJumpToIntentRc,
 	onAnswerCard,
+	onMergePr,
 }: WorkflowViewProps) {
 	const [tierFilter, setTierFilter] = useState<Tier | "all">("all");
+	const [originFilter, setOriginFilter] = useState<OriginFilter>("all");
 	const [selectedGateKey, setSelectedGateKey] = useState<string | null>(null);
 	const [inboxTab, setInboxTab] = useState<"pending" | "answered">("pending");
 	const [inboxScope, setInboxScope] = useState<"intent" | "project">("intent");
 	const [notes, setNotes] = useState<Record<string, string>>({});
 	const [submittingId, setSubmittingId] = useState<string | null>(null);
+	const [mergingPr, setMergingPr] = useState<number | null>(null);
+
+	const phases = getPhasesForMode(workflowMode);
+	const railStyle = { "--phase-count": String(phases.length) } as CSSProperties;
 
 	const selectedIntent = selectedIntentRef
 		? features.find((f) => f.ref === selectedIntentRef)
 		: undefined;
 
 	const baseFeatures = selectedIntent ? [selectedIntent] : features;
-	const visibleFeatures =
-		tierFilter === "all" ? baseFeatures : baseFeatures.filter((f) => f.tier === tierFilter);
+	const hasExternalOrigins = features.some(
+		(f) => f.origin?.kind === "pr" || f.origin?.kind === "issue",
+	);
+
+	const visibleFeatures = baseFeatures.filter((f) => {
+		if (tierFilter !== "all" && f.tier !== tierFilter) return false;
+		if (originFilter !== "all") {
+			const kind = f.origin?.kind ?? "manual";
+			if (kind !== originFilter) return false;
+		}
+		return true;
+	});
 
 	const scopedCards =
 		selectedIntent && inboxScope === "intent"
@@ -55,7 +76,7 @@ export function WorkflowView({
 	const answeredCards = scopedCards.filter((c) => c.status !== "pending");
 	const displayedCards = inboxTab === "pending" ? pendingCards : answeredCards;
 
-	const phaseCounts = SDLC_PHASES.map((phase) => ({
+	const phaseCounts = phases.map((phase) => ({
 		...phase,
 		count: visibleFeatures.filter((f) => f.phase === phase.id).length,
 	}));
@@ -77,6 +98,16 @@ export function WorkflowView({
 		}
 	}
 
+	async function handleMerge(prNumber: number, headSha?: string) {
+		if (!onMergePr) return;
+		setMergingPr(prNumber);
+		try {
+			await onMergePr(prNumber, headSha);
+		} finally {
+			setMergingPr(null);
+		}
+	}
+
 	return (
 		<div className="workflow-layout">
 			<section aria-label="Pipeline SDLC des fonctionnalités">
@@ -89,6 +120,16 @@ export function WorkflowView({
 							</strong>
 						</div>
 						<div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+							{selectedIntent.origin?.url && (
+								<a
+									className="btn btn-sm"
+									href={selectedIntent.origin.url}
+									target="_blank"
+									rel="noopener noreferrer"
+								>
+									Ouvrir sur GitHub ↗
+								</a>
+							)}
 							<button
 								type="button"
 								className="btn btn-sm"
@@ -115,34 +156,64 @@ export function WorkflowView({
 				)}
 
 				<div className="pipeline-header">
-					<fieldset className="chip-row fieldset-reset" aria-label="Filtrer par Tier">
-						<button
-							type="button"
-							className="chip"
-							aria-pressed={tierFilter === "all"}
-							onClick={() => setTierFilter("all")}
-						>
-							Tous ({baseFeatures.length})
-						</button>
-						{([0, 1, 2] as Tier[]).map((tier) => (
+					<div style={{ display: "flex", flexWrap: "wrap", gap: 10, alignItems: "center" }}>
+						<fieldset className="chip-row fieldset-reset" aria-label="Filtrer par Tier">
 							<button
-								key={tier}
 								type="button"
 								className="chip"
-								aria-pressed={tierFilter === tier}
-								onClick={() => setTierFilter(tier)}
+								aria-pressed={tierFilter === "all"}
+								onClick={() => setTierFilter("all")}
 							>
-								Tier {tier} ({baseFeatures.filter((f) => f.tier === tier).length})
+								Tous ({baseFeatures.length})
 							</button>
-						))}
-					</fieldset>
+							{([0, 1, 2] as Tier[]).map((tier) => (
+								<button
+									key={tier}
+									type="button"
+									className="chip"
+									aria-pressed={tierFilter === tier}
+									onClick={() => setTierFilter(tier)}
+								>
+									Tier {tier} ({baseFeatures.filter((f) => f.tier === tier).length})
+								</button>
+							))}
+						</fieldset>
 
-					<button type="button" className="btn btn-primary btn-sm" onClick={onOpenNewIntent}>
-						+ Nouvelle intention
-					</button>
+						{hasExternalOrigins && (
+							<fieldset className="chip-row fieldset-reset" aria-label="Filtrer par origine">
+								{(
+									[
+										["all", "Origines"],
+										["pr", "PRs"],
+										["issue", "Issues"],
+										["manual", "Manuelles"],
+									] as Array<[OriginFilter, string]>
+								).map(([kind, label]) => (
+									<button
+										key={kind}
+										type="button"
+										className="chip"
+										aria-pressed={originFilter === kind}
+										onClick={() => setOriginFilter(kind)}
+									>
+										{label}
+									</button>
+								))}
+							</fieldset>
+						)}
+					</div>
+
+					<div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+						<span className="tag mono" title="Mode de workflow du projet">
+							{workflowMode === "release-train" ? "Release Train" : "Continu"}
+						</span>
+						<button type="button" className="btn btn-primary btn-sm" onClick={onOpenNewIntent}>
+							+ Nouvelle intention
+						</button>
+					</div>
 				</div>
 
-				<section className="phase-rail" aria-label="Phases SDLC">
+				<section className="phase-rail" style={railStyle} aria-label="Phases SDLC">
 					{phaseCounts.map((phase) => (
 						<div key={phase.id} className="phase-step">
 							<b>{phase.label}</b>
@@ -153,10 +224,10 @@ export function WorkflowView({
 
 				{visibleFeatures.length === 0 ? (
 					<div className="empty-state">
-						<strong>Aucune intention enregistrée dans ce projet</strong>
+						<strong>Aucune intention dans cette vue</strong>
 						<p>
-							Déclarez une intention (Tier 0, 1 ou 2) ici ou depuis votre agent via l&apos;outil MCP{" "}
-							<code className="mono">feature_create</code> pour suivre ses gates et ses preuves.
+							Déclarez une intention ici, via MCP (<code className="mono">feature_create</code>), ou
+							synchronisez vos Issues &amp; PRs GitHub depuis <strong>Plugins &amp; Règles</strong>.
 						</p>
 						<button type="button" className="btn btn-primary" onClick={onOpenNewIntent}>
 							+ Créer la première intention
@@ -165,9 +236,13 @@ export function WorkflowView({
 				) : (
 					<div className="feature-list">
 						{visibleFeatures.map((feature) => {
-							const currentPhaseIdx = SDLC_PHASES.findIndex((p) => p.id === feature.phase);
+							const currentPhaseIdx = Math.max(
+								0,
+								phases.findIndex((p) => p.id === feature.phase),
+							);
 							const isSelected = selectedIntentRef === feature.ref;
 							const gates = feature.gates ?? [];
+							const origin = feature.origin;
 							return (
 								<article
 									key={feature.id}
@@ -175,9 +250,14 @@ export function WorkflowView({
 								>
 									<div className="feature-top">
 										<span className="tag vermilion mono">{feature.ref}</span>
+										{origin?.kind === "pr" && <span className="tag blue">GitHub PR</span>}
+										{origin?.kind === "issue" && <span className="tag">GitHub Issue</span>}
+										{origin?.isExternalContributor && (
+											<span className="tag amber">Fork externe</span>
+										)}
 										<span className="tag blue mono">Tier {feature.tier}</span>
-										<span className="tag">
-											{SDLC_PHASES[currentPhaseIdx]?.label ?? feature.phase}
+										<span className={`tag ${feature.phase === "merged" ? "green" : ""}`}>
+											{phases[currentPhaseIdx]?.label ?? feature.phase}
 										</span>
 										{feature.rcTag && <span className="tag mono">{feature.rcTag}</span>}
 										<span
@@ -198,21 +278,47 @@ export function WorkflowView({
 										}}
 									>
 										<h3 className="feature-title">{feature.title}</h3>
-										{!isSelected && (
-											<button
-												type="button"
-												className="btn btn-sm"
-												onClick={() => onSelectIntent(feature.ref)}
-											>
-												Ouvrir →
-											</button>
-										)}
+										<div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+											{origin?.url && (
+												<a
+													className="btn btn-sm"
+													href={origin.url}
+													target="_blank"
+													rel="noopener noreferrer"
+												>
+													GitHub ↗
+												</a>
+											)}
+											{origin?.kind === "pr" &&
+												origin.number &&
+												feature.humanMergeEligible &&
+												feature.phase !== "merged" &&
+												onMergePr && (
+													<button
+														type="button"
+														className="btn btn-approve btn-sm"
+														disabled={mergingPr === origin.number}
+														onClick={() => handleMerge(origin.number ?? 0, origin.headSha)}
+													>
+														{mergingPr === origin.number ? "Merge..." : "Merger (head exact)"}
+													</button>
+												)}
+											{!isSelected && (
+												<button
+													type="button"
+													className="btn btn-sm"
+													onClick={() => onSelectIntent(feature.ref)}
+												>
+													Ouvrir →
+												</button>
+											)}
+										</div>
 									</div>
 
 									{feature.summary && <p className="feature-summary">{feature.summary}</p>}
 
-									<div className="phase-dots">
-										{SDLC_PHASES.map((phase, idx) => {
+									<div className="phase-dots" style={railStyle}>
+										{phases.map((phase, idx) => {
 											const state =
 												idx < currentPhaseIdx ? "done" : idx === currentPhaseIdx ? "current" : "";
 											return (

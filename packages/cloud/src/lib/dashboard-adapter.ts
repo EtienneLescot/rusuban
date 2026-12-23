@@ -1,3 +1,5 @@
+import type { IntentOrigin, RepoRulesBundle } from "@rusuban/protocol";
+import type { MaintainerGateResult, TriagedIntent } from "@rusuban/triage";
 import type {
 	DecisionCardRecord,
 	EvidenceBundleRecord,
@@ -5,7 +7,7 @@ import type {
 	RcCampaignRecord,
 	RcScenarioCell,
 } from "../durable-objects/project.js";
-import type { RunnerOs } from "../types/env.js";
+import type { RunnerOs, WorkflowMode } from "../types/env.js";
 
 const PLATFORM_ORDER: readonly RunnerOs[] = ["macos", "linux", "windows"];
 
@@ -14,6 +16,23 @@ export interface ProjectSummaryDto {
 	name: string;
 	repo: string;
 	defaultBranch: string;
+	workflowMode?: WorkflowMode;
+}
+
+export interface MaintainerOverviewDto {
+	workflowMode: WorkflowMode;
+	mergeSwitch: { armed: boolean; updatedBy: string; updatedAt: string };
+	githubAuthMode: "github-app" | "token" | "unconfigured";
+	githubAppSlug?: string;
+	syncedAt: string | null;
+	rules: RepoRulesBundle | null;
+	stats: {
+		openPrs: number;
+		openIssues: number;
+		merged7d: number;
+		judgmentsStored: number;
+		todoCount: number;
+	};
 }
 
 export interface GroupedPlatformEvidenceDto {
@@ -419,20 +438,128 @@ export function buildLiveDashboardOverview(input: {
 	campaigns: RcCampaignRecord[];
 	rawBundles: EvidenceBundleRecord[];
 	activeReleaseTag: string;
+	maintainer?: {
+		workflowMode: WorkflowMode;
+		mergeSwitch: { armed: boolean; updatedBy: string; updatedAt: string };
+		githubAuthMode: "github-app" | "token" | "unconfigured";
+		githubAppSlug?: string;
+		syncedAt: string | null;
+		rules: RepoRulesBundle | null;
+		stats: {
+			openPrs: number;
+			openIssues: number;
+			merged7d: number;
+			judgmentsStored: number;
+			todoCount: number;
+		};
+		reconciledIntents: TriagedIntent[];
+		mergedRecently: Array<{
+			ref: string;
+			title: string;
+			url: string;
+			author: string | null;
+			mergedAt: string;
+			repo: string;
+			number: number;
+		}>;
+	};
 }) {
 	const releases = normalizeReleasesForDashboard(input.campaigns);
 	const evidenceBundles = groupEvidenceBundlesForDashboard(input.rawBundles);
 	const e2eRuns = deriveE2eRunsForDashboard(input.rawBundles);
 	const refract = deriveRefractSummaryForDashboard(input.rawBundles, releases[0]?.commitSha ?? "");
 
+	const nowIso = new Date().toISOString();
+	const manualFeatures = input.features.map((f) => ({
+		...f,
+		gates: Array.isArray(f.gates) ? f.gates : [],
+		origin: {
+			provider: "manual" as const,
+			kind: "manual" as const,
+			externalKey: `${input.project.id}:${f.ref}`,
+			linkedExternalKeys: [] as string[],
+		} satisfies IntentOrigin,
+	}));
+	const manualRefs = new Set(manualFeatures.map((f) => f.ref));
+
+	const externalFeatures = (input.maintainer?.reconciledIntents ?? [])
+		.filter((ext) => !manualRefs.has(ext.ref))
+		.map((ext) => ({
+			id: `ext_${ext.origin.externalKey.replace(/[^a-zA-Z0-9_-]/g, "_")}`,
+			ref: ext.ref,
+			title: ext.title,
+			tier: ext.tier,
+			phase: ext.phase,
+			ownerAgent: ext.ownerAgent,
+			branch: ext.branch,
+			summary: ext.summary,
+			updatedAt: input.maintainer?.syncedAt ?? nowIso,
+			origin: ext.origin,
+			mergeEligible: ext.mergeEligible,
+			humanMergeEligible: ext.humanMergeEligible,
+			gates: ext.gates.map((g: MaintainerGateResult) => ({
+				id: `pr-gate-${g.name.toLowerCase()}`,
+				label: g.name,
+				rule: g.detail,
+				passed: g.state === "ok" || g.state === "na",
+				blockingReason: g.state === "ok" || g.state === "na" ? undefined : g.detail,
+				checkedAt: input.maintainer?.syncedAt ?? nowIso,
+			})),
+		}));
+
+	const existingRefs = new Set([
+		...manualFeatures.map((f) => f.ref),
+		...externalFeatures.map((f) => f.ref),
+	]);
+	const mergedTrainFeatures =
+		(input.maintainer?.workflowMode ?? "release-train") === "release-train"
+			? (input.maintainer?.mergedRecently ?? [])
+					.filter((m) => !existingRefs.has(m.ref))
+					.slice(0, 12)
+					.map((m) => ({
+						id: `merged_${m.repo.replace(/[^a-zA-Z0-9_-]/g, "_")}_${m.number}`,
+						ref: m.ref,
+						title: m.title,
+						tier: 0 as const,
+						phase: "merged" as const,
+						ownerAgent: m.author ? `@${m.author}` : "merged",
+						branch: input.project.defaultBranch,
+						summary: `Mergé sur ${input.project.defaultBranch} le ${m.mergedAt.slice(0, 10)} — prêt pour la prochaine coupe RC.`,
+						updatedAt: m.mergedAt || nowIso,
+						origin: {
+							provider: "github" as const,
+							kind: "pr" as const,
+							externalKey: `${m.repo}#${m.number}`,
+							repo: m.repo,
+							number: m.number,
+							url: m.url,
+							author: m.author,
+							linkedExternalKeys: [] as string[],
+						} satisfies IntentOrigin,
+						gates: [],
+					}))
+			: [];
+
+	const maintainerSummary: MaintainerOverviewDto | undefined = input.maintainer
+		? {
+				workflowMode: input.maintainer.workflowMode,
+				mergeSwitch: input.maintainer.mergeSwitch,
+				githubAuthMode: input.maintainer.githubAuthMode,
+				githubAppSlug: input.maintainer.githubAppSlug,
+				syncedAt: input.maintainer.syncedAt,
+				rules: input.maintainer.rules,
+				stats: input.maintainer.stats,
+			}
+		: undefined;
+
 	return {
 		mode: "live" as const,
-		project: input.project,
+		project: {
+			...input.project,
+			workflowMode: input.maintainer?.workflowMode ?? input.project.workflowMode ?? "release-train",
+		},
 		projects: input.projects,
-		features: input.features.map((f) => ({
-			...f,
-			gates: Array.isArray(f.gates) ? f.gates : [],
-		})),
+		features: [...manualFeatures, ...externalFeatures, ...mergedTrainFeatures],
 		cards: input.cards.map((c) => ({
 			...c,
 			options: Array.isArray(c.options) ? c.options : [],
@@ -443,6 +570,7 @@ export function buildLiveDashboardOverview(input: {
 		evidenceBundles,
 		releases,
 		activeReleaseTag: input.activeReleaseTag,
-		fetchedAt: new Date().toISOString(),
+		...(maintainerSummary ? { maintainer: maintainerSummary } : {}),
+		fetchedAt: nowIso,
 	};
 }

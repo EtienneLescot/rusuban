@@ -58,7 +58,12 @@ describe("Remote MCP Server (/mcp) & OpenAPI 3.1 Schema", () => {
 		};
 		expect(doc.openapi).toBe("3.1.0");
 		expect(doc.paths).toHaveProperty("/api/v1/dashboard/overview");
+		expect(doc.paths).toHaveProperty("/api/v1/plugins/github/status");
 		expect(doc.paths).toHaveProperty("/api/v1/projects");
+		expect(doc.paths).toHaveProperty("/api/v1/projects/{id}/sync");
+		expect(doc.paths).toHaveProperty("/api/v1/projects/{id}/merge-switch");
+		expect(doc.paths).toHaveProperty("/api/v1/projects/{id}/import-judgments");
+		expect(doc.paths).toHaveProperty("/api/v1/projects/{id}/prs/{number}/merge");
 		expect(doc.paths).toHaveProperty("/api/v1/projects/{id}/features");
 		expect(doc.paths).toHaveProperty("/api/v1/projects/{id}/rc/cut");
 		expect(doc.paths).toHaveProperty("/api/v1/cards/{id}/answer");
@@ -139,7 +144,7 @@ describe("Remote MCP Server (/mcp) & OpenAPI 3.1 Schema", () => {
 		const qaToken = await mintRoleToken("qa-critic");
 		const ownerToken = await mintRoleToken("owner");
 
-		// 1. Discovery sees only 8 project/workflow/decision tools
+		// 1. Discovery sees 12 project/workflow/triage/decision tools
 		const discToolsRes = await mcpRpc(discoveryToken, "tools/list");
 		expect(discToolsRes.status).toBe(200);
 		const discTools = (
@@ -148,6 +153,10 @@ describe("Remote MCP Server (/mcp) & OpenAPI 3.1 Schema", () => {
 		expect(discTools).toEqual([
 			"project_list",
 			"project_register",
+			"project_sync_source",
+			"maintainer_todo",
+			"item_judge",
+			"github_post_comment",
 			"feature_create",
 			"feature_status",
 			"feature_check_gate",
@@ -200,13 +209,16 @@ describe("Remote MCP Server (/mcp) & OpenAPI 3.1 Schema", () => {
 			(qaInspectRes.body.result as { content: Array<{ text: string }> })?.content?.[0]?.text ?? "";
 		expect(qaInspectText).toContain("Secret holdout failure details");
 
-		// 4. FR-091: Even owner MCP session NEVER has card approval, waiver grant, or gate bypass tools
+		// 4. FR-091: Even owner MCP session NEVER has card approval, waiver grant, merge, or gate bypass tools
 		const ownerToolsRes = await mcpRpc(ownerToken, "tools/list");
 		const ownerTools = (
 			(ownerToolsRes.body.result as { tools: Array<{ name: string }> })?.tools ?? []
 		).map((t) => t.name);
-		expect(ownerTools.length).toBe(23);
+		expect(ownerTools.length).toBe(28);
 		expect(ownerTools).toContain("project_register");
+		expect(ownerTools).toContain("project_sync_source");
+		expect(ownerTools).toContain("maintainer_todo");
+		expect(ownerTools).toContain("item_judge");
 		expect(ownerTools).toContain("feature_create");
 		expect(ownerTools).toContain("rc_cut");
 		for (const forbidden of MCP_FORBIDDEN_FR091_TOOLS) {

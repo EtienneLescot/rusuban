@@ -615,7 +615,7 @@ a:hover {
 
 .phase-rail {
 	display: grid;
-	grid-template-columns: repeat(8, minmax(0, 1fr));
+	grid-template-columns: repeat(var(--phase-count, 8), minmax(0, 1fr));
 	gap: 6px;
 	margin-bottom: 14px;
 	padding: 10px;
@@ -683,7 +683,7 @@ a:hover {
 
 .phase-dots {
 	display: grid;
-	grid-template-columns: repeat(8, minmax(0, 1fr));
+	grid-template-columns: repeat(var(--phase-count, 8), minmax(0, 1fr));
 	gap: 4px;
 }
 
@@ -1470,4 +1470,30 @@ a:hover {
 	border-style: dashed;
 	background: rgba(255, 255, 255, 0.015);
 	min-height: 180px;
+}
+
+.plugin-row {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 10px;
+	padding: 9px 11px;
+	border-radius: 10px;
+	border: 1px solid var(--line);
+	background: var(--shell);
+}
+
+.rules-preview {
+	margin: 0;
+	padding: 12px 14px;
+	border-radius: 10px;
+	border: 1px solid var(--line-strong);
+	background: var(--shell);
+	color: var(--text-2);
+	font-family: var(--mono);
+	font-size: 11.5px;
+	line-height: 1.5;
+	white-space: pre-wrap;
+	max-height: 360px;
+	overflow: auto;
 }

@@ -330,5 +330,39 @@ describe("D1 Schema & End-to-End CI/Human REST API", () => {
 		expect(ov.evidenceBundles[0]?.platforms.windows.screenshots).toHaveLength(1);
 		expect(ov.e2eRuns.some((r) => r.id === "bundle-rest-win-1")).toBe(true);
 		expect(ov.refract.states.some((s) => s.id === "sc-p1-export")).toBe(true);
+
+		// 6. Merge Switch (human-only FR-091) & local judgment.json import
+		const switchRes = await SELF.fetch(
+			"https://cloud.example.test/api/v1/projects/demo-app/merge-switch",
+			{
+				method: "POST",
+				headers: humanHeaders,
+				body: JSON.stringify({ armed: true }),
+			},
+		);
+		expect(switchRes.status).toBe(200);
+		expect(await switchRes.json()).toMatchObject({ ok: true, mergeSwitch: { armed: true } });
+
+		const importRes = await SELF.fetch(
+			"https://cloud.example.test/api/v1/projects/demo-app/import-judgments",
+			{
+				method: "POST",
+				headers: humanHeaders,
+				body: JSON.stringify({
+					items: {
+						"acme/demo-app#42": {
+							label: "Fix compositor frame drop",
+							kind: "bug",
+							owner: "agent",
+							next: "Merges once proof passes",
+							priority: "P0",
+							pr: { head: SHA_RC, auto: true, why: "Small bug fix" },
+						},
+					},
+				}),
+			},
+		);
+		expect(importRes.status).toBe(200);
+		expect(await importRes.json()).toMatchObject({ ok: true, importedItems: 1 });
 	});
 });

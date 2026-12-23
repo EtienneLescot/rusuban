@@ -1,4 +1,20 @@
 import { DurableObject } from "cloudflare:workers";
+import type {
+	ItemJudgment,
+	NormalizedPr,
+	NormalizedRepoSnapshot,
+	RepoRulesBundle,
+} from "@rusuban/protocol";
+import {
+	evaluatePrGates,
+	externalItemKey,
+	isHumanMergeOrderEligible,
+	isPrMergeEligible,
+	type MaintainerGateResult,
+	type TriagedIntent,
+	type TriageQueueEntry,
+	triageExternalSnapshot,
+} from "@rusuban/triage";
 import {
 	evaluateFeatureGateForDo,
 	evaluateRcGate,
@@ -17,6 +33,7 @@ import type {
 	RunnerOs,
 	SdlcPhase,
 	Tier,
+	WorkflowMode,
 } from "../types/env.js";
 
 export interface FeatureRecord {
@@ -41,6 +58,8 @@ export interface DecisionCardOption {
 	label: string;
 	effect: string;
 	recommended?: boolean;
+	merge?: boolean;
+	message?: string;
 }
 
 export interface DecisionCardRecord {
@@ -275,33 +294,86 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 					granted_at TEXT NOT NULL,
 					expires_at TEXT
 				);
+				CREATE TABLE IF NOT EXISTS maintainer_settings (
+					id INTEGER PRIMARY KEY CHECK (id = 1),
+					merge_switch_armed INTEGER NOT NULL DEFAULT 0,
+					updated_by TEXT NOT NULL DEFAULT '',
+					updated_at TEXT NOT NULL DEFAULT ''
+				);
+				CREATE TABLE IF NOT EXISTS repo_rules (
+					repo TEXT PRIMARY KEY,
+					ref TEXT NOT NULL,
+					tree_sha TEXT,
+					observe_only INTEGER NOT NULL DEFAULT 1,
+					files_json TEXT NOT NULL DEFAULT '[]',
+					locks_json TEXT,
+					errors_json TEXT NOT NULL DEFAULT '[]',
+					loaded_at TEXT NOT NULL,
+					checked_at TEXT NOT NULL
+				);
+				CREATE TABLE IF NOT EXISTS repo_snapshots (
+					repo TEXT PRIMARY KEY,
+					snapshot_json TEXT NOT NULL,
+					synced_at TEXT NOT NULL
+				);
+				CREATE TABLE IF NOT EXISTS item_judgments (
+					external_key TEXT PRIMARY KEY,
+					judgment_json TEXT NOT NULL,
+					judged_at TEXT NOT NULL,
+					judged_by TEXT NOT NULL
+				);
 			`);
+			try {
+				this.ctx.storage.sql.exec(
+					"ALTER TABLE project_meta ADD COLUMN workflow_mode TEXT NOT NULL DEFAULT 'release-train'",
+				);
+			} catch {
+				// Column already exists on upgraded DO instances
+			}
 		});
 	}
 
-	initProject(input: { id: string; name: string; repo: string; defaultBranch?: string }): void {
+	initProject(input: {
+		id: string;
+		name: string;
+		repo: string;
+		defaultBranch?: string;
+		workflowMode?: WorkflowMode;
+	}): void {
 		const now = new Date().toISOString();
 		this.ctx.storage.sql.exec(
-			`INSERT INTO project_meta (id, name, repo, default_branch, updated_at)
-			 VALUES (?, ?, ?, ?, ?)
+			`INSERT INTO project_meta (id, name, repo, default_branch, workflow_mode, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?)
 			 ON CONFLICT(id) DO UPDATE SET
 			   name = excluded.name,
 			   repo = excluded.repo,
 			   default_branch = excluded.default_branch,
+			   workflow_mode = COALESCE(NULLIF(excluded.workflow_mode, ''), project_meta.workflow_mode),
 			   updated_at = excluded.updated_at`,
 			input.id,
 			input.name,
 			input.repo,
 			input.defaultBranch ?? "main",
+			input.workflowMode ?? "release-train",
 			now,
 		);
 	}
 
-	getProjectMeta(): { id: string; name: string; repo: string; defaultBranch: string } | null {
+	getProjectMeta(): {
+		id: string;
+		name: string;
+		repo: string;
+		defaultBranch: string;
+		workflowMode: WorkflowMode;
+	} | null {
 		const row = this.ctx.storage.sql
-			.exec<{ id: string; name: string; repo: string; default_branch: string }>(
-				"SELECT id, name, repo, default_branch FROM project_meta LIMIT 1",
-			)
+			.exec<{
+				id: string;
+				name: string;
+				repo: string;
+				default_branch: string;
+				workflow_mode?: string;
+			}>("SELECT id, name, repo, default_branch, workflow_mode FROM project_meta LIMIT 1")
 			.toArray()[0];
 		if (!row) return null;
 		return {
@@ -309,6 +381,7 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 			name: row.name,
 			repo: row.repo,
 			defaultBranch: row.default_branch,
+			workflowMode: row.workflow_mode === "continuous" ? "continuous" : "release-train",
 		};
 	}
 
@@ -436,13 +509,15 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 				.toArray()[0];
 			rcVerdict = rcRow?.verdict;
 		}
-		const projectId = this.getProjectMeta()?.id ?? "default";
+		const meta = this.getProjectMeta();
+		const projectId = meta?.id ?? "default";
 		return evaluateFeatureGateForDo({
 			featureId: row.id,
 			projectId,
 			title: row.title,
 			tier: row.tier,
 			phase: row.phase,
+			workflowMode: meta?.workflowMode ?? "continuous",
 			hasApprovedBriefCard: approvedKinds.has("brief"),
 			hasApprovedMockupCard: approvedKinds.has("mockup"),
 			hasApprovedSpecCard: approvedKinds.has("spec"),
@@ -1181,5 +1256,472 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 		return rows
 			.map((r) => this.getRcCampaign(r.tag))
 			.filter((c): c is RcCampaignRecord => c !== null);
+	}
+
+	// ── Open-Source Maintainer Engine (Merge Switch, .rusuban/ Rules, Judgments, PR/Issue Sync) ──
+
+	getMergeSwitch(): { armed: boolean; updatedBy: string; updatedAt: string } {
+		const row = this.ctx.storage.sql
+			.exec<{ merge_switch_armed: number; updated_by: string; updated_at: string }>(
+				"SELECT merge_switch_armed, updated_by, updated_at FROM maintainer_settings WHERE id = 1",
+			)
+			.toArray()[0];
+		return {
+			armed: row?.merge_switch_armed === 1,
+			updatedBy: row?.updated_by ?? "",
+			updatedAt: row?.updated_at ?? "",
+		};
+	}
+
+	/**
+	 * Human-only Merge Switch (FR-091). Never exposed to MCP.
+	 */
+	setMergeSwitch(
+		armed: boolean,
+		actor: string,
+	): { armed: boolean; updatedBy: string; updatedAt: string } {
+		const now = new Date().toISOString();
+		this.ctx.storage.sql.exec(
+			`INSERT INTO maintainer_settings (id, merge_switch_armed, updated_by, updated_at)
+			 VALUES (1, ?, ?, ?)
+			 ON CONFLICT(id) DO UPDATE SET
+			   merge_switch_armed = excluded.merge_switch_armed,
+			   updated_by = excluded.updated_by,
+			   updated_at = excluded.updated_at`,
+			armed ? 1 : 0,
+			actor,
+			now,
+		);
+		return { armed, updatedBy: actor, updatedAt: now };
+	}
+
+	private loadAllJudgments(): Record<string, ItemJudgment> {
+		const rows = this.ctx.storage.sql
+			.exec<{ external_key: string; judgment_json: string }>(
+				"SELECT external_key, judgment_json FROM item_judgments",
+			)
+			.toArray();
+		const out: Record<string, ItemJudgment> = {};
+		for (const r of rows) {
+			try {
+				out[r.external_key] = JSON.parse(r.judgment_json) as ItemJudgment;
+			} catch {
+				// ignore malformed row
+			}
+		}
+		return out;
+	}
+
+	private loadRepoRules(repo?: string): RepoRulesBundle | null {
+		const row = repo
+			? this.ctx.storage.sql
+					.exec<{
+						repo: string;
+						ref: string;
+						tree_sha: string | null;
+						observe_only: number;
+						files_json: string;
+						locks_json: string | null;
+						errors_json: string;
+						loaded_at: string;
+						checked_at: string;
+					}>("SELECT * FROM repo_rules WHERE LOWER(repo) = LOWER(?) LIMIT 1", repo)
+					.toArray()[0]
+			: this.ctx.storage.sql
+					.exec<{
+						repo: string;
+						ref: string;
+						tree_sha: string | null;
+						observe_only: number;
+						files_json: string;
+						locks_json: string | null;
+						errors_json: string;
+						loaded_at: string;
+						checked_at: string;
+					}>("SELECT * FROM repo_rules ORDER BY checked_at DESC LIMIT 1")
+					.toArray()[0];
+		if (!row) return null;
+		return {
+			repo: row.repo,
+			ref: row.ref,
+			treeSha: row.tree_sha,
+			observeOnly: row.observe_only === 1,
+			files: JSON.parse(row.files_json) as Array<{ name: string; text: string }>,
+			locks: row.locks_json ? (JSON.parse(row.locks_json) as RepoRulesBundle["locks"]) : null,
+			errors: JSON.parse(row.errors_json) as string[],
+			loadedAt: row.loaded_at,
+			checkedAt: row.checked_at,
+		};
+	}
+
+	private loadRepoSnapshot(
+		repo?: string,
+	): { snapshot: NormalizedRepoSnapshot; syncedAt: string } | null {
+		const row = repo
+			? this.ctx.storage.sql
+					.exec<{ snapshot_json: string; synced_at: string }>(
+						"SELECT snapshot_json, synced_at FROM repo_snapshots WHERE LOWER(repo) = LOWER(?) LIMIT 1",
+						repo,
+					)
+					.toArray()[0]
+			: this.ctx.storage.sql
+					.exec<{ snapshot_json: string; synced_at: string }>(
+						"SELECT snapshot_json, synced_at FROM repo_snapshots ORDER BY synced_at DESC LIMIT 1",
+					)
+					.toArray()[0];
+		if (!row) return null;
+		return {
+			snapshot: JSON.parse(row.snapshot_json) as NormalizedRepoSnapshot,
+			syncedAt: row.synced_at,
+		};
+	}
+
+	private materializeDecisionCardForJudgment(externalKey: string, judgment: ItemJudgment): void {
+		const d = judgment.decision;
+		if (!d || d.resolvedAt) return;
+		const shortRef = `#${externalKey.split("#")[1] ?? externalKey}`;
+		const cardId = d.id?.trim() || `card_ext_${externalKey.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
+		const existing = this.getCard(cardId);
+		if (existing && existing.status !== "pending") {
+			return;
+		}
+		const kind: DecisionCardRecord["kind"] =
+			d.about === "rule" || d.about === "lock"
+				? "rule"
+				: judgment.kind === "feature"
+					? "brief"
+					: "spec";
+		const doneSummary =
+			typeof d.done === "string" ? d.done : d.done.map((step) => step.text).join(" · ");
+		const context = [
+			d.ctx,
+			doneSummary ? `Fait : ${doneSummary}` : "",
+			d.why ? `Recommandation : ${d.why}` : "",
+		]
+			.filter(Boolean)
+			.join("\n\n");
+		const options: DecisionCardOption[] = d.options.map((o) => ({
+			id: o.id,
+			label: o.label,
+			effect: o.effect,
+			recommended: d.rec ? o.id === d.rec : o.recommended,
+			...(o.merge ? { merge: true } : {}),
+			...(o.message ? { message: o.message } : {}),
+		}));
+		const previewMeta = [
+			`item=${externalKey}`,
+			d.head ? `head=${d.head.slice(0, 12)}` : "",
+			d.urgency ? `urgency=${d.urgency}` : "",
+		]
+			.filter(Boolean)
+			.join(";");
+		const now = d.createdAt || new Date().toISOString();
+		this.ctx.storage.sql.exec(
+			`INSERT INTO cards (id, feature_ref, kind, title, context, author_agent, status, options_json, preview_meta, created_at)
+			 VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
+			 ON CONFLICT(id) DO UPDATE SET
+			   title = excluded.title,
+			   context = excluded.context,
+			   options_json = excluded.options_json,
+			   preview_meta = excluded.preview_meta`,
+			cardId,
+			shortRef,
+			kind,
+			d.q,
+			context,
+			judgment.judgedBy || "agent:judge",
+			JSON.stringify(options),
+			previewMeta,
+			now,
+		);
+	}
+
+	private resolveCloudEvidenceStateForPr(pr: NormalizedPr): "ok" | "fail" | null {
+		const bundles = this.listEvidenceBundles();
+		const prKey = externalItemKey(pr.repo, pr.n);
+		const prRef = `#${pr.n}`;
+		const matching = bundles.filter(
+			(b) =>
+				(b.featureRef === prRef || b.featureRef === prKey || b.binarySha256 === pr.head) &&
+				b.artifacts.length > 0,
+		);
+		if (matching.length === 0) return null;
+		if (matching.some((b) => !b.passed)) return "fail";
+		return "ok";
+	}
+
+	syncRepoState(input: {
+		repo: string;
+		snapshot: NormalizedRepoSnapshot;
+		rules: RepoRulesBundle;
+	}): {
+		mergeSwitch: { armed: boolean; updatedBy: string; updatedAt: string };
+		todoCount: number;
+		autoMergeCandidate: {
+			number: number;
+			headSha: string;
+			method: "merge" | "squash" | "rebase";
+		} | null;
+	} {
+		const now = new Date().toISOString();
+		this.ctx.storage.sql.exec(
+			`INSERT INTO repo_rules (repo, ref, tree_sha, observe_only, files_json, locks_json, errors_json, loaded_at, checked_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(repo) DO UPDATE SET
+			   ref = excluded.ref,
+			   tree_sha = excluded.tree_sha,
+			   observe_only = excluded.observe_only,
+			   files_json = excluded.files_json,
+			   locks_json = excluded.locks_json,
+			   errors_json = excluded.errors_json,
+			   loaded_at = excluded.loaded_at,
+			   checked_at = excluded.checked_at`,
+			input.rules.repo,
+			input.rules.ref,
+			input.rules.treeSha,
+			input.rules.observeOnly ? 1 : 0,
+			JSON.stringify(input.rules.files),
+			input.rules.locks ? JSON.stringify(input.rules.locks) : null,
+			JSON.stringify(input.rules.errors),
+			input.rules.loadedAt,
+			input.rules.checkedAt,
+		);
+		this.ctx.storage.sql.exec(
+			`INSERT INTO repo_snapshots (repo, snapshot_json, synced_at)
+			 VALUES (?, ?, ?)
+			 ON CONFLICT(repo) DO UPDATE SET
+			   snapshot_json = excluded.snapshot_json,
+			   synced_at = excluded.synced_at`,
+			input.repo,
+			JSON.stringify(input.snapshot),
+			now,
+		);
+
+		// Keep Human Decision Inbox clean: prune pending external cards for PRs/issues that are no longer open
+		const openExternalCardIds = new Set<string>();
+		for (const pr of input.snapshot.prs) {
+			const k = externalItemKey(pr.repo, pr.n);
+			openExternalCardIds.add(`card_ext_${k.replace(/[^a-zA-Z0-9_-]/g, "_")}`);
+		}
+		for (const issue of input.snapshot.issues) {
+			const k = externalItemKey(issue.repo, issue.n);
+			openExternalCardIds.add(`card_ext_${k.replace(/[^a-zA-Z0-9_-]/g, "_")}`);
+		}
+		const existingPendingExtCards = this.ctx.storage.sql
+			.exec<{ id: string }>(
+				"SELECT id FROM cards WHERE status = 'pending' AND id LIKE 'card_ext_%'",
+			)
+			.toArray();
+		for (const row of existingPendingExtCards) {
+			if (!openExternalCardIds.has(row.id)) {
+				this.ctx.storage.sql.exec("DELETE FROM cards WHERE id = ?", row.id);
+			}
+		}
+
+		const state = this.getMaintainerState();
+		const mergeMethod = input.rules.locks?.mergeMethod ?? "rebase";
+		const candidate = state.reconciledIntents.find(
+			(item) =>
+				item.origin.kind === "pr" &&
+				item.mergeEligible &&
+				item.origin.number &&
+				item.origin.headSha,
+		);
+		return {
+			mergeSwitch: state.mergeSwitch,
+			todoCount: state.todo.length,
+			autoMergeCandidate:
+				candidate?.origin.number && candidate.origin.headSha
+					? {
+							number: candidate.origin.number,
+							headSha: candidate.origin.headSha,
+							method: mergeMethod,
+						}
+					: null,
+		};
+	}
+
+	recordItemJudgment(input: { externalKey: string; judgment: ItemJudgment; judgedBy: string }): {
+		externalKey: string;
+		judgment: ItemJudgment;
+	} {
+		const now = new Date().toISOString();
+		const stored: ItemJudgment = {
+			...input.judgment,
+			judgedAt: input.judgment.judgedAt ?? now,
+			judgedBy: input.judgment.judgedBy ?? input.judgedBy,
+		};
+		this.ctx.storage.sql.exec(
+			`INSERT INTO item_judgments (external_key, judgment_json, judged_at, judged_by)
+			 VALUES (?, ?, ?, ?)
+			 ON CONFLICT(external_key) DO UPDATE SET
+			   judgment_json = excluded.judgment_json,
+			   judged_at = excluded.judged_at,
+			   judged_by = excluded.judged_by`,
+			input.externalKey,
+			JSON.stringify(stored),
+			stored.judgedAt ?? now,
+			stored.judgedBy ?? input.judgedBy,
+		);
+		this.materializeDecisionCardForJudgment(input.externalKey, stored);
+		return { externalKey: input.externalKey, judgment: stored };
+	}
+
+	importLocalJudgments(input: { items: Record<string, ItemJudgment>; importedBy: string }): {
+		importedItems: number;
+		openedCards: number;
+	} {
+		let importedItems = 0;
+		let openedCards = 0;
+		const now = new Date().toISOString();
+		for (const [externalKey, judgment] of Object.entries(input.items ?? {})) {
+			if (!judgment || typeof judgment !== "object" || !judgment.label || !judgment.kind) {
+				continue;
+			}
+			this.ctx.storage.sql.exec(
+				`INSERT INTO item_judgments (external_key, judgment_json, judged_at, judged_by)
+				 VALUES (?, ?, ?, ?)
+				 ON CONFLICT(external_key) DO UPDATE SET
+				   judgment_json = excluded.judgment_json,
+				   judged_at = excluded.judged_at,
+				   judged_by = excluded.judged_by`,
+				externalKey,
+				JSON.stringify(judgment),
+				judgment.judgedAt ?? now,
+				judgment.judgedBy ?? input.importedBy,
+			);
+			importedItems += 1;
+			if (judgment.decision && !judgment.decision.resolvedAt) {
+				this.materializeDecisionCardForJudgment(externalKey, judgment);
+				openedCards += 1;
+			}
+		}
+		return { importedItems, openedCards };
+	}
+
+	getPrForMerge(prNumber: number): {
+		pr: NormalizedPr;
+		judgment: ItemJudgment | null;
+		rules: RepoRulesBundle | null;
+		gates: MaintainerGateResult[];
+		mergeEligible: boolean;
+		humanMergeEligible: boolean;
+		blockingHumanGates: MaintainerGateResult[];
+		mergeMethod: "merge" | "squash" | "rebase";
+	} | null {
+		const snap = this.loadRepoSnapshot();
+		if (!snap) return null;
+		const pr = snap.snapshot.prs.find((p) => p.n === prNumber);
+		if (!pr) return null;
+		const rules = this.loadRepoRules(pr.repo);
+		const judgments = this.loadAllJudgments();
+		const key = externalItemKey(pr.repo, pr.n);
+		const judgment = judgments[key] ?? null;
+		const mergeSwitch = this.getMergeSwitch();
+		const cloudEvidenceState = this.resolveCloudEvidenceStateForPr(pr);
+		const gates = evaluatePrGates(pr, judgment, {
+			rules,
+			armed: mergeSwitch.armed,
+			cloudEvidenceState,
+		});
+		const humanCheck = isHumanMergeOrderEligible(gates);
+		return {
+			pr,
+			judgment,
+			rules,
+			gates,
+			mergeEligible: isPrMergeEligible(gates),
+			humanMergeEligible: humanCheck.eligible,
+			blockingHumanGates: humanCheck.blocking,
+			mergeMethod: rules?.locks?.mergeMethod ?? "rebase",
+		};
+	}
+
+	getMaintainerState(): {
+		workflowMode: WorkflowMode;
+		mergeSwitch: { armed: boolean; updatedBy: string; updatedAt: string };
+		rules: RepoRulesBundle | null;
+		syncedAt: string | null;
+		stats: {
+			openPrs: number;
+			openIssues: number;
+			merged7d: number;
+			judgmentsStored: number;
+			todoCount: number;
+		};
+		todo: TriageQueueEntry[];
+		reconciledIntents: TriagedIntent[];
+		mergedRecently: Array<{
+			ref: string;
+			title: string;
+			url: string;
+			author: string | null;
+			mergedAt: string;
+			repo: string;
+			number: number;
+		}>;
+	} {
+		const meta = this.getProjectMeta();
+		const workflowMode: WorkflowMode = meta?.workflowMode ?? "release-train";
+		const mergeSwitch = this.getMergeSwitch();
+		const rules = this.loadRepoRules(meta?.repo);
+		const snapEntry = this.loadRepoSnapshot(meta?.repo);
+		const judgments = this.loadAllJudgments();
+
+		if (!snapEntry) {
+			return {
+				workflowMode,
+				mergeSwitch,
+				rules,
+				syncedAt: null,
+				stats: {
+					openPrs: 0,
+					openIssues: 0,
+					merged7d: 0,
+					judgmentsStored: Object.keys(judgments).length,
+					todoCount: 0,
+				},
+				todo: [],
+				reconciledIntents: [],
+				mergedRecently: [],
+			};
+		}
+
+		const { snapshot, syncedAt } = snapEntry;
+		const triaged = triageExternalSnapshot({
+			snapshot,
+			judgments,
+			rules,
+			armed: mergeSwitch.armed,
+			policy: { workflowMode },
+			resolveCloudEvidence: (pr) => this.resolveCloudEvidenceStateForPr(pr),
+		});
+
+		const mergedRecently = snapshot.merged.slice(0, 20).map((m) => ({
+			ref: `#${m.n}`,
+			title: m.title,
+			url: m.url,
+			author: m.author,
+			mergedAt: m.mergedAt,
+			repo: m.repo,
+			number: m.n,
+		}));
+
+		return {
+			workflowMode,
+			mergeSwitch,
+			rules,
+			syncedAt,
+			stats: {
+				openPrs: snapshot.prs.length,
+				openIssues: snapshot.issues.length,
+				merged7d: snapshot.merged.length,
+				judgmentsStored: Object.keys(judgments).length,
+				todoCount: triaged.todo.length,
+			},
+			todo: triaged.todo,
+			reconciledIntents: triaged.intents,
+			mergedRecently,
+		};
 	}
 }

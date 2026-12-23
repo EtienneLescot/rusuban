@@ -73,6 +73,8 @@ export function parseDashboardLocation(pathname: string, search: string): Dashbo
 		if (rest[1]) {
 			releaseTag = rest[1];
 		}
+	} else if (head === "plugins" || head === "settings") {
+		pillar = "plugins";
 	}
 
 	return {
@@ -116,6 +118,8 @@ export function buildDashboardHref(route: DashboardRouteState): string {
 			? `${projectSegment}/releases/${encodeURIComponent(route.releaseTag)}`
 			: `${projectSegment}/releases`;
 		if (route.intentRef) params.set("intent", route.intentRef);
+	} else if (route.pillar === "plugins") {
+		path = `${projectSegment}/plugins`;
 	}
 
 	if (route.demo) {

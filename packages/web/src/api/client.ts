@@ -4,12 +4,14 @@ import type {
 	DashboardOverview,
 	EnrollTokenResponse,
 	FeaturePipelineItem,
+	GitHubPluginStatus,
 	ProjectSummary,
 	RcReleaseCampaign,
 	RunnerOs,
 	SdlcPhase,
 	Tier,
 	TrustMode,
+	WorkflowMode,
 } from "../types/factory";
 
 export interface AnswerCardPayload {
@@ -36,6 +38,7 @@ export interface RegisterProjectPayload {
 	name: string;
 	repo: string;
 	defaultBranch?: string;
+	workflowMode?: WorkflowMode;
 }
 
 export interface CreateFeaturePayload {
@@ -343,4 +346,115 @@ export async function cutReleaseCandidateApi(
 		promoteWorkflowUrl: data.promoteWorkflowUrl ?? fallback.promoteWorkflowUrl,
 		ghCommand: data.ghCommand ?? fallback.ghCommand,
 	};
+}
+
+export async function fetchGitHubPluginStatus(demoMode: boolean): Promise<GitHubPluginStatus> {
+	const origin =
+		typeof window !== "undefined" ? window.location.origin : "https://rusuban.example.com";
+	if (demoMode) {
+		return {
+			provider: "github",
+			capabilities: ["intent-source", "scm-ci"],
+			authMode: "github-app",
+			appIdConfigured: true,
+			appSlug: "rusuban-cloud-demo",
+			installUrl: "https://github.com/apps/rusuban-cloud-demo/installations/new",
+			setupUrl: `${origin}/api/v1/plugins/github/setup`,
+			webhookUrl: `${origin}/api/v1/webhooks/github`,
+			installations: [{ id: 1, accountLogin: "example-org", accountType: "Organization" }],
+		};
+	}
+	const res = await fetch("/api/v1/plugins/github/status", {
+		headers: { Accept: "application/json" },
+	});
+	await throwIfNotOk(res);
+	return (await res.json()) as GitHubPluginStatus;
+}
+
+export async function syncProjectSourceApi(
+	projectId: string,
+	demoMode: boolean,
+): Promise<{
+	ok: boolean;
+	prs: number;
+	issues: number;
+	merged7d: number;
+	rulesLoaded: boolean;
+	todoCount: number;
+	error?: string;
+}> {
+	if (demoMode) {
+		return { ok: true, prs: 4, issues: 2, merged7d: 2, rulesLoaded: true, todoCount: 1 };
+	}
+	const res = await fetch(`/api/v1/projects/${encodeURIComponent(projectId)}/sync`, {
+		method: "POST",
+	});
+	await throwIfNotOk(res);
+	return (await res.json()) as {
+		ok: boolean;
+		prs: number;
+		issues: number;
+		merged7d: number;
+		rulesLoaded: boolean;
+		todoCount: number;
+		error?: string;
+	};
+}
+
+export async function setMergeSwitchApi(
+	projectId: string,
+	armed: boolean,
+	demoMode: boolean,
+): Promise<{ armed: boolean; updatedBy: string; updatedAt: string }> {
+	if (demoMode) {
+		return { armed, updatedBy: "owner", updatedAt: new Date().toISOString() };
+	}
+	const res = await fetch(`/api/v1/projects/${encodeURIComponent(projectId)}/merge-switch`, {
+		method: "POST",
+		headers: { "Content-Type": "application/json" },
+		body: JSON.stringify({ armed }),
+	});
+	await throwIfNotOk(res);
+	const data = (await res.json()) as {
+		mergeSwitch: { armed: boolean; updatedBy: string; updatedAt: string };
+	};
+	return data.mergeSwitch;
+}
+
+export async function mergePrApi(
+	projectId: string,
+	prNumber: number,
+	headSha: string | undefined,
+	demoMode: boolean,
+): Promise<{ ok: boolean; sha?: string; message?: string }> {
+	if (demoMode) {
+		return { ok: true, sha: headSha, message: "Merged (demo)" };
+	}
+	const res = await fetch(
+		`/api/v1/projects/${encodeURIComponent(projectId)}/prs/${prNumber}/merge`,
+		{
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ headSha }),
+		},
+	);
+	await throwIfNotOk(res);
+	return (await res.json()) as { ok: boolean; sha?: string; message?: string };
+}
+
+export async function importLocalJudgmentsApi(
+	projectId: string,
+	items: Record<string, unknown>,
+	demoMode: boolean,
+): Promise<{ importedItems: number; openedCards: number }> {
+	if (demoMode) {
+		return { importedItems: Object.keys(items).length, openedCards: 0 };
+	}
+	const res = await fetch(`/api/v1/projects/${encodeURIComponent(projectId)}/import-judgments`, {
+		method: "POST",
+		headers: { "Content-Type": "application/json" },
+		body: JSON.stringify({ items }),
+	});
+	await throwIfNotOk(res);
+	return (await res.json()) as { importedItems: number; openedCards: number };
 }

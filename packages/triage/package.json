@@ -1,0 +1,32 @@
+{
+	"name": "@rusuban/triage",
+	"version": "0.1.0",
+	"private": true,
+	"description": "Autonomous intent triage and 8-gate rule engine sitting between IntentSource plugins (GitHub, GitLab, Jira) and the Rusuban SDLC workflow",
+	"license": "MIT",
+	"type": "module",
+	"main": "./dist/index.js",
+	"types": "./dist/index.d.ts",
+	"exports": {
+		".": {
+			"types": "./dist/index.d.ts",
+			"import": "./dist/index.js"
+		}
+	},
+	"files": [
+		"dist"
+	],
+	"scripts": {
+		"build": "tsc -p tsconfig.json",
+		"typecheck": "tsc -p tsconfig.json --noEmit",
+		"test": "vitest run",
+		"lint": "biome check src package.json tsconfig.json"
+	},
+	"dependencies": {
+		"@rusuban/protocol": "*"
+	},
+	"devDependencies": {
+		"typescript": "^5.8.2",
+		"vitest": "^3.1.1"
+	}
+}

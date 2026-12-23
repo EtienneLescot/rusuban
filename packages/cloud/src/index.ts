@@ -2,6 +2,8 @@ import { type ApiAppOptions, createApiApp } from "./api/app.js";
 import { FleetCoordinatorDO } from "./durable-objects/fleet-coordinator.js";
 import { ProjectDO } from "./durable-objects/project.js";
 import { RunDO } from "./durable-objects/run.js";
+import { createGitHubPluginFromEnv, syncProjectWithGitHub } from "./lib/github-runtime.js";
+import { listRegisteredProjects } from "./lib/projects-store.js";
 import { handleMcpRequest } from "./mcp/server.js";
 import { authenticateHumanOrCiRequest, authenticateMcpRequest } from "./middleware/auth.js";
 import type { CloudEnv } from "./types/env.js";
@@ -80,6 +82,26 @@ export function createCloudWorker(options: ApiAppOptions = {}): ExportedHandler<
 					}),
 				);
 				return Response.json({ error: "Internal server error" }, { status: 500 });
+			}
+		},
+
+		async scheduled(_controller: ScheduledController, env: CloudEnv): Promise<void> {
+			const plugin = createGitHubPluginFromEnv(env);
+			if (plugin.auth.mode === "unconfigured") return;
+			const projects = await listRegisteredProjects(env);
+			for (const p of projects) {
+				if (!p.repo || !/^[^/\s]+\/[^/\s]+$/.test(p.repo)) continue;
+				try {
+					await syncProjectWithGitHub(env, p.id, plugin);
+				} catch (err) {
+					console.error(
+						JSON.stringify({
+							message: "scheduled project sync error",
+							projectId: p.id,
+							error: err instanceof Error ? err.message : String(err),
+						}),
+					);
+				}
 			}
 		},
 	};

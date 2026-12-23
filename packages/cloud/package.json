@@ -21,7 +21,9 @@
 		"@hono/zod-openapi": "^1.6.5",
 		"@modelcontextprotocol/sdk": "^1.32.2",
 		"@modelcontextprotocol/server": "^2.6.0",
+		"@rusuban/plugin-github": "*",
 		"@rusuban/protocol": "*",
+		"@rusuban/triage": "*",
 		"agents": "^0.38.1",
 		"hono": "^4.12.0",
 		"zod": "^4.6.7"

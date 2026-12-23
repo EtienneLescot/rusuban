@@ -25,6 +25,7 @@ interface SidebarProps {
 	totalRunnersCount: number;
 	rcVerdict: RcVerdict;
 	activeReleaseTag: string;
+	githubConnected: boolean;
 	demoMode: boolean;
 	onToggleDemoMode: () => void;
 }
@@ -53,6 +54,7 @@ export function Sidebar({
 	totalRunnersCount,
 	rcVerdict,
 	activeReleaseTag,
+	githubConnected,
 	demoMode,
 	onToggleDemoMode,
 }: SidebarProps) {
@@ -258,6 +260,28 @@ export function Sidebar({
 					) : (
 						<span className="nav-badge">—</span>
 					)}
+				</a>
+
+				<span className="nav-label" style={{ marginTop: 8 }}>
+					Intégrations
+				</span>
+
+				<a
+					href={hrefFor("plugins")}
+					className="nav-item"
+					aria-current={activePillar === "plugins" ? "page" : undefined}
+					onClick={(e) => {
+						if (isModifiedNavigationClick(e)) return;
+						e.preventDefault();
+						onSelectPillar("plugins");
+					}}
+				>
+					<span className="nav-item-main">
+						<span>Plugins &amp; Règles</span>
+					</span>
+					<span className={`nav-badge ${githubConnected ? "ok" : "alert"}`}>
+						{githubConnected ? "GitHub" : "Setup"}
+					</span>
 				</a>
 			</nav>
 
