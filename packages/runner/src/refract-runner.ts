@@ -1,0 +1,183 @@
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import path from "node:path";
+import { Readable } from "node:stream";
+import type { ExecFn } from "./capabilities.js";
+import { defaultExec, mapNodePlatform } from "./capabilities.js";
+import { computeFileSha256 } from "./crypto.js";
+import type { FetchLike } from "./installer.js";
+import type { RefractCaptureParams } from "./protocol-bridge.js";
+
+export interface UploadedArtifactInfo {
+	fileName: string;
+	relativePath: string;
+	sizeBytes: number;
+	sha256: string;
+	mimeType: string;
+	uploadUrl?: string;
+	uploaded: boolean;
+}
+
+export interface RefractCaptureResult {
+	ok: boolean;
+	exitCode: number;
+	outputDir: string;
+	captureManifest?: Record<string, unknown>;
+	artifacts: UploadedArtifactInfo[];
+	stdout: string;
+	stderr: string;
+}
+
+export function inferArtifactMimeType(filePath: string): string {
+	const ext = path.extname(filePath).toLowerCase();
+	switch (ext) {
+		case ".png":
+			return "image/png";
+		case ".jpg":
+		case ".jpeg":
+			return "image/jpeg";
+		case ".mp4":
+			return "video/mp4";
+		case ".json":
+			return "application/json";
+		case ".html":
+			return "text/html";
+		case ".log":
+		case ".txt":
+			return "text/plain";
+		default:
+			return "application/octet-stream";
+	}
+}
+
+export async function streamUploadFileToR2(
+	filePath: string,
+	uploadUrl: string,
+	fetchImpl: FetchLike = globalThis.fetch,
+): Promise<{ sizeBytes: number; sha256: string }> {
+	const stat = await fsp.stat(filePath);
+	const sha256 = await computeFileSha256(filePath);
+	const nodeStream = fs.createReadStream(filePath);
+	const webStream = Readable.toWeb(nodeStream) as unknown as NonNullable<RequestInit["body"]>;
+
+	const init: RequestInit & { duplex?: "half" } = {
+		method: "PUT",
+		headers: {
+			"Content-Type": inferArtifactMimeType(filePath),
+			"Content-Length": String(stat.size),
+			"X-Rusuban-Sha256": sha256,
+		},
+		body: webStream,
+		duplex: "half",
+	};
+
+	const res = await fetchImpl(uploadUrl, init);
+	if (!res.ok) {
+		throw new Error(`R2 streaming upload failed for ${path.basename(filePath)} (${res.status})`);
+	}
+	return { sizeBytes: stat.size, sha256 };
+}
+
+async function collectFiles(dir: string): Promise<string[]> {
+	const entries = await fsp.readdir(dir, { withFileTypes: true }).catch(() => []);
+	const results: string[] = [];
+	for (const entry of entries) {
+		const full = path.join(dir, entry.name);
+		if (entry.isDirectory()) {
+			results.push(...(await collectFiles(full)));
+		} else if (entry.isFile()) {
+			results.push(full);
+		}
+	}
+	return results;
+}
+
+export interface RefractRunnerDeps {
+	exec?: ExecFn;
+	fetch?: FetchLike;
+	parityBin?: string;
+}
+
+export async function runRefractCapture(
+	params: RefractCaptureParams,
+	deps: RefractRunnerDeps = {},
+): Promise<RefractCaptureResult> {
+	const exec = deps.exec ?? defaultExec;
+	const fetchImpl = deps.fetch ?? globalThis.fetch;
+	const parityBin = deps.parityBin ?? "parity";
+	const platform = params.platform ?? mapNodePlatform();
+
+	await fsp.mkdir(params.outputDir, { recursive: true });
+	const args = [
+		"capture",
+		"--root",
+		params.projectDir,
+		"--out",
+		params.outputDir,
+		"--platform",
+		platform,
+	];
+	if (params.sequences) args.push("--sequences");
+	const statesArg = params.states ?? params.filter;
+	if (statesArg) args.push("--states", statesArg);
+
+	const res = await exec(parityBin, args, { timeoutMs: 300_000 });
+
+	let captureManifest: Record<string, unknown> | undefined;
+	for (const candidate of [
+		path.join(params.outputDir, platform, "_capture.json"),
+		path.join(params.outputDir, "_capture.json"),
+	]) {
+		try {
+			const raw = await fsp.readFile(candidate, "utf8");
+			captureManifest = JSON.parse(raw) as Record<string, unknown>;
+			break;
+		} catch {
+			// try next candidate
+		}
+	}
+
+	const files = await collectFiles(params.outputDir);
+	const artifacts: UploadedArtifactInfo[] = [];
+
+	for (const filePath of files) {
+		const rel = path.relative(params.outputDir, filePath).replaceAll("\\", "/");
+		const fileName = path.basename(filePath);
+		const uploadUrl = params.uploadUrls?.[rel] ?? params.uploadUrls?.[fileName];
+		const mimeType = inferArtifactMimeType(filePath);
+
+		if (uploadUrl) {
+			const uploaded = await streamUploadFileToR2(filePath, uploadUrl, fetchImpl);
+			artifacts.push({
+				fileName,
+				relativePath: rel,
+				sizeBytes: uploaded.sizeBytes,
+				sha256: uploaded.sha256,
+				mimeType,
+				uploadUrl,
+				uploaded: true,
+			});
+		} else {
+			const stat = await fsp.stat(filePath);
+			const sha256 = await computeFileSha256(filePath);
+			artifacts.push({
+				fileName,
+				relativePath: rel,
+				sizeBytes: stat.size,
+				sha256,
+				mimeType,
+				uploaded: false,
+			});
+		}
+	}
+
+	return {
+		ok: res.code === 0,
+		exitCode: res.code,
+		outputDir: params.outputDir,
+		captureManifest,
+		artifacts,
+		stdout: res.stdout,
+		stderr: res.stderr,
+	};
+}
