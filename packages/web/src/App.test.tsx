@@ -495,6 +495,12 @@ describe("@rusuban/web Dashboard", () => {
 		expect(screen.getByText(/GitLab Issues & MRs/i)).toBeInTheDocument();
 		expect(screen.getByText(/Jira \/ Linear/i)).toBeInTheDocument();
 
+		// GitHub org & repo catalog picker renders installed org and allows activating a repo
+		expect(await screen.findByText(/Organisations & dépôts GitHub autorisés/i)).toBeInTheDocument();
+		expect(await screen.findByText("example-org/cloud-portal")).toBeInTheDocument();
+		fireEvent.click(screen.getByRole("button", { name: /\+ Activer dans Rusuban/i }));
+		expect(await screen.findByText(/activé dans Rusuban/i)).toBeInTheDocument();
+
 		// Switch workflowMode to Release Train and toggle Merge Switch
 		fireEvent.click(screen.getByRole("button", { name: /Release Train/i }));
 		fireEvent.click(screen.getByRole("button", { name: /Armer les merges serveur/i }));

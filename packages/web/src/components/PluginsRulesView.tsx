@@ -1,6 +1,8 @@
-import { useEffect, useState } from "react";
-import { fetchGitHubPluginStatus } from "../api/client";
+import { useCallback, useEffect, useState } from "react";
+import { fetchGitHubCatalog, fetchGitHubPluginStatus } from "../api/client";
 import type {
+	GitHubCatalogRepo,
+	GitHubCatalogResponse,
 	GitHubPluginStatus,
 	MaintainerOverview,
 	ProjectSummary,
@@ -9,43 +11,80 @@ import type {
 
 interface PluginsRulesViewProps {
 	project: ProjectSummary;
+	projects: ProjectSummary[];
 	maintainer?: MaintainerOverview;
 	demoMode: boolean;
 	onSyncNow: () => Promise<void>;
 	onToggleMergeSwitch: (armed: boolean) => Promise<void>;
 	onChangeWorkflowMode: (mode: WorkflowMode) => Promise<void>;
 	onImportJudgments: (items: Record<string, unknown>) => Promise<void>;
+	onActivateRepo: (repo: {
+		id: string;
+		name: string;
+		fullName: string;
+		defaultBranch: string;
+		workflowMode: WorkflowMode;
+	}) => Promise<void>;
+	onUnregisterProject: (projectId: string) => Promise<void>;
+	onSelectProject: (projectId: string) => void;
+}
+
+function suggestProjectSlug(repo: GitHubCatalogRepo, existingProjects: ProjectSummary[]): string {
+	const base = repo.name
+		.toLowerCase()
+		.replace(/[^a-z0-9_-]+/g, "-")
+		.replace(/^-+|-+$/g, "");
+	const taken = new Set(existingProjects.map((p) => p.id.toLowerCase()));
+	if (base && !taken.has(base)) return base;
+	return `${repo.owner}-${repo.name}`
+		.toLowerCase()
+		.replace(/[^a-z0-9_-]+/g, "-")
+		.replace(/^-+|-+$/g, "");
 }
 
 export function PluginsRulesView({
 	project,
+	projects,
 	maintainer,
 	demoMode,
 	onSyncNow,
 	onToggleMergeSwitch,
 	onChangeWorkflowMode,
 	onImportJudgments,
+	onActivateRepo,
+	onUnregisterProject,
+	onSelectProject,
 }: PluginsRulesViewProps) {
 	const [ghStatus, setGhStatus] = useState<GitHubPluginStatus | null>(null);
+	const [catalog, setCatalog] = useState<GitHubCatalogResponse | null>(null);
+	const [loadingCatalog, setLoadingCatalog] = useState(false);
+	const [selectedOrg, setSelectedOrg] = useState<string>("all");
+	const [repoQuery, setRepoQuery] = useState<string>("");
+	const [modeByRepo, setModeByRepo] = useState<Record<string, WorkflowMode>>({});
+	const [busyRepo, setBusyRepo] = useState<string | null>(null);
 	const [syncing, setSyncing] = useState(false);
 	const [importing, setImporting] = useState(false);
 	const [selectedRuleName, setSelectedRuleName] = useState<string>("");
 	const [togglingSwitch, setTogglingSwitch] = useState(false);
 	const [savingMode, setSavingMode] = useState(false);
 
-	useEffect(() => {
-		let cancelled = false;
-		void fetchGitHubPluginStatus(demoMode)
-			.then((st) => {
-				if (!cancelled) setGhStatus(st);
-			})
-			.catch(() => {
-				// handled softly
-			});
-		return () => {
-			cancelled = true;
-		};
+	const loadGitHubInfo = useCallback(async () => {
+		setLoadingCatalog(true);
+		try {
+			const [st, cat] = await Promise.all([
+				fetchGitHubPluginStatus(demoMode).catch(() => null),
+				fetchGitHubCatalog(demoMode).catch(() => null),
+			]);
+			if (st) setGhStatus(st);
+			if (cat) setCatalog(cat);
+		} finally {
+			setLoadingCatalog(false);
+		}
 	}, [demoMode]);
+
+	useEffect(() => {
+		void loadGitHubInfo();
+	}, [loadGitHubInfo]);
 
 	const rules = maintainer?.rules ?? null;
 	const ruleFiles = rules?.files ?? [];
@@ -53,6 +92,13 @@ export function PluginsRulesView({
 	const workflowMode: WorkflowMode =
 		maintainer?.workflowMode ?? project.workflowMode ?? "release-train";
 	const armed = maintainer?.mergeSwitch?.armed === true;
+
+	const installations = catalog?.installations ?? [];
+	const filteredInstallations =
+		selectedOrg === "all"
+			? installations
+			: installations.filter((i) => i.accountLogin === selectedOrg);
+	const normalizedQuery = repoQuery.trim().toLowerCase();
 
 	async function handleSync() {
 		setSyncing(true);
@@ -94,6 +140,34 @@ export function PluginsRulesView({
 		} finally {
 			setImporting(false);
 			e.target.value = "";
+		}
+	}
+
+	async function handleActivate(repo: GitHubCatalogRepo) {
+		setBusyRepo(repo.fullName);
+		try {
+			const slug = suggestProjectSlug(repo, projects);
+			const chosenMode = modeByRepo[repo.fullName] ?? "release-train";
+			await onActivateRepo({
+				id: slug,
+				name: repo.name,
+				fullName: repo.fullName,
+				defaultBranch: repo.defaultBranch || "main",
+				workflowMode: chosenMode,
+			});
+			await loadGitHubInfo();
+		} finally {
+			setBusyRepo(null);
+		}
+	}
+
+	async function handleRemove(projectId: string, fullName: string) {
+		setBusyRepo(fullName);
+		try {
+			await onUnregisterProject(projectId);
+			await loadGitHubInfo();
+		} finally {
+			setBusyRepo(null);
 		}
 	}
 
@@ -175,7 +249,17 @@ export function PluginsRulesView({
 								target="_blank"
 								rel="noopener noreferrer"
 							>
-								Installer sur mes dépôts ↗
+								+ Installer sur une organisation ↗
+							</a>
+						)}
+						{ghStatus?.appSettingsUrl && (
+							<a
+								className="btn btn-sm"
+								href={ghStatus.appSettingsUrl}
+								target="_blank"
+								rel="noopener noreferrer"
+							>
+								Réglages App GitHub ↗
 							</a>
 						)}
 					</div>
@@ -224,7 +308,339 @@ export function PluginsRulesView({
 				</article>
 			</section>
 
-			{/* 2. Mode de workflow + Merge Switch + Import local */}
+			{/* 2. Organisations & Dépôts GitHub (sélection par organisation et par projet) */}
+			<section className="card-panel" aria-label="Organisations et dépôts GitHub">
+				<div
+					style={{
+						display: "flex",
+						flexWrap: "wrap",
+						alignItems: "center",
+						justifyContent: "space-between",
+						gap: 10,
+						marginBottom: 12,
+					}}
+				>
+					<div>
+						<h3 style={{ margin: 0, fontSize: 15.5, color: "var(--text-hi)" }}>
+							Organisations &amp; dépôts GitHub autorisés
+						</h3>
+						<span style={{ fontSize: 12, color: "var(--text-3)" }}>
+							Choisis les organisations sur lesquelles installer la GitHub App, puis active
+							uniquement les dépôts que tu veux piloter dans Rusuban.
+						</span>
+					</div>
+					<div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+						<button
+							type="button"
+							className="btn btn-sm"
+							disabled={loadingCatalog}
+							onClick={() => void loadGitHubInfo()}
+						>
+							{loadingCatalog ? "Chargement..." : "↻ Rafraîchir"}
+						</button>
+						{(catalog?.installUrl || ghStatus?.installUrl) && (
+							<a
+								className="btn btn-primary btn-sm"
+								href={catalog?.installUrl || ghStatus?.installUrl}
+								target="_blank"
+								rel="noopener noreferrer"
+							>
+								+ Installer sur une autre org ↗
+							</a>
+						)}
+					</div>
+				</div>
+
+				{catalog?.error && (
+					<div className="gate-reason-box fail" style={{ marginBottom: 12 }}>
+						<strong>Erreur de lecture du catalogue GitHub</strong>
+						<span>{catalog.error}</span>
+					</div>
+				)}
+
+				{catalog?.authMode !== "github-app" ? (
+					<div
+						style={{
+							padding: 14,
+							borderRadius: 10,
+							background: "var(--shell)",
+							border: "1px solid var(--line)",
+							fontSize: 12.5,
+							color: "var(--text-2)",
+							display: "flex",
+							flexDirection: "column",
+							gap: 6,
+						}}
+					>
+						<strong style={{ color: "var(--text-hi)" }}>
+							En attente des secrets GitHub App sur le Worker
+						</strong>
+						<span>
+							Une fois les 4 secrets scellés (via le workflow CI{" "}
+							<code className="mono">Deploy Rusuban Cloud</code> ou{" "}
+							<code className="mono">wrangler secret bulk</code>) et l&apos;App passée en mode{" "}
+							<strong>Public</strong> sur GitHub pour autoriser tes organisations, toutes tes
+							organisations et dépôts sélectionnés apparaîtront ici en 1 clic.
+						</span>
+					</div>
+				) : installations.length === 0 ? (
+					<div
+						style={{
+							padding: 14,
+							borderRadius: 10,
+							background: "var(--shell)",
+							border: "1px solid var(--line)",
+							fontSize: 12.5,
+							color: "var(--text-2)",
+						}}
+					>
+						Aucune organisation ou compte GitHub n&apos;a encore installé cette GitHub App. Clique
+						sur <strong>+ Installer sur une autre org ↗</strong> pour choisir tes organisations et
+						les dépôts autorisés.
+					</div>
+				) : (
+					<div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+						<div
+							style={{
+								display: "flex",
+								flexWrap: "wrap",
+								alignItems: "center",
+								justifyContent: "space-between",
+								gap: 10,
+							}}
+						>
+							<div className="chip-row">
+								<button
+									type="button"
+									className="chip"
+									aria-pressed={selectedOrg === "all"}
+									onClick={() => setSelectedOrg("all")}
+								>
+									Toutes ({installations.length})
+								</button>
+								{installations.map((inst) => (
+									<button
+										key={inst.id}
+										type="button"
+										className="chip"
+										aria-pressed={selectedOrg === inst.accountLogin}
+										onClick={() => setSelectedOrg(inst.accountLogin)}
+									>
+										{inst.accountLogin} ({inst.repositories.length})
+									</button>
+								))}
+							</div>
+							<input
+								type="search"
+								value={repoQuery}
+								onChange={(e) => setRepoQuery(e.target.value)}
+								placeholder="Filtrer un dépôt..."
+								aria-label="Filtrer les dépôts GitHub"
+								style={{
+									minWidth: 200,
+									padding: "6px 10px",
+									borderRadius: 8,
+									border: "1px solid var(--line-hi)",
+									background: "var(--shell)",
+									color: "var(--text-hi)",
+									fontSize: 12.5,
+								}}
+							/>
+						</div>
+
+						{filteredInstallations.map((inst) => {
+							const repos = inst.repositories.filter(
+								(r) =>
+									!normalizedQuery ||
+									r.fullName.toLowerCase().includes(normalizedQuery) ||
+									r.description.toLowerCase().includes(normalizedQuery),
+							);
+							return (
+								<div
+									key={inst.id}
+									style={{
+										border: "1px solid var(--line)",
+										borderRadius: 12,
+										padding: 12,
+										background: "var(--shell)",
+										display: "flex",
+										flexDirection: "column",
+										gap: 10,
+									}}
+								>
+									<div
+										style={{
+											display: "flex",
+											flexWrap: "wrap",
+											alignItems: "center",
+											justifyContent: "space-between",
+											gap: 8,
+										}}
+									>
+										<div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+											<strong style={{ color: "var(--text-hi)", fontSize: 13.5 }}>
+												{inst.accountLogin}
+											</strong>
+											<span className="tag">
+												{inst.accountType === "Organization" ? "Organisation" : "Personnel"}
+											</span>
+											<span className="tag blue">
+												{inst.repositorySelection === "all"
+													? "Tous les dépôts"
+													: "Dépôts sélectionnés"}
+											</span>
+										</div>
+										<a
+											className="btn btn-sm"
+											href={inst.htmlUrl}
+											target="_blank"
+											rel="noopener noreferrer"
+										>
+											Modifier les dépôts autorisés sur GitHub ↗
+										</a>
+									</div>
+
+									{inst.error && (
+										<div style={{ fontSize: 12, color: "var(--red)" }}>{inst.error}</div>
+									)}
+
+									{repos.length === 0 ? (
+										<div style={{ fontSize: 12, color: "var(--text-3)" }}>
+											Aucun dépôt ne correspond au filtre dans {inst.accountLogin}.
+										</div>
+									) : (
+										<div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+											{repos.map((repo) => {
+												const active = Boolean(repo.registeredProjectId);
+												const isBusy = busyRepo === repo.fullName;
+												const chosenMode = modeByRepo[repo.fullName] ?? "release-train";
+												return (
+													<div
+														key={repo.id}
+														className="plugin-row"
+														style={{ alignItems: "center", flexWrap: "wrap", gap: 10 }}
+													>
+														<div style={{ minWidth: 200, flex: "1 1 240px" }}>
+															<div
+																style={{
+																	display: "flex",
+																	alignItems: "center",
+																	gap: 6,
+																	flexWrap: "wrap",
+																}}
+															>
+																<a
+																	href={repo.htmlUrl}
+																	target="_blank"
+																	rel="noopener noreferrer"
+																	className="mono"
+																	style={{
+																		color: "var(--text-hi)",
+																		fontWeight: 600,
+																		fontSize: 12.5,
+																		textDecoration: "none",
+																	}}
+																>
+																	{repo.fullName}
+																</a>
+																<span className="tag">{repo.private ? "Privé" : "Public"}</span>
+																<span className="tag mono">{repo.defaultBranch}</span>
+																{repo.archived && <span className="tag amber">Archivé</span>}
+															</div>
+															{repo.description && (
+																<div
+																	style={{
+																		fontSize: 11.5,
+																		color: "var(--text-3)",
+																		marginTop: 2,
+																	}}
+																>
+																	{repo.description}
+																</div>
+															)}
+														</div>
+
+														<div
+															style={{
+																display: "flex",
+																alignItems: "center",
+																gap: 6,
+																flexWrap: "wrap",
+															}}
+														>
+															{active && repo.registeredProjectId ? (
+																<>
+																	<span className="tag green mono">
+																		Actif · {repo.registeredProjectId}
+																	</span>
+																	<button
+																		type="button"
+																		className="btn btn-sm"
+																		onClick={() => onSelectProject(repo.registeredProjectId ?? "")}
+																	>
+																		Ouvrir
+																	</button>
+																	<button
+																		type="button"
+																		className="btn btn-sm btn-reject"
+																		disabled={isBusy}
+																		onClick={() =>
+																			void handleRemove(
+																				repo.registeredProjectId ?? "",
+																				repo.fullName,
+																			)
+																		}
+																	>
+																		{isBusy ? "..." : "Retirer"}
+																	</button>
+																</>
+															) : (
+																<>
+																	<select
+																		aria-label={`Mode de workflow pour ${repo.fullName}`}
+																		value={chosenMode}
+																		onChange={(e) =>
+																			setModeByRepo((prev) => ({
+																				...prev,
+																				[repo.fullName]: e.target.value as WorkflowMode,
+																			}))
+																		}
+																		style={{
+																			padding: "5px 8px",
+																			borderRadius: 7,
+																			border: "1px solid var(--line-hi)",
+																			background: "var(--surface)",
+																			color: "var(--text-hi)",
+																			fontSize: 11.5,
+																		}}
+																	>
+																		<option value="release-train">Release Train</option>
+																		<option value="continuous">Continu</option>
+																	</select>
+																	<button
+																		type="button"
+																		className="btn btn-primary btn-sm"
+																		disabled={isBusy}
+																		onClick={() => void handleActivate(repo)}
+																	>
+																		{isBusy ? "Activation..." : "+ Activer dans Rusuban"}
+																	</button>
+																</>
+															)}
+														</div>
+													</div>
+												);
+											})}
+										</div>
+									)}
+								</div>
+							);
+						})}
+					</div>
+				)}
+			</section>
+
+			{/* 3. Mode de workflow + Merge Switch + Import local */}
 			<section className="qc-grid-2" aria-label="Mode de workflow et gouvernance">
 				<article
 					className="card-panel"
@@ -315,7 +731,7 @@ export function PluginsRulesView({
 				</article>
 			</section>
 
-			{/* 3. Règles .rusuban/ chargées depuis la branche par défaut */}
+			{/* 4. Règles .rusuban/ chargées depuis la branche par défaut */}
 			<section className="card-panel" aria-label="Règles .rusuban du dépôt">
 				<div
 					style={{

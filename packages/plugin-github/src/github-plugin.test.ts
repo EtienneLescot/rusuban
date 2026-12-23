@@ -28,8 +28,88 @@ describe("@rusuban/plugin-github", () => {
 		expect(manifest.redirect_url).toBe("https://cloud.example.com/api/v1/plugins/github/callback");
 		expect(manifest.default_permissions.pull_requests).toBe("write");
 		expect(manifest.default_permissions.actions).toBe("write");
+		expect(manifest.public).toBe(true);
 		expect(manifest.default_events).toContain("pull_request");
 		expect(manifest.default_events).toContain("check_suite");
+	});
+
+	it("lists installed organizations and repositories while respecting allowedOwners filter", async () => {
+		const pair = generateKeyPairSync("rsa", { modulusLength: 2048 });
+		const pkcs8Pem = pair.privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+
+		const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+			const url = String(input);
+			if (url.endsWith("/app/installations?per_page=100")) {
+				return new Response(
+					JSON.stringify([
+						{
+							id: 101,
+							app_slug: "rusuban-cloud",
+							repository_selection: "selected",
+							account: { login: "org-alpha", type: "Organization" },
+						},
+						{
+							id: 202,
+							app_slug: "rusuban-cloud",
+							repository_selection: "selected",
+							account: { login: "org-blocked", type: "Organization" },
+						},
+					]),
+					{ status: 200 },
+				);
+			}
+			if (url.endsWith("/app/installations/101/access_tokens")) {
+				return new Response(
+					JSON.stringify({ token: "ghs_inst_101", expires_at: "2030-01-01T00:00:00Z" }),
+					{ status: 201 },
+				);
+			}
+			if (url.includes("/installation/repositories?per_page=100&page=1")) {
+				return new Response(
+					JSON.stringify({
+						total_count: 2,
+						repositories: [
+							{
+								id: 1,
+								name: "desktop-app",
+								full_name: "org-alpha/desktop-app",
+								owner: { login: "org-alpha" },
+								default_branch: "main",
+								private: false,
+								description: "Desktop app",
+								html_url: "https://github.com/org-alpha/desktop-app",
+							},
+							{
+								id: 2,
+								name: "web-portal",
+								full_name: "org-alpha/web-portal",
+								owner: { login: "org-alpha" },
+								default_branch: "main",
+								private: true,
+								description: "Web portal",
+								html_url: "https://github.com/org-alpha/web-portal",
+							},
+						],
+					}),
+					{ status: 200 },
+				);
+			}
+			return new Response("Not found", { status: 404 });
+		});
+
+		const plugin = new GitHubHostPlugin({
+			appId: "999001",
+			privateKeyPem: pkcs8Pem,
+			fetchImpl: fetchMock as unknown as typeof fetch,
+		});
+
+		const catalog = await plugin.auth.listCatalog(["org-alpha"]);
+		expect(catalog).toHaveLength(1);
+		expect(catalog[0]?.accountLogin).toBe("org-alpha");
+		expect(catalog[0]?.repositories.map((r) => r.fullName)).toEqual([
+			"org-alpha/desktop-app",
+			"org-alpha/web-portal",
+		]);
 	});
 
 	it("reads .rusuban/rules/*.md and locks.json from default branch and parses webhooks", async () => {

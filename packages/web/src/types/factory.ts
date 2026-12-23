@@ -363,7 +363,9 @@ export interface GitHubPluginStatus {
 	authMode: "github-app" | "token" | "unconfigured";
 	appIdConfigured: boolean;
 	appSlug: string;
+	allowedOwners?: string[];
 	installUrl: string;
+	appSettingsUrl?: string;
 	setupUrl: string;
 	webhookUrl: string;
 	installations: Array<{
@@ -371,8 +373,47 @@ export interface GitHubPluginStatus {
 		accountLogin: string;
 		accountType: string;
 		appSlug?: string;
+		repositorySelection?: "all" | "selected";
+		htmlUrl?: string;
 	}>;
 	installationError?: string;
+}
+
+export interface GitHubCatalogRepo {
+	id: number;
+	name: string;
+	fullName: string;
+	owner: string;
+	defaultBranch: string;
+	private: boolean;
+	description: string;
+	htmlUrl: string;
+	archived: boolean;
+	installationId: number;
+	registeredProjectId: string | null;
+	workflowMode: WorkflowMode | null;
+}
+
+export interface GitHubCatalogInstallation {
+	id: number;
+	accountLogin: string;
+	accountType: string;
+	appSlug?: string;
+	repositorySelection: "all" | "selected";
+	htmlUrl: string;
+	avatarUrl?: string;
+	repositories: GitHubCatalogRepo[];
+	error?: string;
+}
+
+export interface GitHubCatalogResponse {
+	authMode: "github-app" | "token" | "unconfigured";
+	appSlug: string;
+	allowedOwners: string[];
+	installUrl: string;
+	appSettingsUrl: string;
+	installations: GitHubCatalogInstallation[];
+	error?: string;
 }
 
 export interface CutRcResponse {

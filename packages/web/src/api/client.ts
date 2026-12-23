@@ -4,6 +4,7 @@ import type {
 	DashboardOverview,
 	EnrollTokenResponse,
 	FeaturePipelineItem,
+	GitHubCatalogResponse,
 	GitHubPluginStatus,
 	ProjectSummary,
 	RcReleaseCampaign,
@@ -369,6 +370,77 @@ export async function fetchGitHubPluginStatus(demoMode: boolean): Promise<GitHub
 	});
 	await throwIfNotOk(res);
 	return (await res.json()) as GitHubPluginStatus;
+}
+
+export async function fetchGitHubCatalog(demoMode: boolean): Promise<GitHubCatalogResponse> {
+	if (demoMode) {
+		return {
+			authMode: "github-app",
+			appSlug: "rusuban-cloud-demo",
+			allowedOwners: [],
+			installUrl: "https://github.com/apps/rusuban-cloud-demo/installations/new",
+			appSettingsUrl: "https://github.com/settings/apps/rusuban-cloud-demo/advanced",
+			installations: [
+				{
+					id: 1,
+					accountLogin: "example-org",
+					accountType: "Organization",
+					appSlug: "rusuban-cloud-demo",
+					repositorySelection: "selected",
+					htmlUrl: "https://github.com/organizations/example-org/settings/installations/1",
+					repositories: [
+						{
+							id: 101,
+							name: "desktop-app",
+							fullName: "example-org/desktop-app",
+							owner: "example-org",
+							defaultBranch: "main",
+							private: false,
+							description: "Application desktop multi-OS",
+							htmlUrl: "https://github.com/example-org/desktop-app",
+							archived: false,
+							installationId: 1,
+							registeredProjectId: "sample-desktop",
+							workflowMode: "release-train",
+						},
+						{
+							id: 102,
+							name: "cloud-portal",
+							fullName: "example-org/cloud-portal",
+							owner: "example-org",
+							defaultBranch: "main",
+							private: true,
+							description: "Portail SaaS en livraison continue",
+							htmlUrl: "https://github.com/example-org/cloud-portal",
+							archived: false,
+							installationId: 1,
+							registeredProjectId: null,
+							workflowMode: null,
+						},
+					],
+				},
+			],
+		};
+	}
+	const res = await fetch("/api/v1/plugins/github/catalog", {
+		headers: { Accept: "application/json" },
+	});
+	await throwIfNotOk(res);
+	return (await res.json()) as GitHubCatalogResponse;
+}
+
+export async function unregisterProjectApi(
+	projectId: string,
+	demoMode: boolean,
+): Promise<{ ok: boolean }> {
+	if (demoMode) {
+		return { ok: true };
+	}
+	const res = await fetch(`/api/v1/projects/${encodeURIComponent(projectId)}`, {
+		method: "DELETE",
+	});
+	await throwIfNotOk(res);
+	return { ok: true };
 }
 
 export async function syncProjectSourceApi(

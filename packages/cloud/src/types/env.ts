@@ -51,6 +51,7 @@ export interface CloudEnv {
 	GITHUB_APP_ID?: string;
 	GITHUB_APP_PRIVATE_KEY?: string;
 	GITHUB_APP_SLUG?: string;
+	GITHUB_ALLOWED_OWNERS?: string;
 	RUNNER_BOOTSTRAP_SECRET?: string;
 	CI_AUTH_TOKEN?: string;
 	MCP_AUTH_SECRET?: string;

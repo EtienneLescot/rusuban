@@ -86,6 +86,20 @@ export async function registerProject(
 	return { id, name, repo, defaultBranch, workflowMode };
 }
 
+export async function unregisterProject(
+	env: CloudEnv,
+	projectId: string,
+): Promise<{ deleted: boolean }> {
+	const id = normalizeProjectSlug(projectId);
+	if (!id) return { deleted: false };
+	try {
+		const res = await env.DB.prepare("DELETE FROM projects WHERE id = ?").bind(id).run();
+		return { deleted: (res.meta?.changes ?? 0) > 0 };
+	} catch {
+		return { deleted: false };
+	}
+}
+
 export async function ensureProjectInD1(
 	env: CloudEnv,
 	projectId: string,

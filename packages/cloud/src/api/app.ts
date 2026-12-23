@@ -10,6 +10,8 @@ import { buildLiveDashboardOverview } from "../lib/dashboard-adapter.js";
 import {
 	createGitHubPluginFromEnv,
 	findProjectIdByRepo,
+	isGitHubOwnerAllowed,
+	parseAllowedGitHubOwners,
 	renderGitHubCallbackHtml,
 	renderGitHubSetupHtml,
 	syncProjectWithGitHub,
@@ -20,6 +22,7 @@ import {
 	ensureProjectInD1,
 	listRegisteredProjects,
 	registerProject,
+	unregisterProject,
 } from "../lib/projects-store.js";
 import {
 	sanitizeArtifactFilename,
@@ -32,7 +35,7 @@ import {
 	authenticateHumanRequest,
 	type JwksFetcher,
 } from "../middleware/auth.js";
-import type { AuthPrincipal, CloudEnv, RunnerOs } from "../types/env.js";
+import type { AuthPrincipal, CloudEnv, RunnerOs, WorkflowMode } from "../types/env.js";
 
 export interface AppVariables {
 	principal?: AuthPrincipal;
@@ -270,16 +273,23 @@ export function createApiApp(options: ApiAppOptions = {}): OpenAPIHono<{
 
 			const plugin = createGitHubPluginFromEnv(c.env);
 			const origin = new URL(c.req.url).origin;
+			const allowedOwners = parseAllowedGitHubOwners(c.env.GITHUB_ALLOWED_OWNERS);
 			let installations: Array<{
 				id: number;
 				accountLogin: string;
 				accountType: string;
 				appSlug?: string;
+				repositorySelection?: "all" | "selected";
+				htmlUrl?: string;
 			}> = [];
 			let installationError: string | undefined;
 			if (plugin.auth.mode === "github-app") {
 				try {
-					installations = await plugin.auth.listInstallations();
+					const rawInstalls = await plugin.auth.listInstallations();
+					installations =
+						allowedOwners.length > 0
+							? rawInstalls.filter((i) => allowedOwners.includes(i.accountLogin.toLowerCase()))
+							: rawInstalls;
 				} catch (err) {
 					installationError = err instanceof Error ? err.message : String(err);
 				}
@@ -291,13 +301,89 @@ export function createApiApp(options: ApiAppOptions = {}): OpenAPIHono<{
 				authMode: plugin.auth.mode,
 				appIdConfigured: Boolean(c.env.GITHUB_APP_ID),
 				appSlug: slug,
+				allowedOwners,
 				installUrl: slug
 					? `https://github.com/apps/${encodeURIComponent(slug)}/installations/new`
+					: "",
+				appSettingsUrl: slug
+					? `https://github.com/settings/apps/${encodeURIComponent(slug)}/advanced`
 					: "",
 				setupUrl: `${origin}/api/v1/plugins/github/setup`,
 				webhookUrl: `${origin}/api/v1/webhooks/github`,
 				installations,
 				...(installationError ? { installationError } : {}),
+			});
+		},
+	);
+
+	app.openapi(
+		createRoute({
+			method: "get",
+			path: "/api/v1/plugins/github/catalog",
+			tags: ["Plugins"],
+			responses: {
+				200: {
+					description: "Installed GitHub organizations/accounts and their authorized repositories",
+					content: { "application/json": { schema: z.record(z.string(), z.unknown()) } },
+				},
+				401: { description: "Unauthorized" },
+			},
+		}),
+		async (c) => {
+			const denied = await requireHuman(c);
+			if (denied) return denied;
+
+			const plugin = createGitHubPluginFromEnv(c.env);
+			const allowedOwners = parseAllowedGitHubOwners(c.env.GITHUB_ALLOWED_OWNERS);
+			const registeredProjects = await listRegisteredProjects(c.env);
+			const byRepo = new Map(
+				registeredProjects.filter((p) => p.repo).map((p) => [p.repo.toLowerCase(), p]),
+			);
+
+			let installations: Array<
+				Awaited<ReturnType<typeof plugin.auth.listCatalog>>[number] & {
+					repositories: Array<
+						Awaited<ReturnType<typeof plugin.auth.listCatalog>>[number]["repositories"][number] & {
+							registeredProjectId: string | null;
+							workflowMode: WorkflowMode | null;
+						}
+					>;
+				}
+			> = [];
+			let error: string | undefined;
+
+			if (plugin.auth.mode === "github-app") {
+				try {
+					const rawCatalog = await plugin.auth.listCatalog(allowedOwners);
+					installations = rawCatalog.map((inst) => ({
+						...inst,
+						repositories: inst.repositories.map((repo) => {
+							const existing = byRepo.get(repo.fullName.toLowerCase());
+							return {
+								...repo,
+								registeredProjectId: existing?.id ?? null,
+								workflowMode: existing?.workflowMode ?? null,
+							};
+						}),
+					}));
+				} catch (err) {
+					error = err instanceof Error ? err.message : String(err);
+				}
+			}
+
+			const slug = c.env.GITHUB_APP_SLUG || installations[0]?.appSlug || "";
+			return c.json({
+				authMode: plugin.auth.mode,
+				appSlug: slug,
+				allowedOwners,
+				installUrl: slug
+					? `https://github.com/apps/${encodeURIComponent(slug)}/installations/new`
+					: "",
+				appSettingsUrl: slug
+					? `https://github.com/settings/apps/${encodeURIComponent(slug)}/advanced`
+					: "",
+				installations,
+				...(error ? { error } : {}),
 			});
 		},
 	);
@@ -626,6 +712,42 @@ export function createApiApp(options: ApiAppOptions = {}): OpenAPIHono<{
 			});
 
 			return c.json({ ok: true, project }, 201);
+		},
+	);
+
+	app.openapi(
+		createRoute({
+			method: "delete",
+			path: "/api/v1/projects/{id}",
+			tags: ["Projects"],
+			request: {
+				params: z.object({ id: z.string().min(1) }),
+			},
+			responses: {
+				200: {
+					description: "Project unregistered from Rusuban Cloud workspace",
+					content: { "application/json": { schema: z.record(z.string(), z.unknown()) } },
+				},
+				401: { description: "Unauthorized" },
+			},
+		}),
+		async (c) => {
+			const denied = await requireHuman(c);
+			if (denied) return denied;
+
+			const { id } = c.req.valid("param");
+			const principal = c.get("principal");
+			const result = await unregisterProject(c.env, id);
+			await recordAuditLog(c.env, {
+				projectId: id,
+				actor: principal?.actor ?? "unknown",
+				actorRole: principal?.role ?? "owner",
+				action: "project.unregister",
+				targetType: "project",
+				targetId: id,
+				payload: result,
+			});
+			return c.json({ ok: true, id, ...result });
 		},
 	);
 
@@ -1169,18 +1291,25 @@ export function createApiApp(options: ApiAppOptions = {}): OpenAPIHono<{
 			}
 
 			const repoObj = payload.repository as { name?: string; full_name?: string } | undefined;
+			if (
+				repoObj?.full_name &&
+				!isGitHubOwnerAllowed(repoObj.full_name, c.env.GITHUB_ALLOWED_OWNERS)
+			) {
+				return c.json({ ok: true, event, deliveryId, ignored: true });
+			}
 			const plugin = createGitHubPluginFromEnv(c.env);
 			const parsedEvent = plugin.parseWebhookEvent(event, payload);
 			const matchedProjectId = repoObj?.full_name
 				? await findProjectIdByRepo(c.env, repoObj.full_name)
 				: null;
-			const projectId = matchedProjectId || repoObj?.name || "default";
 
 			if (event === "check_suite" || event === "workflow_run") {
 				const ref = parsedEvent.headBranch;
 				const conclusion = parsedEvent.ciConclusion;
-				if (ref && conclusion) {
-					await c.env.PROJECT_DO.getByName(projectId).markFeatureChecks(ref, {
+				const targetProjectId =
+					matchedProjectId || (!repoObj?.full_name ? repoObj?.name || "default" : null);
+				if (ref && conclusion && targetProjectId) {
+					await c.env.PROJECT_DO.getByName(targetProjectId).markFeatureChecks(ref, {
 						ciGreen: conclusion === "success",
 					});
 				}
@@ -1201,7 +1330,7 @@ export function createApiApp(options: ApiAppOptions = {}): OpenAPIHono<{
 			}
 
 			await recordAuditLog(c.env, {
-				projectId,
+				projectId: matchedProjectId || repoObj?.name || "default",
 				actor: "github-webhook",
 				actorRole: "ci",
 				action: `github.${event}`,

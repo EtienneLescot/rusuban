@@ -5,6 +5,25 @@ import {
 } from "@rusuban/plugin-github";
 import type { CloudEnv } from "../types/env.js";
 
+export function parseAllowedGitHubOwners(raw?: string): string[] {
+	if (!raw?.trim()) return [];
+	return [
+		...new Set(
+			raw
+				.split(/[,\s]+/)
+				.map((s) => s.trim().toLowerCase())
+				.filter(Boolean),
+		),
+	];
+}
+
+export function isGitHubOwnerAllowed(ownerOrRepo: string, rawAllowlist?: string): boolean {
+	const allowed = parseAllowedGitHubOwners(rawAllowlist);
+	if (allowed.length === 0) return true;
+	const owner = ownerOrRepo.split("/")[0]?.trim().toLowerCase() ?? "";
+	return Boolean(owner && allowed.includes(owner));
+}
+
 export function createGitHubPluginFromEnv(env: CloudEnv): GitHubHostPlugin {
 	return new GitHubHostPlugin({
 		appId: env.GITHUB_APP_ID,
@@ -191,7 +210,7 @@ export function renderGitHubSetupHtml(origin: string, appName?: string): string 
 <body>
   <div class="card">
     <h1>Créer la GitHub App Rusuban Cloud (1 clic)</h1>
-    <p>Ce manifeste pré-remplit automatiquement le webhook <code>${escapeHtml(manifest.hook_attributes.url)}</code>, les permissions granulaires (PRs, Issues, Actions, Checks, Contents read-only) et tous les événements nécessaires à la réconciliation open source.</p>
+    <p>Ce manifeste pré-remplit automatiquement le webhook <code>${escapeHtml(manifest.hook_attributes.url)}</code>, les permissions granulaires (PRs, Issues, Actions, Checks, Contents read-only) et active le mode multi-organisations (<code>public: true</code>) afin de pouvoir l&apos;installer sur ton compte personnel ET tes organisations GitHub en choisissant les dépôts exacts. Rusuban Cloud ignore tous les webhooks des dépôts non activés dans ton espace.</p>
     <form action="https://github.com/settings/apps/new" method="post">
       <input type="hidden" name="manifest" value="${manifestJson}" />
       <button type="submit">Créer la GitHub App sur GitHub ↗</button>
@@ -243,7 +262,7 @@ export function renderGitHubCallbackHtml(origin: string, app: GitHubAppConversio
       <a class="btn primary" href="${escapeHtml(installUrl)}" target="_blank" rel="noopener noreferrer">Installer sur mes dépôts GitHub ↗</a>
       <a class="btn secondary" href="${escapeHtml(origin)}">Retour au dashboard Rusuban Cloud</a>
     </div>
-    <p><strong>Étape 2 :</strong> Scelle ces 4 secrets dans Cloudflare Worker via <code>wrangler secret bulk</code> (affiché une seule fois, jamais stocké en clair côté serveur) :</p>
+    <p><strong>Étape 2 :</strong> Scelle ces 4 secrets dans Cloudflare Worker — soit automatiquement via le workflow CI <code>Deploy Rusuban Cloud</code> (en les déposant dans <code>Settings → Environments → production</code> sur GitHub), soit localement via <code>wrangler secret bulk</code> :</p>
     <pre id="secrets-json">${escapeHtml(secretsTemplate)}</pre>
     <div class="row">
       <button type="button" class="btn secondary" onclick="navigator.clipboard.writeText(document.getElementById('secrets-json').textContent)">Copier le JSON pour wrangler secret bulk</button>
