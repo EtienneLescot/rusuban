@@ -85,7 +85,7 @@ $supervisorCmd = "`"$nodeBin`" `"$installDir\dist\cli-supervisor.js`" --cloud-ur
 $serviceName = "RusubanSupervisor"
 $wrapperBat = Join-Path $configDir "supervisor-service.cmd"
 Set-Content -LiteralPath $wrapperBat -Value "@echo off`r`nset RUSUBAN_OS_CONTROL=root-daemon`r`n$supervisorCmd`r`n" -Encoding ascii
-icacls $wrapperBat /inheritance:r /grant:r "SYSTEM:(F)" "Administrators:(F)" | Out-Null
+icacls $wrapperBat /inheritance:r /grant:r "*S-1-5-18:(F)" "*S-1-5-32-544:(F)" | Out-Null
 $nssm = Get-Command nssm -ErrorAction SilentlyContinue
 if ($nssm) {
 	if (Get-Service -Name $serviceName -ErrorAction SilentlyContinue) {
