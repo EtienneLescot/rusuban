@@ -1,3 +1,8 @@
 node_modules/
 test-results/
 playwright-report/
+packages/*/dist/
+packages/*/node_modules/
+packages/*/.wrangler/
+packages/*/.cf/
+packages/*/*.tsbuildinfo

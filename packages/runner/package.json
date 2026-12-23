@@ -1,0 +1,50 @@
+{
+	"name": "@rusuban/runner",
+	"version": "0.1.0",
+	"private": true,
+	"description": "Cloud-first zero-friction QA & dev runner daemon for Rusuban",
+	"license": "MIT",
+	"type": "module",
+	"main": "./dist/index.js",
+	"types": "./dist/index.d.ts",
+	"exports": {
+		".": {
+			"types": "./dist/index.d.ts",
+			"import": "./dist/index.js"
+		},
+		"./supervisor": {
+			"types": "./dist/supervisor.d.ts",
+			"import": "./dist/supervisor.js"
+		},
+		"./gui-agent": {
+			"types": "./dist/gui-agent.d.ts",
+			"import": "./dist/gui-agent.js"
+		}
+	},
+	"bin": {
+		"rusuban-supervisor": "./dist/cli-supervisor.js",
+		"rusuban-gui-agent": "./dist/cli-gui-agent.js"
+	},
+	"files": [
+		"dist",
+		"bootstrap"
+	],
+	"engines": {
+		"node": ">=22"
+	},
+	"scripts": {
+		"build": "tsc -p tsconfig.json",
+		"typecheck": "tsc -p tsconfig.json --noEmit",
+		"test": "vitest run",
+		"lint": "biome check src package.json tsconfig.json vitest.config.ts"
+	},
+	"dependencies": {
+		"@rusuban/protocol": "*",
+		"zod": "^3.24.2"
+	},
+	"devDependencies": {
+		"@types/node": "^22.15.3",
+		"typescript": "^5.8.2",
+		"vitest": "^3.1.1"
+	}
+}

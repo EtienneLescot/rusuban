@@ -1,0 +1,299 @@
+import {
+	assertMcpResourceAccess,
+	assertMcpToolAccess,
+	evaluateRcGate,
+	Fr091ViolationError,
+	filterCatalogForRole,
+	getMcpRoleProfile,
+	isForbiddenFr091Tool,
+	isMcpResourceAllowed,
+	isMcpToolAllowed,
+	MCP_FORBIDDEN_FR091_TOOLS,
+	MCP_RESOURCE_TEMPLATES,
+	MCP_ROLE_PROFILES,
+	MCP_TOOL_NAMES,
+	McpAccessDeniedError,
+	type McpRole,
+	evaluateFeatureGate as protocolEvaluateFeatureGate,
+	redactEvidenceForRole as protocolRedactEvidenceForRole,
+	type RcMatrixCell,
+	type RcVerdictKind,
+	type WorkflowPhase,
+	type WorkflowTier,
+} from "@rusuban/protocol";
+import type {
+	EvidenceBundleRecord,
+	HoldoutScenarioRecord,
+	RcScenarioCell,
+	RcScenarioRow,
+} from "../durable-objects/project.js";
+import type { RunnerOs, SdlcPhase, Tier } from "../types/env.js";
+
+export {
+	assertMcpResourceAccess,
+	assertMcpToolAccess,
+	evaluateRcGate,
+	Fr091ViolationError,
+	filterCatalogForRole,
+	getMcpRoleProfile,
+	isForbiddenFr091Tool,
+	isMcpResourceAllowed,
+	isMcpToolAllowed,
+	MCP_FORBIDDEN_FR091_TOOLS,
+	MCP_RESOURCE_TEMPLATES,
+	MCP_ROLE_PROFILES,
+	MCP_TOOL_NAMES,
+	McpAccessDeniedError,
+};
+
+export interface GateCheckResult {
+	id: string;
+	label: string;
+	rule: string;
+	passed: boolean;
+	blockingReason?: string;
+	checkedAt: string;
+}
+
+export interface FeatureGateContext {
+	featureId: string;
+	projectId: string;
+	title: string;
+	tier: Tier;
+	phase: SdlcPhase;
+	hasApprovedBriefCard: boolean;
+	hasApprovedMockupCard: boolean;
+	hasApprovedSpecCard: boolean;
+	openCardIds?: string[];
+	ciGreen: boolean;
+	qaCriticalPassed: boolean;
+	rcVerdict?: RcVerdictKind;
+}
+
+const TIER_PHASE_ORDER: Record<Tier, readonly SdlcPhase[]> = {
+	0: ["discovery", "dev", "ci", "rc", "delivered"],
+	1: ["discovery", "spec", "dev", "ci", "qa_critical", "rc", "delivered"],
+	2: ["discovery", "mockup", "spec", "dev", "ci", "qa_critical", "rc", "delivered"],
+};
+
+export function evaluateFeatureGateForDo(
+	ctx: FeatureGateContext,
+	nowIso = new Date().toISOString(),
+): {
+	canAdvance: boolean;
+	nextPhase: SdlcPhase | null;
+	checks: GateCheckResult[];
+	blockingReasons: string[];
+} {
+	const order = TIER_PHASE_ORDER[ctx.tier];
+	const idx = order.indexOf(ctx.phase);
+	const nextPhase = idx >= 0 && idx + 1 < order.length ? (order[idx + 1] ?? null) : null;
+	if (!nextPhase) {
+		return { canAdvance: false, nextPhase: null, checks: [], blockingReasons: [] };
+	}
+
+	const evaluation = protocolEvaluateFeatureGate(
+		{
+			id: ctx.featureId,
+			projectId: ctx.projectId,
+			title: ctx.title,
+			tier: ctx.tier as WorkflowTier,
+			phase: ctx.phase as WorkflowPhase,
+			artifacts: { evidenceBundleIds: [] },
+			openCardIds: ctx.openCardIds ?? [],
+			createdAt: nowIso,
+			updatedAt: nowIso,
+		},
+		nextPhase as WorkflowPhase,
+		{
+			briefApproved: ctx.hasApprovedBriefCard,
+			mockupApproved: ctx.hasApprovedMockupCard,
+			specApproved: ctx.hasApprovedSpecCard,
+			implementationReady: true,
+			ciGreen: ctx.ciGreen,
+			refractPassed: ctx.qaCriticalPassed,
+			e2eCriticalPassed: ctx.qaCriticalPassed,
+			rcVerdict: ctx.rcVerdict,
+			now: nowIso,
+		},
+	);
+
+	const checks: GateCheckResult[] = evaluation.checks.map((c) => ({
+		id: c.id,
+		label: c.label,
+		rule: c.reason,
+		passed: c.status === "pass" || c.status === "skipped",
+		blockingReason: c.status === "fail" || c.status === "pending" ? c.reason : undefined,
+		checkedAt: evaluation.evaluatedAt,
+	}));
+
+	return {
+		canAdvance: evaluation.passed,
+		nextPhase,
+		checks,
+		blockingReasons: evaluation.blockingReasons,
+	};
+}
+
+export function redactEvidenceForRole(
+	role: McpRole,
+	bundle: EvidenceBundleRecord,
+	holdoutIds: ReadonlySet<string>,
+): EvidenceBundleRecord {
+	const profile = getMcpRoleProfile(role);
+	if (profile.canViewHoldouts || !holdoutIds.has(bundle.scenarioId)) {
+		return bundle;
+	}
+	const protocolBundle = protocolRedactEvidenceForRole(
+		role,
+		{
+			bundleId: bundle.id,
+			project: bundle.projectId,
+			ref: bundle.featureRef || bundle.scenarioId,
+			releaseTag: bundle.releaseTag || undefined,
+			binarySha256: bundle.binarySha256,
+			platform: bundle.platform,
+			engine: bundle.engine,
+			artifacts: bundle.artifacts.map((a, idx) => ({
+				id: `art_${idx}`,
+				kind: a.kind,
+				scenarioId: bundle.scenarioId,
+				r2Key: a.r2Key,
+				url: a.mediaUrl,
+				mimeType: a.contentType ?? "application/octet-stream",
+				sizeBytes: a.sizeBytes,
+			})),
+			mechanicalChecks: [
+				{
+					id: "mc_summary",
+					name: bundle.title || bundle.scenarioId,
+					scenarioId: bundle.scenarioId,
+					status: bundle.passed ? "passed" : "failed",
+					durationMs: Math.round(bundle.durationSec * 1000),
+				},
+			],
+			criticalReview: bundle.criticalReview
+				? {
+						reviewer: "qa-critic",
+						satisfactionScore: bundle.criticalReview.satisfactionScore,
+						summary: "Critical review",
+						passed: bundle.passed,
+						defects: bundle.criticalReview.defects.map((d) => ({
+							id: d.id,
+							scenarioId: bundle.scenarioId,
+							severity: d.severity,
+							title: d.summary,
+							description: d.summary,
+							videoTimestampSec: d.timestampSec,
+						})),
+						reviewedAt: bundle.createdAt,
+					}
+				: undefined,
+			createdAt: bundle.createdAt,
+		},
+		holdoutIds,
+	);
+
+	return {
+		...bundle,
+		title: "[REDACTED HOLDOUT SCENARIO]",
+		artifacts: [],
+		mechanicalChecks: { redacted: true, reason: "Holdout details hidden for this role." },
+		criticalReview: protocolBundle.criticalReview
+			? {
+					satisfactionScore: protocolBundle.criticalReview.satisfactionScore,
+					defects: protocolBundle.criticalReview.defects.map((d) => ({
+						id: d.id,
+						timestampSec: d.videoTimestampSec ?? 0,
+						timestampLabel: `${Math.floor((d.videoTimestampSec ?? 0) / 60)}:${String(Math.floor((d.videoTimestampSec ?? 0) % 60)).padStart(2, "0")}`,
+						severity:
+							d.severity === "blocker" || d.severity === "critical"
+								? "critical"
+								: d.severity === "major"
+									? "major"
+									: "minor",
+						summary: d.title,
+					})),
+				}
+			: undefined,
+	};
+}
+
+export function ProtocolMatrixCellAdapter(
+	scenarios: HoldoutScenarioRecord[],
+	matrix: RcMatrixCell[],
+	waivers: Array<{
+		id: string;
+		scenario_id: string;
+		platform: RunnerOs;
+		reason: string;
+		granted_by: string;
+		granted_at: string;
+		expires_at: string | null;
+	}>,
+	bundles: EvidenceBundleRecord[],
+	expectedSha256: Partial<Record<RunnerOs, string>>,
+): RcScenarioRow[] {
+	const cellLookup = new Map<string, RcMatrixCell>();
+	for (const c of matrix) {
+		cellLookup.set(`${c.scenarioId}:${c.platform}`, c);
+	}
+	const waiverLookup = new Map(waivers.map((w) => [`${w.scenario_id}:${w.platform}`, w]));
+	const bundleLookup = new Map(bundles.map((b) => [b.id, b]));
+	const platforms: RunnerOs[] = ["macos", "windows", "linux"];
+
+	return scenarios.map((scenario) => {
+		const cells = {} as Record<RunnerOs, RcScenarioCell>;
+		for (const os of platforms) {
+			const c = cellLookup.get(`${scenario.id}:${os}`);
+			if (!c) {
+				cells[os] = {
+					scenarioId: scenario.id,
+					platform: os,
+					status: "SKIP_ENV",
+					binarySha256: expectedSha256[os] ?? "",
+					sha256Verified: Boolean(expectedSha256[os]),
+					durationSec: 0,
+					summary: `Not targeted on ${os}`,
+				};
+				continue;
+			}
+			const waiver = c.waiverId ? waiverLookup.get(`${scenario.id}:${os}`) : undefined;
+			const bundle = c.bundleId ? bundleLookup.get(c.bundleId) : undefined;
+			cells[os] = {
+				scenarioId: scenario.id,
+				platform: os,
+				status: c.status,
+				carriedOverFrom: c.carriedFromRelease,
+				staleReason: c.invalidatedByPaths?.join(", "),
+				waiver: waiver
+					? {
+							id: waiver.id,
+							scenarioId: waiver.scenario_id,
+							platform: waiver.platform,
+							reason: waiver.reason,
+							grantedBy: waiver.granted_by,
+							grantedAt: waiver.granted_at,
+							expiresAt: waiver.expires_at ?? undefined,
+						}
+					: undefined,
+				evidenceBundleId: c.bundleId,
+				binarySha256: c.binarySha256 ?? expectedSha256[os] ?? "",
+				sha256Verified: !c.sha256Mismatch,
+				durationSec: bundle?.durationSec ?? 0,
+				summary: c.reason ?? c.status,
+			};
+		}
+
+		return {
+			id: scenario.id,
+			domain: scenario.domain,
+			title: scenario.title,
+			priority: scenario.priority,
+			gate: scenario.gate,
+			mode: scenario.mode,
+			watchPaths: scenario.watchPaths,
+			cells,
+		};
+	});
+}

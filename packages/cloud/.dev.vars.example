@@ -1,0 +1,9 @@
+# Local development secrets for `cf dev` (never commit `.dev.vars`)
+CF_ACCESS_AUD=dev-aud
+CF_ACCESS_TEAM_DOMAIN=example.cloudflareaccess.com
+CF_ACCESS_CLIENT_ID=dev-client-id
+CF_ACCESS_CLIENT_SECRET=dev-client-secret
+GITHUB_WEBHOOK_SECRET=dev-github-webhook-secret
+RUNNER_BOOTSTRAP_SECRET=dev-runner-bootstrap-secret
+CI_AUTH_TOKEN=dev-ci-bearer-token
+MCP_AUTH_SECRET=dev-mcp-hmac-secret-at-least-32-bytes-long
