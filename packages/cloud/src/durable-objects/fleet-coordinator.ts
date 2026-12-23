@@ -771,8 +771,8 @@ export class FleetCoordinatorDO extends DurableObject<CloudEnv> {
 	}
 
 	override async fetch(request: Request): Promise<Response> {
-		if (request.headers.get("Upgrade") !== "websocket") {
-			return Response.json({ runners: this.listRunners() });
+		if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
+			return Response.json({ error: "WebSocket upgrade required" }, { status: 426 });
 		}
 
 		const auth = await this.authenticateRunnerWebSocket(request);

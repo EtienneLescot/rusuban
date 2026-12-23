@@ -1,6 +1,7 @@
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import { createApiApp } from "../src/api/app.js";
+import { createCloudWorker } from "../src/index.js";
 import {
 	base64UrlEncode,
 	signHmacSha256Hex,
@@ -198,5 +199,17 @@ describe("Security, Web Crypto, and Auth Middleware", () => {
 			cloudEnv,
 		);
 		expect(unauthRunEvents.status).toBe(401);
+
+		// /ws/runner rejects plain HTTP requests with 426 (never leaks fleet metadata)
+		const worker = createCloudWorker({ jwksFetcher: async () => jwks });
+		const plainWsReq = await worker.fetch?.(
+			new Request("https://cloud.example.test/ws/runner"),
+			cloudEnv,
+			{} as ExecutionContext,
+		);
+		expect(plainWsReq?.status).toBe(426);
+		const plainWsBody = (await plainWsReq?.json()) as { error?: string; runners?: unknown };
+		expect(plainWsBody.runners).toBeUndefined();
+		expect(plainWsBody.error).toMatch(/WebSocket upgrade required/i);
 	});
 });
