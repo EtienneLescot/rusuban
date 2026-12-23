@@ -114,10 +114,13 @@ chmod 0775 "$RUN_DIR" "$LOG_DIR"
 
 cp -R "$RUNNER_ROOT/dist" "$INSTALL_DIR/" 2>/dev/null || true
 cp "$RUNNER_ROOT/package.json" "$INSTALL_DIR/package.json"
-if [ -d "$RUNNER_ROOT/node_modules" ]; then
-	ln -sfn "$RUNNER_ROOT/node_modules" "$INSTALL_DIR/node_modules"
+rm -f "$INSTALL_DIR/node_modules"
+if [ -d "$RUNNER_ROOT/../../node_modules/@rusuban" ]; then
+	ln -s "$(CDPATH='' cd -- "$RUNNER_ROOT/../.." && pwd)/node_modules" "$INSTALL_DIR/node_modules"
+elif [ -d "$RUNNER_ROOT/node_modules" ]; then
+	ln -s "$RUNNER_ROOT/node_modules" "$INSTALL_DIR/node_modules"
 elif [ -d "$RUNNER_ROOT/../../node_modules" ]; then
-	ln -sfn "$(CDPATH='' cd -- "$RUNNER_ROOT/../.." && pwd)/node_modules" "$INSTALL_DIR/node_modules"
+	ln -s "$(CDPATH='' cd -- "$RUNNER_ROOT/../.." && pwd)/node_modules" "$INSTALL_DIR/node_modules"
 fi
 
 {
@@ -191,7 +194,8 @@ cat > "$SUPERVISOR_PLIST" <<PLIST
 PLIST
 /usr/bin/plutil -lint "$SUPERVISOR_PLIST"
 /bin/launchctl bootout system/org.rusuban.supervisor 2>/dev/null || true
-/bin/launchctl bootstrap system "$SUPERVISOR_PLIST"
+sleep 1
+/bin/launchctl bootstrap system "$SUPERVISOR_PLIST" 2>/dev/null || /bin/launchctl kickstart -k system/org.rusuban.supervisor
 
 # 7. Install dedicated DesktopQA Aqua LaunchAgent (org.rusuban.desktop-qa)
 # Runs DesktopQA directly as org.rusuban.runner.gui so macOS TCC attributes Accessibility
@@ -257,9 +261,10 @@ PLIST
 QA_UID="$(id -u "$QA_USER")"
 if /bin/launchctl print "gui/$QA_UID" >/dev/null 2>&1; then
 	/bin/launchctl bootout "gui/$QA_UID/org.rusuban.desktop-qa" 2>/dev/null || true
-	/bin/launchctl bootstrap "gui/$QA_UID" "$DESKTOP_QA_PLIST"
 	/bin/launchctl bootout "gui/$QA_UID/org.rusuban.gui-agent" 2>/dev/null || true
-	/bin/launchctl bootstrap "gui/$QA_UID" "$GUI_AGENT_PLIST"
+	sleep 1
+	/bin/launchctl bootstrap "gui/$QA_UID" "$DESKTOP_QA_PLIST" 2>/dev/null || /bin/launchctl kickstart -k "gui/$QA_UID/org.rusuban.desktop-qa"
+	/bin/launchctl bootstrap "gui/$QA_UID" "$GUI_AGENT_PLIST" 2>/dev/null || /bin/launchctl kickstart -k "gui/$QA_UID/org.rusuban.gui-agent"
 fi
 
 # 8. Detect Tart on Apple Silicon bare-metal Macs
