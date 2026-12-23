@@ -1,9 +1,14 @@
+import { buildDashboardHref, isModifiedNavigationClick } from "../lib/router";
 import type { E2eRun, EvidenceBundle, QualitySubTab, RefractSummary } from "../types/factory";
 import { E2eTab } from "./E2eTab";
 import { EvidenceViewerTab } from "./EvidenceViewerTab";
 import { RefractTab } from "./RefractTab";
 
 interface QualityControlViewProps {
+	projectId: string;
+	demoMode: boolean;
+	selectedIntentRef?: string;
+	onClearIntentFilter?: () => void;
 	subTab: QualitySubTab;
 	onSelectSubTab: (tab: QualitySubTab) => void;
 	refract: RefractSummary;
@@ -16,6 +21,10 @@ interface QualityControlViewProps {
 }
 
 export function QualityControlView({
+	projectId,
+	demoMode,
+	selectedIntentRef,
+	onClearIntentFilter,
 	subTab,
 	onSelectSubTab,
 	refract,
@@ -26,33 +35,56 @@ export function QualityControlView({
 	seekSec,
 	onJumpToEvidence,
 }: QualityControlViewProps) {
+	const tabHref = (tab: QualitySubTab) =>
+		buildDashboardHref({
+			projectId,
+			intentRef: selectedIntentRef,
+			pillar: "quality",
+			qualitySubTab: tab,
+			bundleId: tab === "evidence" ? selectedBundleId || undefined : undefined,
+			seekSec: null,
+			demo: demoMode,
+		});
+
 	return (
 		<div>
 			<div className="subtabs" role="tablist" aria-label="Sous-onglets Tests">
-				<button
-					type="button"
+				<a
+					href={tabHref("refract")}
 					role="tab"
 					aria-selected={subTab === "refract"}
-					onClick={() => onSelectSubTab("refract")}
+					onClick={(e) => {
+						if (isModifiedNavigationClick(e)) return;
+						e.preventDefault();
+						onSelectSubTab("refract");
+					}}
 				>
 					Refract
-				</button>
-				<button
-					type="button"
+				</a>
+				<a
+					href={tabHref("e2e")}
 					role="tab"
 					aria-selected={subTab === "e2e"}
-					onClick={() => onSelectSubTab("e2e")}
+					onClick={(e) => {
+						if (isModifiedNavigationClick(e)) return;
+						e.preventDefault();
+						onSelectSubTab("e2e");
+					}}
 				>
 					Tests E2E computer-use
-				</button>
-				<button
-					type="button"
+				</a>
+				<a
+					href={tabHref("evidence")}
 					role="tab"
 					aria-selected={subTab === "evidence"}
-					onClick={() => onSelectSubTab("evidence")}
+					onClick={(e) => {
+						if (isModifiedNavigationClick(e)) return;
+						e.preventDefault();
+						onSelectSubTab("evidence");
+					}}
 				>
 					Dossier de preuve (3-OS)
-				</button>
+				</a>
 			</div>
 
 			{subTab === "refract" && (
@@ -65,7 +97,14 @@ export function QualityControlView({
 				/>
 			)}
 
-			{subTab === "e2e" && <E2eTab runs={e2eRuns} onJumpToEvidence={onJumpToEvidence} />}
+			{subTab === "e2e" && (
+				<E2eTab
+					runs={e2eRuns}
+					onJumpToEvidence={onJumpToEvidence}
+					selectedIntentRef={selectedIntentRef}
+					onClearIntentFilter={onClearIntentFilter}
+				/>
+			)}
 
 			{subTab === "evidence" && (
 				<EvidenceViewerTab
@@ -73,6 +112,8 @@ export function QualityControlView({
 					selectedBundleId={selectedBundleId}
 					onSelectBundle={onSelectBundle}
 					initialSeekSec={seekSec}
+					selectedIntentRef={selectedIntentRef}
+					onClearIntentFilter={onClearIntentFilter}
 				/>
 			)}
 		</div>

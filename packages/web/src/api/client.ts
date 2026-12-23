@@ -1,9 +1,14 @@
 import { buildDemoOverview } from "../data/demoFixtures";
 import type {
+	CutRcResponse,
 	DashboardOverview,
 	EnrollTokenResponse,
+	FeaturePipelineItem,
+	ProjectSummary,
 	RcReleaseCampaign,
 	RunnerOs,
+	SdlcPhase,
+	Tier,
 	TrustMode,
 } from "../types/factory";
 
@@ -24,6 +29,31 @@ export interface GrantWaiverPayload {
 	platform: RunnerOs;
 	reason: string;
 	expiresAt?: string;
+}
+
+export interface RegisterProjectPayload {
+	id: string;
+	name: string;
+	repo: string;
+	defaultBranch?: string;
+}
+
+export interface CreateFeaturePayload {
+	ref: string;
+	title: string;
+	tier: Tier;
+	phase?: SdlcPhase;
+	branch?: string;
+	summary?: string;
+	rcTag?: string;
+}
+
+export interface CutRcPayload {
+	tag: string;
+	commitSha?: string;
+	prevTag?: string;
+	bump?: "patch" | "minor" | "major";
+	dispatchWorkflow?: boolean;
 }
 
 export function isDemoQueryEnabled(): boolean {
@@ -191,4 +221,126 @@ export async function grantWaiver(
 	);
 	await throwIfNotOk(res);
 	return { ok: true };
+}
+
+export async function registerProjectApi(
+	payload: RegisterProjectPayload,
+	demoMode: boolean,
+): Promise<ProjectSummary> {
+	const cleanId = payload.id
+		.trim()
+		.toLowerCase()
+		.replace(/[^a-z0-9_-]+/g, "-")
+		.replace(/^-+|-+$/g, "");
+	const fallback: ProjectSummary = {
+		id: cleanId || "project",
+		name: payload.name.trim() || cleanId || "Projet",
+		repo: payload.repo.trim(),
+		defaultBranch: payload.defaultBranch?.trim() || "main",
+	};
+	if (demoMode) {
+		return fallback;
+	}
+	const res = await fetch("/api/v1/projects", {
+		method: "POST",
+		headers: { "Content-Type": "application/json" },
+		body: JSON.stringify(payload),
+	});
+	await throwIfNotOk(res);
+	const data = (await res.json()) as { project?: ProjectSummary };
+	return data.project ?? fallback;
+}
+
+export async function createFeatureApi(
+	projectId: string,
+	payload: CreateFeaturePayload,
+	demoMode: boolean,
+): Promise<FeaturePipelineItem> {
+	const now = new Date().toISOString();
+	const fallback: FeaturePipelineItem = {
+		id: `feat_${Math.random().toString(36).slice(2, 10)}`,
+		ref: payload.ref.trim(),
+		title: payload.title.trim(),
+		tier: payload.tier,
+		phase: payload.phase ?? "discovery",
+		ownerAgent: "owner",
+		branch: payload.branch?.trim() ?? "",
+		summary: payload.summary?.trim() ?? "",
+		rcTag: payload.rcTag?.trim() || undefined,
+		updatedAt: now,
+		gates: [],
+	};
+	if (demoMode) {
+		return fallback;
+	}
+	const res = await fetch(`/api/v1/projects/${encodeURIComponent(projectId)}/features`, {
+		method: "POST",
+		headers: { "Content-Type": "application/json" },
+		body: JSON.stringify(payload),
+	});
+	await throwIfNotOk(res);
+	const data = (await res.json()) as { feature?: FeaturePipelineItem };
+	return data.feature ?? fallback;
+}
+
+export async function cutReleaseCandidateApi(
+	projectId: string,
+	projectRepo: string,
+	payload: CutRcPayload,
+	demoMode: boolean,
+): Promise<CutRcResponse> {
+	const validRepo = /^[^/\s]+\/[^/\s]+$/.test(projectRepo);
+	const fallbackCampaign: RcReleaseCampaign = {
+		tag: payload.tag.trim(),
+		project: projectId,
+		commitSha: payload.commitSha?.trim() || "pending-ci",
+		verdict: "NEEDS_OWNER_DECISION",
+		blockingReasons: [],
+		githubIssueNumber: 0,
+		githubIssueUrl: "",
+		createdAt: new Date().toISOString(),
+		expectedSha256: { macos: "", linux: "", windows: "" },
+		counts: {
+			p0Passed: 0,
+			p0Total: 0,
+			carriedOver: 0,
+			stale: 0,
+			waived: 0,
+			failed: 0,
+		},
+		scenarios: [],
+	};
+	const fallback: CutRcResponse = {
+		campaign: fallbackCampaign,
+		repo: projectRepo,
+		workflowDispatched: false,
+		githubWorkflowUrl: validRepo
+			? `https://github.com/${projectRepo}/actions/workflows/prerelease.yml`
+			: "",
+		promoteWorkflowUrl: validRepo
+			? `https://github.com/${projectRepo}/actions/workflows/promote.yml`
+			: "",
+		ghCommand: validRepo
+			? `gh workflow run prerelease.yml --repo ${projectRepo}${payload.bump ? ` -f bump=${payload.bump}` : ""}`
+			: `gh workflow run prerelease.yml${payload.bump ? ` -f bump=${payload.bump}` : ""}`,
+	};
+	if (demoMode) {
+		return fallback;
+	}
+	const res = await fetch(`/api/v1/projects/${encodeURIComponent(projectId)}/rc/cut`, {
+		method: "POST",
+		headers: { "Content-Type": "application/json" },
+		body: JSON.stringify(payload),
+	});
+	await throwIfNotOk(res);
+	const data = (await res.json()) as Partial<CutRcResponse>;
+	return {
+		campaign: data.campaign ?? fallbackCampaign,
+		repo: data.repo ?? projectRepo,
+		workflowDispatched: Boolean(data.workflowDispatched),
+		dispatchError: data.dispatchError,
+		githubWorkflowUrl: data.githubWorkflowUrl ?? fallback.githubWorkflowUrl,
+		promoteWorkflowUrl: data.promoteWorkflowUrl ?? fallback.promoteWorkflowUrl,
+		ghCommand: data.ghCommand ?? fallback.ghCommand,
+	};
 }

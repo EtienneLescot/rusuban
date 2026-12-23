@@ -1,26 +1,33 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
 	type AnswerCardPayload,
 	answerDecisionCard,
 	type CreateEnrollTokenPayload,
+	type CutRcPayload,
 	createEnrollToken,
+	createFeatureApi,
+	cutReleaseCandidateApi,
 	fetchDashboardOverview,
 	type GrantWaiverPayload,
 	grantWaiver,
-	isDemoQueryEnabled,
+	registerProjectApi,
 	releaseRunnerLease,
 } from "./api/client";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { QualityControlView } from "./components/QualityControlView";
 import { RcPromotionView } from "./components/RcPromotionView";
 import { RunnersView } from "./components/RunnersView";
 import { Sidebar } from "./components/Sidebar";
 import { WorkflowView } from "./components/WorkflowView";
 import { buildDemoOverview, recomputeReleaseVerdict } from "./data/demoFixtures";
+import { buildDashboardHref, type DashboardRouteState, parseDashboardLocation } from "./lib/router";
 import type {
+	CutRcResponse,
 	DashboardOverview,
 	EnrollTokenResponse,
 	PillarId,
 	QualitySubTab,
+	Tier,
 } from "./types/factory";
 
 const PILLAR_TITLES: Record<PillarId, { title: string; subtitle: string }> = {
@@ -42,16 +49,49 @@ const PILLAR_TITLES: Record<PillarId, { title: string; subtitle: string }> = {
 	},
 };
 
+const QUALITY_SUBTAB_LABELS: Record<QualitySubTab, string> = {
+	refract: "Refract",
+	e2e: "Tests E2E",
+	evidence: "Dossier de preuve",
+};
+
+function readInitialRoute(): DashboardRouteState {
+	if (typeof window === "undefined") {
+		return {
+			pillar: "workflow",
+			qualitySubTab: "evidence",
+			seekSec: null,
+			demo: false,
+		};
+	}
+	return parseDashboardLocation(window.location.pathname, window.location.search);
+}
+
 export function App() {
-	const [activePillar, setActivePillar] = useState<PillarId>("workflow");
-	const [qualitySubTab, setQualitySubTab] = useState<QualitySubTab>("evidence");
-	const [selectedBundleId, setSelectedBundleId] = useState<string>("bundle-scrubbing");
-	const [evidenceSeekSec, setEvidenceSeekSec] = useState<number | null>(null);
-	const [forceDemo, setForceDemo] = useState<boolean>(() => isDemoQueryEnabled());
-	const [selectedProjectId, setSelectedProjectId] = useState<string | undefined>(undefined);
-	const [overview, setOverview] = useState<DashboardOverview>(() => buildDemoOverview());
+	const [route, setRoute] = useState<DashboardRouteState>(() => readInitialRoute());
+	const [overview, setOverview] = useState<DashboardOverview>(() =>
+		buildDemoOverview(route.projectId, route.releaseTag),
+	);
 	const [toast, setToast] = useState<{ message: string; kind: "ok" | "error" } | null>(null);
 	const [loading, setLoading] = useState(false);
+	const loadedKeyRef = useRef<string | null>(null);
+
+	// New Project modal state
+	const [newProjectOpen, setNewProjectOpen] = useState(false);
+	const [projId, setProjId] = useState("");
+	const [projName, setProjName] = useState("");
+	const [projRepo, setProjRepo] = useState("");
+	const [projBranch, setProjBranch] = useState("main");
+	const [savingProject, setSavingProject] = useState(false);
+
+	// New Intention modal state
+	const [newIntentOpen, setNewIntentOpen] = useState(false);
+	const [intentRef, setIntentRef] = useState("");
+	const [intentTitle, setIntentTitle] = useState("");
+	const [intentTier, setIntentTier] = useState<Tier>(1);
+	const [intentBranch, setIntentBranch] = useState("");
+	const [intentSummary, setIntentSummary] = useState("");
+	const [savingIntent, setSavingIntent] = useState(false);
 
 	const showToast = useCallback((message: string, kind: "ok" | "error" = "ok") => {
 		setToast({ message, kind });
@@ -59,32 +99,181 @@ export function App() {
 
 	useEffect(() => {
 		if (!toast) return;
-		const timer = setTimeout(() => setToast(null), 3600);
+		const timer = setTimeout(() => setToast(null), 3800);
 		return () => clearTimeout(timer);
 	}, [toast]);
 
-	const loadOverview = useCallback(
-		async (projectId: string | undefined, releaseTag: string | undefined, demoFlag: boolean) => {
-			setLoading(true);
+	const syncBrowserUrl = useCallback(
+		(next: DashboardRouteState, mode: "push" | "replace" = "push") => {
+			if (typeof window === "undefined") return;
+			const href = buildDashboardHref(next);
+			const current = `${window.location.pathname}${window.location.search}`;
+			if (href === current) return;
 			try {
-				const data = await fetchDashboardOverview(projectId, releaseTag, demoFlag);
-				setOverview(data);
-				const firstBundle = data.evidenceBundles[0];
-				if (firstBundle) {
-					setSelectedBundleId((prev) =>
-						data.evidenceBundles.some((b) => b.id === prev) ? prev : firstBundle.id,
-					);
+				if (mode === "replace") {
+					window.history.replaceState(null, "", href);
+				} else {
+					window.history.pushState(null, "", href);
 				}
-			} finally {
-				setLoading(false);
+			} catch {
+				// ignore history errors in constrained environments
 			}
 		},
 		[],
 	);
 
+	const navigate = useCallback(
+		(patch: Partial<DashboardRouteState>, mode: "push" | "replace" = "push") => {
+			setRoute((prev) => {
+				const next: DashboardRouteState = {
+					...prev,
+					...patch,
+					projectId:
+						"projectId" in patch ? patch.projectId : (prev.projectId ?? overview.project.id),
+				};
+				syncBrowserUrl(next, mode);
+				return next;
+			});
+		},
+		[overview.project.id, syncBrowserUrl],
+	);
+
 	useEffect(() => {
-		void loadOverview(selectedProjectId, undefined, forceDemo);
-	}, [forceDemo, loadOverview, selectedProjectId]);
+		if (typeof window === "undefined") return;
+		const onPopState = () => {
+			setRoute(parseDashboardLocation(window.location.pathname, window.location.search));
+		};
+		window.addEventListener("popstate", onPopState);
+		return () => window.removeEventListener("popstate", onPopState);
+	}, []);
+
+	const loadOverview = useCallback(
+		async (projectId: string | undefined, demoFlag: boolean) => {
+			setLoading(true);
+			try {
+				const data = await fetchDashboardOverview(projectId, undefined, demoFlag);
+				const resolvedDemo = data.mode === "demo" ? demoFlag : false;
+				loadedKeyRef.current = `${data.project.id}:${resolvedDemo}`;
+				setOverview(data);
+				setRoute((prev) => {
+					const resolvedProject = data.project.id;
+					const resolvedBundle =
+						prev.bundleId &&
+						data.evidenceBundles.some(
+							(b) => b.id === prev.bundleId || b.sourceBundleIds?.includes(prev.bundleId ?? ""),
+						)
+							? prev.bundleId
+							: (data.evidenceBundles[0]?.id ?? prev.bundleId);
+					const resolvedRelease =
+						prev.releaseTag && data.releases.some((r) => r.tag === prev.releaseTag)
+							? prev.releaseTag
+							: data.activeReleaseTag || prev.releaseTag;
+					const next: DashboardRouteState = {
+						...prev,
+						projectId: resolvedProject,
+						bundleId: resolvedBundle,
+						releaseTag: resolvedRelease,
+						demo: resolvedDemo,
+					};
+					syncBrowserUrl(next, "replace");
+					return next;
+				});
+			} finally {
+				setLoading(false);
+			}
+		},
+		[syncBrowserUrl],
+	);
+
+	useEffect(() => {
+		const key = `${route.projectId ?? ""}:${route.demo}`;
+		if (loadedKeyRef.current === key) return;
+		loadedKeyRef.current = key;
+		void loadOverview(route.projectId, route.demo);
+	}, [loadOverview, route.demo, route.projectId]);
+
+	async function handleRegisterProject(e: React.FormEvent) {
+		e.preventDefault();
+		if (!projId.trim() || !projName.trim()) return;
+		setSavingProject(true);
+		try {
+			const created = await registerProjectApi(
+				{
+					id: projId.trim(),
+					name: projName.trim(),
+					repo: projRepo.trim(),
+					defaultBranch: projBranch.trim() || "main",
+				},
+				overview.mode === "demo",
+			);
+			setOverview((prev) => ({
+				...prev,
+				project: created,
+				projects: prev.projects.some((p) => p.id === created.id)
+					? prev.projects.map((p) => (p.id === created.id ? created : p))
+					: [created, ...prev.projects],
+			}));
+			setNewProjectOpen(false);
+			setProjId("");
+			setProjName("");
+			setProjRepo("");
+			setProjBranch("main");
+			navigate({
+				projectId: created.id,
+				intentRef: undefined,
+				releaseTag: undefined,
+				bundleId: undefined,
+				pillar: "workflow",
+			});
+			showToast(`Projet « ${created.name} » enregistré.`);
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : "Échec de la création";
+			showToast(`Erreur lors de l'enregistrement : ${msg}`, "error");
+		} finally {
+			setSavingProject(false);
+		}
+	}
+
+	async function handleCreateIntent(e: React.FormEvent) {
+		e.preventDefault();
+		if (!intentRef.trim() || !intentTitle.trim()) return;
+		setSavingIntent(true);
+		try {
+			const created = await createFeatureApi(
+				overview.project.id,
+				{
+					ref: intentRef.trim(),
+					title: intentTitle.trim(),
+					tier: intentTier,
+					branch: intentBranch.trim(),
+					summary: intentSummary.trim(),
+				},
+				overview.mode === "demo",
+			);
+			setOverview((prev) => ({
+				...prev,
+				features: prev.features.some((f) => f.ref === created.ref)
+					? prev.features.map((f) => (f.ref === created.ref ? created : f))
+					: [created, ...prev.features],
+			}));
+			setNewIntentOpen(false);
+			setIntentRef("");
+			setIntentTitle("");
+			setIntentBranch("");
+			setIntentSummary("");
+			navigate({
+				projectId: overview.project.id,
+				intentRef: created.ref,
+				pillar: "workflow",
+			});
+			showToast(`Intention ${created.ref} créée dans ${overview.project.name}.`);
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : "Échec de la création";
+			showToast(`Erreur lors de la création : ${msg}`, "error");
+		} finally {
+			setSavingIntent(false);
+		}
+	}
 
 	async function handleAnswerCard(cardId: string, payload: AnswerCardPayload) {
 		try {
@@ -187,53 +376,146 @@ export function App() {
 		}
 	}
 
-	function handleJumpToEvidence(bundleId: string, seekSec: number) {
-		if (bundleId) setSelectedBundleId(bundleId);
-		setEvidenceSeekSec(seekSec);
-		setActivePillar("quality");
-		setQualitySubTab("evidence");
+	async function handleCutRc(payload: CutRcPayload): Promise<CutRcResponse> {
+		try {
+			const res = await cutReleaseCandidateApi(
+				overview.project.id,
+				overview.project.repo,
+				payload,
+				overview.mode === "demo",
+			);
+			setOverview((prev) => ({
+				...prev,
+				activeReleaseTag: res.campaign.tag,
+				releases: prev.releases.some((r) => r.tag === res.campaign.tag)
+					? prev.releases.map((r) => (r.tag === res.campaign.tag ? res.campaign : r))
+					: [res.campaign, ...prev.releases],
+			}));
+			navigate({ pillar: "rc", releaseTag: res.campaign.tag });
+			showToast(
+				res.workflowDispatched
+					? `RC ${res.campaign.tag} coupée et workflow GitHub lancé.`
+					: `Campagne ${res.campaign.tag} initialisée.`,
+			);
+			return res;
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : "Échec de la coupe RC";
+			showToast(`Impossible de couper la RC : ${msg}`, "error");
+			throw err;
+		}
 	}
 
+	function handleJumpToEvidence(bundleId: string, seekSec: number) {
+		navigate({
+			pillar: "quality",
+			qualitySubTab: "evidence",
+			bundleId: bundleId || undefined,
+			seekSec: seekSec > 0 ? seekSec : null,
+		});
+	}
+
+	const activeReleaseTag = route.releaseTag || overview.activeReleaseTag;
 	const activeRelease =
-		overview.releases.find((r) => r.tag === overview.activeReleaseTag) ?? overview.releases[0];
+		overview.releases.find((r) => r.tag === activeReleaseTag) ?? overview.releases[0];
 	const pendingCardsCount = overview.cards.filter((c) => c.status === "pending").length;
 	const onlineRunnersCount = overview.runners.filter((r) => r.status !== "offline").length;
-	const headerInfo = PILLAR_TITLES[activePillar];
+	const headerInfo = PILLAR_TITLES[route.pillar];
+	const activeIntent = route.intentRef
+		? overview.features.find((f) => f.ref === route.intentRef)
+		: undefined;
 
 	return (
 		<div className="app-shell">
 			<Sidebar
-				activePillar={activePillar}
-				qualitySubTab={qualitySubTab}
-				onSelectPillar={setActivePillar}
-				onSelectQualitySubTab={setQualitySubTab}
+				activePillar={route.pillar}
+				qualitySubTab={route.qualitySubTab}
+				onSelectPillar={(pillar) => navigate({ pillar, seekSec: null })}
+				onSelectQualitySubTab={(subTab) =>
+					navigate({ pillar: "quality", qualitySubTab: subTab, seekSec: null })
+				}
 				projects={overview.projects}
 				activeProjectId={overview.project.id}
-				onSelectProject={(projectId) => setSelectedProjectId(projectId)}
+				onSelectProject={(projectId) =>
+					navigate({
+						projectId,
+						intentRef: undefined,
+						bundleId: undefined,
+						releaseTag: undefined,
+						seekSec: null,
+					})
+				}
+				onOpenNewProject={() => setNewProjectOpen(true)}
+				features={overview.features}
+				selectedIntentRef={route.intentRef}
+				onSelectIntent={(ref) => navigate({ intentRef: ref, seekSec: null })}
+				onOpenNewIntent={() => setNewIntentOpen(true)}
 				pendingCardsCount={pendingCardsCount}
 				onlineRunnersCount={onlineRunnersCount}
 				totalRunnersCount={overview.runners.length}
 				rcVerdict={activeRelease?.verdict ?? "NEEDS_OWNER_DECISION"}
-				activeReleaseTag={overview.activeReleaseTag}
+				activeReleaseTag={activeReleaseTag}
 				demoMode={overview.mode === "demo"}
-				onToggleDemoMode={() => setForceDemo((prev) => !prev)}
+				onToggleDemoMode={() => navigate({ demo: !route.demo })}
 			/>
 
 			<div className="workspace">
 				<header className="topbar">
-					<div className="topbar-title">
-						<h1>{headerInfo.title}</h1>
-						<span>{headerInfo.subtitle}</span>
+					<div className="topbar-left">
+						<nav className="breadcrumb-strip" aria-label="Fil d'Ariane">
+							<button
+								type="button"
+								className="crumb-btn"
+								onClick={() => navigate({ pillar: "workflow", intentRef: undefined })}
+							>
+								{overview.project.name}
+							</button>
+							<span className="crumb-sep" aria-hidden="true">
+								/
+							</span>
+							{route.intentRef ? (
+								<>
+									<button
+										type="button"
+										className="crumb-btn active"
+										onClick={() => navigate({ pillar: "workflow", intentRef: route.intentRef })}
+									>
+										{route.intentRef}
+										{activeIntent ? ` · ${activeIntent.title}` : ""}
+									</button>
+									<button
+										type="button"
+										className="crumb-clear"
+										title="Revenir à toutes les intentions"
+										aria-label="Effacer le filtre d'intention"
+										onClick={() => navigate({ intentRef: undefined })}
+									>
+										×
+									</button>
+								</>
+							) : (
+								<span className="crumb-muted">Toutes les intentions</span>
+							)}
+							<span className="crumb-sep" aria-hidden="true">
+								/
+							</span>
+							<span className="crumb-current">
+								{route.pillar === "quality"
+									? `${headerInfo.title} · ${QUALITY_SUBTAB_LABELS[route.qualitySubTab]}`
+									: headerInfo.title}
+							</span>
+						</nav>
+						<div className="topbar-title">
+							<h1>{headerInfo.title}</h1>
+							<span>{headerInfo.subtitle}</span>
+						</div>
 					</div>
 					<div className="topbar-actions">
-						<span className="tag mono">{overview.activeReleaseTag}</span>
+						{activeReleaseTag && <span className="tag mono">{activeReleaseTag}</span>}
 						<button
 							type="button"
 							className="btn btn-sm"
 							disabled={loading}
-							onClick={() =>
-								void loadOverview(overview.project.id, overview.activeReleaseTag, forceDemo)
-							}
+							onClick={() => void loadOverview(overview.project.id, route.demo)}
 						>
 							{loading ? "Synchro..." : "Actualiser"}
 						</button>
@@ -241,51 +523,259 @@ export function App() {
 				</header>
 
 				<main className="stage-scroll">
-					{activePillar === "workflow" && (
-						<WorkflowView
-							features={overview.features}
-							cards={overview.cards}
-							onAnswerCard={handleAnswerCard}
-						/>
-					)}
+					<ErrorBoundary
+						resetKey={`${overview.project.id}:${route.pillar}:${route.qualitySubTab}:${route.bundleId ?? ""}:${activeReleaseTag}`}
+						onReset={() => void loadOverview(overview.project.id, route.demo)}
+					>
+						{route.pillar === "workflow" && (
+							<WorkflowView
+								features={overview.features}
+								cards={overview.cards}
+								selectedIntentRef={route.intentRef}
+								onSelectIntent={(ref) => navigate({ pillar: "workflow", intentRef: ref })}
+								onOpenNewIntent={() => setNewIntentOpen(true)}
+								onJumpToIntentEvidence={(ref) =>
+									navigate({
+										pillar: "quality",
+										qualitySubTab: "evidence",
+										intentRef: ref,
+										seekSec: null,
+									})
+								}
+								onJumpToIntentRc={(rcTag) =>
+									navigate({
+										pillar: "rc",
+										releaseTag: rcTag || activeReleaseTag || undefined,
+									})
+								}
+								onAnswerCard={handleAnswerCard}
+							/>
+						)}
 
-					{activePillar === "runners" && (
-						<RunnersView
-							runners={overview.runners}
-							onReleaseLease={handleReleaseLease}
-							onCreateEnrollToken={handleCreateEnrollToken}
-						/>
-					)}
+						{route.pillar === "runners" && (
+							<RunnersView
+								runners={overview.runners}
+								onReleaseLease={handleReleaseLease}
+								onCreateEnrollToken={handleCreateEnrollToken}
+							/>
+						)}
 
-					{activePillar === "quality" && (
-						<QualityControlView
-							subTab={qualitySubTab}
-							onSelectSubTab={setQualitySubTab}
-							refract={overview.refract}
-							e2eRuns={overview.e2eRuns}
-							evidenceBundles={overview.evidenceBundles}
-							selectedBundleId={selectedBundleId}
-							onSelectBundle={(id) => {
-								setEvidenceSeekSec(null);
-								setSelectedBundleId(id);
-							}}
-							seekSec={evidenceSeekSec}
-							onJumpToEvidence={handleJumpToEvidence}
-						/>
-					)}
+						{route.pillar === "quality" && (
+							<QualityControlView
+								projectId={overview.project.id}
+								demoMode={overview.mode === "demo"}
+								selectedIntentRef={route.intentRef}
+								onClearIntentFilter={() => navigate({ intentRef: undefined })}
+								subTab={route.qualitySubTab}
+								onSelectSubTab={(subTab) =>
+									navigate({ pillar: "quality", qualitySubTab: subTab, seekSec: null })
+								}
+								refract={overview.refract}
+								e2eRuns={overview.e2eRuns}
+								evidenceBundles={overview.evidenceBundles}
+								selectedBundleId={route.bundleId ?? overview.evidenceBundles[0]?.id ?? ""}
+								onSelectBundle={(id) =>
+									navigate({
+										pillar: "quality",
+										qualitySubTab: "evidence",
+										bundleId: id,
+										seekSec: null,
+									})
+								}
+								seekSec={route.seekSec}
+								onJumpToEvidence={handleJumpToEvidence}
+							/>
+						)}
 
-					{activePillar === "rc" && (
-						<RcPromotionView
-							releases={overview.releases}
-							activeReleaseTag={overview.activeReleaseTag}
-							onSelectRelease={(tag) => setOverview((prev) => ({ ...prev, activeReleaseTag: tag }))}
-							evidenceBundles={overview.evidenceBundles}
-							onGrantWaiver={handleGrantWaiver}
-							onOpenFullEvidence={(bundleId) => handleJumpToEvidence(bundleId, 0)}
-						/>
-					)}
+						{route.pillar === "rc" && (
+							<RcPromotionView
+								projectRepo={overview.project.repo}
+								releases={overview.releases}
+								activeReleaseTag={activeReleaseTag}
+								onSelectRelease={(tag) => {
+									setOverview((prev) => ({ ...prev, activeReleaseTag: tag }));
+									navigate({ pillar: "rc", releaseTag: tag });
+								}}
+								evidenceBundles={overview.evidenceBundles}
+								onGrantWaiver={handleGrantWaiver}
+								onCutRc={handleCutRc}
+								onOpenFullEvidence={(bundleId) => handleJumpToEvidence(bundleId, 0)}
+							/>
+						)}
+					</ErrorBoundary>
 				</main>
 			</div>
+
+			{newProjectOpen && (
+				<div
+					className="modal-backdrop"
+					role="dialog"
+					aria-modal="true"
+					aria-label="Enregistrer un projet"
+				>
+					<div className="modal-card">
+						<div className="modal-head">
+							<h2>Enregistrer un nouveau projet</h2>
+							<button type="button" className="btn btn-sm" onClick={() => setNewProjectOpen(false)}>
+								Fermer
+							</button>
+						</div>
+						<form
+							onSubmit={handleRegisterProject}
+							style={{ display: "flex", flexDirection: "column", gap: 12 }}
+						>
+							<div className="form-grid">
+								<div className="field">
+									<label htmlFor="proj-id">Identifiant (slug URL)</label>
+									<input
+										id="proj-id"
+										type="text"
+										required
+										placeholder="ex: openscreen"
+										value={projId}
+										onChange={(e) => setProjId(e.target.value)}
+									/>
+								</div>
+								<div className="field">
+									<label htmlFor="proj-name">Nom d&apos;affichage</label>
+									<input
+										id="proj-name"
+										type="text"
+										required
+										placeholder="ex: OpenScreen"
+										value={projName}
+										onChange={(e) => setProjName(e.target.value)}
+									/>
+								</div>
+							</div>
+							<div className="form-grid">
+								<div className="field">
+									<label htmlFor="proj-repo">Dépôt GitHub (owner/repo)</label>
+									<input
+										id="proj-repo"
+										type="text"
+										placeholder="ex: owner/repo"
+										value={projRepo}
+										onChange={(e) => setProjRepo(e.target.value)}
+									/>
+								</div>
+								<div className="field">
+									<label htmlFor="proj-branch">Branche par défaut</label>
+									<input
+										id="proj-branch"
+										type="text"
+										value={projBranch}
+										onChange={(e) => setProjBranch(e.target.value)}
+									/>
+								</div>
+							</div>
+							<div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+								<button type="button" className="btn" onClick={() => setNewProjectOpen(false)}>
+									Annuler
+								</button>
+								<button
+									type="submit"
+									className="btn btn-primary"
+									disabled={savingProject || !projId.trim() || !projName.trim()}
+								>
+									{savingProject ? "Enregistrement..." : "Enregistrer le projet"}
+								</button>
+							</div>
+						</form>
+					</div>
+				</div>
+			)}
+
+			{newIntentOpen && (
+				<div
+					className="modal-backdrop"
+					role="dialog"
+					aria-modal="true"
+					aria-label="Nouvelle intention"
+				>
+					<div className="modal-card">
+						<div className="modal-head">
+							<h2>Nouvelle intention — {overview.project.name}</h2>
+							<button type="button" className="btn btn-sm" onClick={() => setNewIntentOpen(false)}>
+								Fermer
+							</button>
+						</div>
+						<form
+							onSubmit={handleCreateIntent}
+							style={{ display: "flex", flexDirection: "column", gap: 12 }}
+						>
+							<div className="form-grid">
+								<div className="field">
+									<label htmlFor="intent-ref">Référence</label>
+									<input
+										id="intent-ref"
+										type="text"
+										required
+										placeholder="ex: #1850 ou INT-01"
+										value={intentRef}
+										onChange={(e) => setIntentRef(e.target.value)}
+									/>
+								</div>
+								<div className="field">
+									<label htmlFor="intent-tier">Tier SDLC</label>
+									<select
+										id="intent-tier"
+										value={intentTier}
+										onChange={(e) => setIntentTier(Number(e.target.value) as Tier)}
+									>
+										<option value={0}>Tier 0 — Correctif rapide (Dev → CI → RC)</option>
+										<option value={1}>Tier 1 — Fonctionnalité standard (+ Spec &amp; QA)</option>
+										<option value={2}>Tier 2 — Parcours critique (+ Maquette UX)</option>
+									</select>
+								</div>
+							</div>
+							<div className="field">
+								<label htmlFor="intent-title">Titre de l&apos;intention</label>
+								<input
+									id="intent-title"
+									type="text"
+									required
+									placeholder="ex: Export HDR 60fps sans frame figée"
+									value={intentTitle}
+									onChange={(e) => setIntentTitle(e.target.value)}
+								/>
+							</div>
+							<div className="field">
+								<label htmlFor="intent-branch">Branche Git (optionnelle)</label>
+								<input
+									id="intent-branch"
+									type="text"
+									placeholder="ex: feat/hdr-export-60fps"
+									value={intentBranch}
+									onChange={(e) => setIntentBranch(e.target.value)}
+								/>
+							</div>
+							<div className="field">
+								<label htmlFor="intent-summary">Résumé du besoin</label>
+								<textarea
+									id="intent-summary"
+									rows={3}
+									placeholder="Décrivez le résultat attendu et les critères clés..."
+									value={intentSummary}
+									onChange={(e) => setIntentSummary(e.target.value)}
+								/>
+							</div>
+							<div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+								<button type="button" className="btn" onClick={() => setNewIntentOpen(false)}>
+									Annuler
+								</button>
+								<button
+									type="submit"
+									className="btn btn-primary"
+									disabled={savingIntent || !intentRef.trim() || !intentTitle.trim()}
+								>
+									{savingIntent ? "Création..." : "Créer l'intention"}
+								</button>
+							</div>
+						</form>
+					</div>
+				</div>
+			)}
 
 			{toast && (
 				<div

@@ -4,6 +4,14 @@ import {
 	signUploadToken,
 	verifyGitHubWebhookSignature,
 } from "../lib/crypto.js";
+import { buildLiveDashboardOverview } from "../lib/dashboard-adapter.js";
+import {
+	createProjectFeature,
+	cutProjectRc,
+	ensureProjectInD1,
+	listRegisteredProjects,
+	registerProject,
+} from "../lib/projects-store.js";
 import {
 	sanitizeArtifactFilename,
 	streamEvidenceMediaFromR2,
@@ -179,11 +187,12 @@ export function createApiApp(options: ApiAppOptions = {}): OpenAPIHono<{
 			if (denied) return denied;
 
 			const { project: projectQuery, release: releaseQuery } = c.req.valid("query");
-			const projectId = projectQuery || "default";
+			const registeredProjects = await listRegisteredProjects(c.env);
+			const projectId = projectQuery?.trim() || registeredProjects[0]?.id || "default";
 			const projectStub = c.env.PROJECT_DO.getByName(projectId);
 			const fleetStub = c.env.FLEET_COORDINATOR.getByName("global");
 
-			const [meta, features, cards, runners, campaigns, bundles] = await Promise.all([
+			const [meta, features, cards, runners, campaigns, rawBundles] = await Promise.all([
 				projectStub.getProjectMeta(),
 				projectStub.listFeatures(),
 				projectStub.listCards(),
@@ -192,42 +201,261 @@ export function createApiApp(options: ApiAppOptions = {}): OpenAPIHono<{
 				projectStub.listEvidenceBundles(releaseQuery),
 			]);
 
-			const projectSummary = meta ?? {
-				id: projectId,
-				name: projectId,
-				repo: "",
-				defaultBranch: "main",
-			};
+			const d1Match = registeredProjects.find((p) => p.id === projectId);
+			const projectSummary = meta ??
+				d1Match ?? {
+					id: projectId,
+					name: projectId,
+					repo: "",
+					defaultBranch: "main",
+				};
+
+			const projects = registeredProjects.some((p) => p.id === projectSummary.id)
+				? registeredProjects.map((p) => (p.id === projectSummary.id ? projectSummary : p))
+				: [projectSummary, ...registeredProjects];
 
 			const activeReleaseTag = releaseQuery || campaigns[0]?.tag || "";
 
-			return c.json({
-				mode: "live" as const,
-				project: projectSummary,
-				projects: [projectSummary],
-				features,
-				cards,
-				runners,
-				refract: {
-					runId: "latest",
-					commitSha: campaigns[0]?.commitSha ?? "",
-					executedAt: new Date().toISOString(),
-					states: [],
-					invariants: [],
-					contracts: {
-						totalContracts: 0,
-						cleanContracts: 0,
-						brokenContracts: 0,
-						diffCoreSummary: "",
-						changedFiles: [],
+			return c.json(
+				buildLiveDashboardOverview({
+					project: projectSummary,
+					projects,
+					features,
+					cards,
+					runners,
+					campaigns,
+					rawBundles,
+					activeReleaseTag,
+				}),
+			);
+		},
+	);
+
+	// ── Projects, Intentions (Features) & RC Cut ─────────────────────────────────────────────
+
+	app.openapi(
+		createRoute({
+			method: "get",
+			path: "/api/v1/projects",
+			tags: ["Projects"],
+			responses: {
+				200: {
+					description: "Registered projects list",
+					content: { "application/json": { schema: z.record(z.string(), z.unknown()) } },
+				},
+				401: { description: "Unauthorized" },
+			},
+		}),
+		async (c) => {
+			const denied = await requireHumanOrCi(c);
+			if (denied) return denied;
+
+			const projects = await listRegisteredProjects(c.env);
+			return c.json({ projects });
+		},
+	);
+
+	app.openapi(
+		createRoute({
+			method: "post",
+			path: "/api/v1/projects",
+			tags: ["Projects"],
+			request: {
+				body: {
+					content: {
+						"application/json": {
+							schema: z.object({
+								id: z.string().min(1),
+								name: z.string().min(1),
+								repo: z.string().default(""),
+								defaultBranch: z.string().default("main"),
+							}),
+						},
 					},
 				},
-				e2eRuns: [],
-				evidenceBundles: bundles,
-				releases: campaigns,
-				activeReleaseTag,
-				fetchedAt: new Date().toISOString(),
+			},
+			responses: {
+				201: {
+					description: "Project registered or updated",
+					content: { "application/json": { schema: z.record(z.string(), z.unknown()) } },
+				},
+				400: { description: "Invalid project payload" },
+				401: { description: "Unauthorized" },
+			},
+		}),
+		async (c) => {
+			const denied = await requireHumanOrCi(c);
+			if (denied) return denied;
+
+			const body = c.req.valid("json");
+			const principal = c.get("principal");
+			let project: Awaited<ReturnType<typeof registerProject>>;
+			try {
+				project = await registerProject(c.env, body);
+			} catch (err) {
+				return c.json({ error: err instanceof Error ? err.message : "Invalid project" }, 400);
+			}
+
+			await recordAuditLog(c.env, {
+				projectId: project.id,
+				actor: principal?.actor ?? "unknown",
+				actorRole: principal?.role ?? "owner",
+				action: "project.register",
+				targetType: "project",
+				targetId: project.id,
+				payload: { repo: project.repo },
 			});
+
+			return c.json({ ok: true, project }, 201);
+		},
+	);
+
+	app.openapi(
+		createRoute({
+			method: "post",
+			path: "/api/v1/projects/{id}/features",
+			tags: ["Workflow"],
+			request: {
+				params: z.object({ id: z.string().min(1) }),
+				body: {
+					content: {
+						"application/json": {
+							schema: z.object({
+								id: z.string().optional(),
+								ref: z.string().min(1),
+								title: z.string().min(1),
+								tier: z.union([z.literal(0), z.literal(1), z.literal(2)]).default(1),
+								phase: z
+									.enum([
+										"discovery",
+										"mockup",
+										"spec",
+										"dev",
+										"ci",
+										"qa_critical",
+										"rc",
+										"delivered",
+									])
+									.default("discovery"),
+								ownerAgent: z.string().optional(),
+								branch: z.string().default(""),
+								summary: z.string().default(""),
+								rcTag: z.string().optional(),
+							}),
+						},
+					},
+				},
+			},
+			responses: {
+				201: {
+					description: "Intention / feature created in SDLC pipeline",
+					content: { "application/json": { schema: z.record(z.string(), z.unknown()) } },
+				},
+				400: { description: "Invalid feature payload" },
+				401: { description: "Unauthorized" },
+			},
+		}),
+		async (c) => {
+			const denied = await requireHumanOrCi(c);
+			if (denied) return denied;
+
+			const { id: projectId } = c.req.valid("param");
+			const body = c.req.valid("json");
+			const principal = c.get("principal");
+			let feature: Awaited<ReturnType<typeof createProjectFeature>>;
+			try {
+				feature = await createProjectFeature(c.env, {
+					projectId,
+					id: body.id,
+					ref: body.ref,
+					title: body.title,
+					tier: body.tier,
+					phase: body.phase,
+					ownerAgent: body.ownerAgent?.trim() || principal?.actor || "owner",
+					branch: body.branch,
+					summary: body.summary,
+					rcTag: body.rcTag,
+				});
+			} catch (err) {
+				return c.json({ error: err instanceof Error ? err.message : "Invalid feature" }, 400);
+			}
+
+			await recordAuditLog(c.env, {
+				projectId,
+				actor: principal?.actor ?? "unknown",
+				actorRole: principal?.role ?? "owner",
+				action: "feature.create",
+				targetType: "feature",
+				targetId: feature.id,
+				payload: { ref: feature.ref, tier: feature.tier },
+			});
+
+			return c.json({ ok: true, feature }, 201);
+		},
+	);
+
+	app.openapi(
+		createRoute({
+			method: "post",
+			path: "/api/v1/projects/{id}/rc/cut",
+			tags: ["Release Candidate"],
+			request: {
+				params: z.object({ id: z.string().min(1) }),
+				body: {
+					content: {
+						"application/json": {
+							schema: z.object({
+								tag: z.string().min(1),
+								commitSha: z.string().optional(),
+								prevTag: z.string().optional(),
+								changedFiles: z.array(z.string()).default([]),
+								bump: z.enum(["patch", "minor", "major"]).optional(),
+								dispatchWorkflow: z.boolean().default(true),
+							}),
+						},
+					},
+				},
+			},
+			responses: {
+				201: {
+					description: "RC campaign initialized and optional GitHub prerelease workflow triggered",
+					content: { "application/json": { schema: z.record(z.string(), z.unknown()) } },
+				},
+				401: { description: "Unauthorized" },
+			},
+		}),
+		async (c) => {
+			const denied = await requireHumanOrCi(c);
+			if (denied) return denied;
+
+			const { id: projectId } = c.req.valid("param");
+			const body = c.req.valid("json");
+			const principal = c.get("principal");
+
+			const result = await cutProjectRc(c.env, {
+				projectId,
+				tag: body.tag,
+				commitSha: body.commitSha,
+				prevTag: body.prevTag,
+				changedFiles: body.changedFiles,
+				bump: body.bump,
+				dispatchWorkflow: body.dispatchWorkflow,
+			});
+
+			await recordAuditLog(c.env, {
+				projectId,
+				actor: principal?.actor ?? "unknown",
+				actorRole: principal?.role ?? "owner",
+				action: "rc.cut",
+				targetType: "release",
+				targetId: result.campaign.tag,
+				payload: {
+					workflowDispatched: result.workflowDispatched,
+					bump: body.bump,
+				},
+			});
+
+			return c.json({ ok: true, ...result }, 201);
 		},
 	);
 
@@ -538,6 +766,7 @@ export function createApiApp(options: ApiAppOptions = {}): OpenAPIHono<{
 				githubIssueNumber: body.githubIssueNumber,
 				githubIssueUrl: body.githubIssueUrl,
 			});
+			await ensureProjectInD1(c.env, projectId);
 
 			return c.json(campaign, 201);
 		},
@@ -800,6 +1029,7 @@ export function createApiApp(options: ApiAppOptions = {}): OpenAPIHono<{
 				...body,
 				projectId,
 			});
+			await ensureProjectInD1(c.env, projectId);
 			return c.json({ bundle }, 201);
 		},
 	);

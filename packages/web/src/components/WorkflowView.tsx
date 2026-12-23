@@ -6,6 +6,11 @@ import type { DecisionCard, FeaturePipelineItem, Tier } from "../types/factory";
 interface WorkflowViewProps {
 	features: FeaturePipelineItem[];
 	cards: DecisionCard[];
+	selectedIntentRef?: string;
+	onSelectIntent: (intentRef: string | undefined) => void;
+	onOpenNewIntent: () => void;
+	onJumpToIntentEvidence: (intentRef: string) => void;
+	onJumpToIntentRc: (rcTag?: string) => void;
 	onAnswerCard: (cardId: string, payload: AnswerCardPayload) => Promise<void>;
 }
 
@@ -17,18 +22,37 @@ const CARD_KIND_LABEL: Record<DecisionCard["kind"], string> = {
 	spec: "Spec",
 };
 
-export function WorkflowView({ features, cards, onAnswerCard }: WorkflowViewProps) {
+export function WorkflowView({
+	features,
+	cards,
+	selectedIntentRef,
+	onSelectIntent,
+	onOpenNewIntent,
+	onJumpToIntentEvidence,
+	onJumpToIntentRc,
+	onAnswerCard,
+}: WorkflowViewProps) {
 	const [tierFilter, setTierFilter] = useState<Tier | "all">("all");
 	const [selectedGateKey, setSelectedGateKey] = useState<string | null>(null);
 	const [inboxTab, setInboxTab] = useState<"pending" | "answered">("pending");
+	const [inboxScope, setInboxScope] = useState<"intent" | "project">("intent");
 	const [notes, setNotes] = useState<Record<string, string>>({});
 	const [submittingId, setSubmittingId] = useState<string | null>(null);
 
-	const visibleFeatures =
-		tierFilter === "all" ? features : features.filter((f) => f.tier === tierFilter);
+	const selectedIntent = selectedIntentRef
+		? features.find((f) => f.ref === selectedIntentRef)
+		: undefined;
 
-	const pendingCards = cards.filter((c) => c.status === "pending");
-	const answeredCards = cards.filter((c) => c.status !== "pending");
+	const baseFeatures = selectedIntent ? [selectedIntent] : features;
+	const visibleFeatures =
+		tierFilter === "all" ? baseFeatures : baseFeatures.filter((f) => f.tier === tierFilter);
+
+	const scopedCards =
+		selectedIntent && inboxScope === "intent"
+			? cards.filter((c) => c.featureRef === selectedIntent.ref)
+			: cards;
+	const pendingCards = scopedCards.filter((c) => c.status === "pending");
+	const answeredCards = scopedCards.filter((c) => c.status !== "pending");
 	const displayedCards = inboxTab === "pending" ? pendingCards : answeredCards;
 
 	const phaseCounts = SDLC_PHASES.map((phase) => ({
@@ -56,6 +80,40 @@ export function WorkflowView({ features, cards, onAnswerCard }: WorkflowViewProp
 	return (
 		<div className="workflow-layout">
 			<section aria-label="Pipeline SDLC des fonctionnalités">
+				{selectedIntent && (
+					<div className="intent-focus-banner">
+						<div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+							<span className="tag vermilion mono">Intention active · {selectedIntent.ref}</span>
+							<strong style={{ color: "var(--text-hi)", fontSize: 14 }}>
+								{selectedIntent.title}
+							</strong>
+						</div>
+						<div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+							<button
+								type="button"
+								className="btn btn-sm"
+								onClick={() => onJumpToIntentEvidence(selectedIntent.ref)}
+							>
+								Dossier de preuve ↗
+							</button>
+							<button
+								type="button"
+								className="btn btn-sm"
+								onClick={() => onJumpToIntentRc(selectedIntent.rcTag)}
+							>
+								RC &amp; promotion ↗
+							</button>
+							<button
+								type="button"
+								className="btn btn-sm"
+								onClick={() => onSelectIntent(undefined)}
+							>
+								← Toutes les intentions
+							</button>
+						</div>
+					</div>
+				)}
+
 				<div className="pipeline-header">
 					<fieldset className="chip-row fieldset-reset" aria-label="Filtrer par Tier">
 						<button
@@ -64,7 +122,7 @@ export function WorkflowView({ features, cards, onAnswerCard }: WorkflowViewProp
 							aria-pressed={tierFilter === "all"}
 							onClick={() => setTierFilter("all")}
 						>
-							Tous ({features.length})
+							Tous ({baseFeatures.length})
 						</button>
 						{([0, 1, 2] as Tier[]).map((tier) => (
 							<button
@@ -74,10 +132,14 @@ export function WorkflowView({ features, cards, onAnswerCard }: WorkflowViewProp
 								aria-pressed={tierFilter === tier}
 								onClick={() => setTierFilter(tier)}
 							>
-								Tier {tier} ({features.filter((f) => f.tier === tier).length})
+								Tier {tier} ({baseFeatures.filter((f) => f.tier === tier).length})
 							</button>
 						))}
 					</fieldset>
+
+					<button type="button" className="btn btn-primary btn-sm" onClick={onOpenNewIntent}>
+						+ Nouvelle intention
+					</button>
 				</div>
 
 				<section className="phase-rail" aria-label="Phases SDLC">
@@ -89,92 +151,133 @@ export function WorkflowView({ features, cards, onAnswerCard }: WorkflowViewProp
 					))}
 				</section>
 
-				<div className="feature-list">
-					{visibleFeatures.map((feature) => {
-						const currentPhaseIdx = SDLC_PHASES.findIndex((p) => p.id === feature.phase);
-						return (
-							<article key={feature.id} className="feature-card">
-								<div className="feature-top">
-									<span className="tag vermilion mono">{feature.ref}</span>
-									<span className="tag blue mono">Tier {feature.tier}</span>
-									<span className="tag">
-										{SDLC_PHASES[currentPhaseIdx]?.label ?? feature.phase}
-									</span>
-									<span
-										className="mono"
-										style={{ fontSize: 11, color: "var(--text-3)", marginLeft: "auto" }}
-									>
-										{feature.ownerAgent} · {feature.branch} · {feature.updatedAt}
-									</span>
-								</div>
-
-								<h3 className="feature-title">{feature.title}</h3>
-								<p className="feature-summary">{feature.summary}</p>
-
-								<div className="phase-dots">
-									{SDLC_PHASES.map((phase, idx) => {
-										const state =
-											idx < currentPhaseIdx ? "done" : idx === currentPhaseIdx ? "current" : "";
-										return (
-											<div key={phase.id} className="phase-seg">
-												<div className={`phase-bar ${state}`} />
-												<small className={state === "current" ? "current" : ""}>
-													{phase.shortLabel}
-												</small>
-											</div>
-										);
-									})}
-								</div>
-
-								<div className="gates-row">
-									{feature.gates.map((gate) => {
-										const key = `${feature.id}:${gate.id}`;
-										const isOpen = selectedGateKey === key;
-										return (
-											<button
-												key={gate.id}
-												type="button"
-												className={`gate-pill ${gate.passed ? "pass" : "fail"}`}
-												aria-expanded={isOpen}
-												onClick={() => setSelectedGateKey(isOpen ? null : key)}
-											>
-												<span>{gate.passed ? "●" : "✕"}</span>
-												<span>{gate.label}</span>
-											</button>
-										);
-									})}
-								</div>
-
-								{feature.gates.map((gate) => {
-									const key = `${feature.id}:${gate.id}`;
-									if (selectedGateKey !== key) return null;
-									return (
-										<section
-											key={`${key}-detail`}
-											className={`gate-reason-box ${gate.passed ? "" : "fail"}`}
-											aria-label={`Détail du gate ${gate.label}`}
+				{visibleFeatures.length === 0 ? (
+					<div className="empty-state">
+						<strong>Aucune intention enregistrée dans ce projet</strong>
+						<p>
+							Déclarez une intention (Tier 0, 1 ou 2) ici ou depuis votre agent via l&apos;outil MCP{" "}
+							<code className="mono">feature_create</code> pour suivre ses gates et ses preuves.
+						</p>
+						<button type="button" className="btn btn-primary" onClick={onOpenNewIntent}>
+							+ Créer la première intention
+						</button>
+					</div>
+				) : (
+					<div className="feature-list">
+						{visibleFeatures.map((feature) => {
+							const currentPhaseIdx = SDLC_PHASES.findIndex((p) => p.id === feature.phase);
+							const isSelected = selectedIntentRef === feature.ref;
+							const gates = feature.gates ?? [];
+							return (
+								<article
+									key={feature.id}
+									className={`feature-card ${isSelected ? "selected" : ""}`}
+								>
+									<div className="feature-top">
+										<span className="tag vermilion mono">{feature.ref}</span>
+										<span className="tag blue mono">Tier {feature.tier}</span>
+										<span className="tag">
+											{SDLC_PHASES[currentPhaseIdx]?.label ?? feature.phase}
+										</span>
+										{feature.rcTag && <span className="tag mono">{feature.rcTag}</span>}
+										<span
+											className="mono"
+											style={{ fontSize: 11, color: "var(--text-3)", marginLeft: "auto" }}
 										>
-											<div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
-												<strong>
-													{gate.label} — {gate.passed ? "PASS" : "BLOQUÉ"}
-												</strong>
-												<span className="mono" style={{ color: "var(--text-3)" }}>
-													{gate.checkedAt}
-												</span>
-											</div>
-											<span style={{ color: "var(--text-2)" }}>Règle : {gate.rule}</span>
-											{gate.blockingReason && (
-												<span style={{ color: "var(--red-text)", fontWeight: 500 }}>
-													Raison bloquante : {gate.blockingReason}
-												</span>
-											)}
-										</section>
-									);
-								})}
-							</article>
-						);
-					})}
-				</div>
+											{feature.ownerAgent}
+											{feature.branch ? ` · ${feature.branch}` : ""}
+										</span>
+									</div>
+
+									<div
+										style={{
+											display: "flex",
+											alignItems: "center",
+											justifyContent: "space-between",
+											gap: 10,
+										}}
+									>
+										<h3 className="feature-title">{feature.title}</h3>
+										{!isSelected && (
+											<button
+												type="button"
+												className="btn btn-sm"
+												onClick={() => onSelectIntent(feature.ref)}
+											>
+												Ouvrir →
+											</button>
+										)}
+									</div>
+
+									{feature.summary && <p className="feature-summary">{feature.summary}</p>}
+
+									<div className="phase-dots">
+										{SDLC_PHASES.map((phase, idx) => {
+											const state =
+												idx < currentPhaseIdx ? "done" : idx === currentPhaseIdx ? "current" : "";
+											return (
+												<div key={phase.id} className="phase-seg">
+													<div className={`phase-bar ${state}`} />
+													<small className={state === "current" ? "current" : ""}>
+														{phase.shortLabel}
+													</small>
+												</div>
+											);
+										})}
+									</div>
+
+									{gates.length > 0 && (
+										<div className="gates-row">
+											{gates.map((gate) => {
+												const key = `${feature.id}:${gate.id}`;
+												const isOpen = selectedGateKey === key;
+												return (
+													<button
+														key={gate.id}
+														type="button"
+														className={`gate-pill ${gate.passed ? "pass" : "fail"}`}
+														aria-expanded={isOpen}
+														onClick={() => setSelectedGateKey(isOpen ? null : key)}
+													>
+														<span>{gate.passed ? "●" : "✕"}</span>
+														<span>{gate.label}</span>
+													</button>
+												);
+											})}
+										</div>
+									)}
+
+									{gates.map((gate) => {
+										const key = `${feature.id}:${gate.id}`;
+										if (selectedGateKey !== key) return null;
+										return (
+											<section
+												key={`${key}-detail`}
+												className={`gate-reason-box ${gate.passed ? "" : "fail"}`}
+												aria-label={`Détail du gate ${gate.label}`}
+											>
+												<div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
+													<strong>
+														{gate.label} — {gate.passed ? "PASS" : "BLOQUÉ"}
+													</strong>
+													<span className="mono" style={{ color: "var(--text-3)" }}>
+														{gate.checkedAt}
+													</span>
+												</div>
+												<span style={{ color: "var(--text-2)" }}>Règle : {gate.rule}</span>
+												{gate.blockingReason && (
+													<span style={{ color: "var(--red-text)", fontWeight: 500 }}>
+														Raison bloquante : {gate.blockingReason}
+													</span>
+												)}
+											</section>
+										);
+									})}
+								</article>
+							);
+						})}
+					</div>
+				)}
 			</section>
 
 			<aside className="inbox-panel" aria-label="Human Decision Inbox">
@@ -205,6 +308,27 @@ export function WorkflowView({ features, cards, onAnswerCard }: WorkflowViewProp
 					</div>
 				</div>
 
+				{selectedIntent && (
+					<div className="chip-row">
+						<button
+							type="button"
+							className="chip"
+							aria-pressed={inboxScope === "intent"}
+							onClick={() => setInboxScope("intent")}
+						>
+							Intention {selectedIntent.ref}
+						</button>
+						<button
+							type="button"
+							className="chip"
+							aria-pressed={inboxScope === "project"}
+							onClick={() => setInboxScope("project")}
+						>
+							Tout le projet ({cards.length})
+						</button>
+					</div>
+				)}
+
 				{displayedCards.length === 0 ? (
 					<p style={{ color: "var(--text-3)", margin: "8px 0" }}>Aucune carte dans cette file.</p>
 				) : (
@@ -215,7 +339,15 @@ export function WorkflowView({ features, cards, onAnswerCard }: WorkflowViewProp
 						>
 							<div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
 								<span className="tag vermilion">{CARD_KIND_LABEL[card.kind]}</span>
-								<span className="tag mono">{card.featureRef}</span>
+								<button
+									type="button"
+									className="tag mono"
+									style={{ cursor: "pointer" }}
+									onClick={() => onSelectIntent(card.featureRef)}
+									title={`Filtrer sur ${card.featureRef}`}
+								>
+									{card.featureRef}
+								</button>
 								<span style={{ marginLeft: "auto", fontSize: 11, color: "var(--text-3)" }}>
 									{card.authorAgent} · {card.createdAt}
 								</span>
