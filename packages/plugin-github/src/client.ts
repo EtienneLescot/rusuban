@@ -274,7 +274,7 @@ export class GitHubHostPlugin implements ScmCiPlugin {
 	constructor(config: GitHubAuthConfig) {
 		this.auth = new GitHubAuthManager(config);
 		this.apiBase = (config.apiBaseUrl ?? "https://api.github.com").replace(/\/+$/, "");
-		this.fetchFn = config.fetchImpl ?? fetch;
+		this.fetchFn = config.fetchImpl ?? ((input, init) => fetch(input, init));
 	}
 
 	private async rest<T>(
