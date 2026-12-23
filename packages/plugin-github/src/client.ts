@@ -264,6 +264,107 @@ export function normalizeGraphQlIssue(repo: string, i: Record<string, unknown>):
 	};
 }
 
+export interface NormalizedGitHubReleaseAsset {
+	name: string;
+	size: number;
+	sha256: string | null;
+	downloadUrl: string;
+}
+
+export interface NormalizedGitHubRelease {
+	id: number;
+	tag: string;
+	name: string;
+	draft: boolean;
+	prerelease: boolean;
+	targetCommitish: string;
+	htmlUrl: string;
+	createdAt: string;
+	publishedAt: string | null;
+	assets: NormalizedGitHubReleaseAsset[];
+	expectedSha256: Partial<Record<"macos" | "windows" | "linux", string>>;
+}
+
+export interface ParsedParityScenario {
+	id: string;
+	domain: string;
+	title: string;
+	priority: "P0" | "P1" | "P2" | "P3";
+	gate: "smoke-core" | "release-blocker" | "core" | "advisory";
+	mode: "static" | "animated-sequence" | "measurement" | "human-only";
+	watchPaths: string[];
+	platforms: Array<"macos" | "windows" | "linux">;
+	holdout: boolean;
+}
+
+function parseAssetDigestSha256(digest: unknown): string | null {
+	if (typeof digest !== "string") return null;
+	const match = digest.trim().match(/^(?:sha256:)?([a-f0-9]{64})$/i);
+	return match?.[1] ? match[1].toLowerCase() : null;
+}
+
+export function extractPlatformSha256FromAssets(
+	assets: NormalizedGitHubReleaseAsset[],
+): Partial<Record<"macos" | "windows" | "linux", string>> {
+	const installers = assets.filter((a) => {
+		const lower = a.name.toLowerCase();
+		return (
+			Boolean(a.sha256) &&
+			!lower.endsWith(".sha256") &&
+			!lower.endsWith(".blockmap") &&
+			!lower.endsWith(".yml") &&
+			!lower.endsWith(".yaml") &&
+			!lower.endsWith(".json") &&
+			!lower.endsWith(".zsync")
+		);
+	});
+
+	const pick = (patterns: RegExp[]): string | undefined => {
+		for (const re of patterns) {
+			const hit = installers.find((a) => re.test(a.name));
+			if (hit?.sha256) return hit.sha256;
+		}
+		return undefined;
+	};
+
+	const macos = pick([/\.dmg$/i, /mac.*\.zip$/i, /darwin.*\.zip$/i]);
+	const windows = pick([/setup.*\.exe$/i, /\.exe$/i, /\.msi$/i, /win.*\.zip$/i]);
+	const linux = pick([/\.appimage$/i, /\.deb$/i, /linux.*\.tar\.gz$/i]);
+
+	return {
+		...(macos ? { macos } : {}),
+		...(windows ? { windows } : {}),
+		...(linux ? { linux } : {}),
+	};
+}
+
+function normalizePriority(raw: unknown): "P0" | "P1" | "P2" | "P3" {
+	const v = String(raw ?? "").toUpperCase();
+	if (v === "P0" || v === "P1" || v === "P2" || v === "P3") return v;
+	return "P1";
+}
+
+function normalizeGate(
+	raw: unknown,
+	priority: "P0" | "P1" | "P2" | "P3",
+): "smoke-core" | "release-blocker" | "core" | "advisory" {
+	const v = String(raw ?? "").toLowerCase();
+	if (v === "smoke-core" || v === "release-blocker" || v === "core" || v === "advisory") {
+		return v;
+	}
+	return priority === "P0" ? "smoke-core" : "core";
+}
+
+function normalizePlatforms(raw: unknown): Array<"macos" | "windows" | "linux"> {
+	if (!Array.isArray(raw)) return ["macos", "windows", "linux"];
+	const out = raw
+		.map((p) => String(p).toLowerCase())
+		.filter(
+			(p): p is "macos" | "windows" | "linux" => p === "macos" || p === "windows" || p === "linux",
+		);
+	return out.length > 0 ? [...new Set(out)] : ["macos", "windows", "linux"];
+}
+
 export class GitHubHostPlugin implements ScmCiPlugin {
 	readonly provider = "github" as const;
 	readonly capabilities = ["intent-source", "scm-ci"] as const;
@@ -618,6 +719,137 @@ export class GitHubHostPlugin implements ScmCiPlugin {
 		};
 	}
 
+	async listRecentReleases(repo: string, limit = 8): Promise<NormalizedGitHubRelease[]> {
+		const res = await this.rest<
+			Array<{
+				id: number;
+				tag_name?: string;
+				name?: string | null;
+				draft?: boolean;
+				prerelease?: boolean;
+				target_commitish?: string;
+				html_url?: string;
+				created_at?: string;
+				published_at?: string | null;
+				assets?: Array<{
+					name?: string;
+					size?: number;
+					digest?: string | null;
+					browser_download_url?: string;
+				}>;
+			}>
+		>(repo, `/repos/${repo}/releases?per_page=${Math.min(Math.max(limit, 1), 30)}`);
+		return (res.data ?? [])
+			.filter((r) => Boolean(r.tag_name?.trim()))
+			.map((r) => {
+				const assets: NormalizedGitHubReleaseAsset[] = (r.assets ?? []).map((a) => ({
+					name: String(a.name ?? ""),
+					size: Number(a.size ?? 0),
+					sha256: parseAssetDigestSha256(a.digest),
+					downloadUrl: String(a.browser_download_url ?? ""),
+				}));
+				return {
+					id: Number(r.id),
+					tag: String(r.tag_name ?? "").trim(),
+					name: String(r.name ?? r.tag_name ?? "").trim(),
+					draft: Boolean(r.draft),
+					prerelease: Boolean(r.prerelease),
+					targetCommitish: String(r.target_commitish ?? ""),
+					htmlUrl: String(r.html_url ?? ""),
+					createdAt: String(r.created_at ?? ""),
+					publishedAt: r.published_at ? String(r.published_at) : null,
+					assets,
+					expectedSha256: extractPlatformSha256FromAssets(assets),
+				};
+			});
+	}
+
+	async compareCommitsChangedFiles(repo: string, base: string, head: string): Promise<string[]> {
+		if (!base.trim() || !head.trim() || base.trim() === head.trim()) return [];
+		try {
+			const res = await this.rest<{ files?: Array<{ filename?: string }> }>(
+				repo,
+				`/repos/${repo}/compare/${encodeURIComponent(base.trim())}...${encodeURIComponent(head.trim())}`,
+			);
+			return (res.data.files ?? []).map((f) => String(f.filename ?? "").trim()).filter(Boolean);
+		} catch {
+			return [];
+		}
+	}
+
+	async readParityCatalog(repo: string, ref: string): Promise<ParsedParityScenario[]> {
+		const readJsonFile = async (filePath: string): Promise<Record<string, unknown> | null> => {
+			try {
+				const res = await this.rest<{ content?: string }>(
+					repo,
+					`/repos/${repo}/contents/${filePath}?ref=${encodeURIComponent(ref)}`,
+				);
+				if (!res.data.content) return null;
+				return JSON.parse(decodeBase64Utf8(res.data.content)) as Record<string, unknown>;
+			} catch {
+				return null;
+			}
+		};
+
+		const [statesDoc, sequencesDoc] = await Promise.all([
+			readJsonFile("parity/states.json"),
+			readJsonFile("parity/sequences.json"),
+		]);
+
+		const out: ParsedParityScenario[] = [];
+		const seen = new Set<string>();
+
+		const rawStates = Array.isArray(statesDoc?.states) ? statesDoc.states : [];
+		for (const item of rawStates) {
+			if (!item || typeof item !== "object") continue;
+			const s = item as Record<string, unknown>;
+			const id = String(s.id ?? "").trim();
+			if (!id || seen.has(id)) continue;
+			seen.add(id);
+			const priority = normalizePriority(s.priority);
+			const pre = (s.preconditions as Record<string, unknown> | undefined) ?? {};
+			out.push({
+				id,
+				domain: String(s.group ?? s.domain ?? "general").trim() || "general",
+				title: String(s.title ?? s.surface ?? id).trim() || id,
+				priority,
+				gate: normalizeGate(s.gate, priority),
+				mode: "static",
+				watchPaths: Array.isArray(s.watchPaths)
+					? s.watchPaths.map((p) => String(p).trim()).filter(Boolean)
+					: [],
+				platforms: normalizePlatforms(s.platforms ?? pre.platforms),
+				holdout: false,
+			});
+		}
+
+		const rawSeqs = Array.isArray(sequencesDoc?.sequences) ? sequencesDoc.sequences : [];
+		for (const item of rawSeqs) {
+			if (!item || typeof item !== "object") continue;
+			const s = item as Record<string, unknown>;
+			const id = String(s.id ?? "").trim();
+			if (!id || seen.has(id)) continue;
+			seen.add(id);
+			const priority = normalizePriority(s.priority);
+			const pre = (s.preconditions as Record<string, unknown> | undefined) ?? {};
+			out.push({
+				id,
+				domain: String(s.group ?? s.domain ?? "sequence").trim() || "sequence",
+				title: String(s.title ?? s.surface ?? id).trim() || id,
+				priority,
+				gate: normalizeGate(s.gate, priority),
+				mode: "animated-sequence",
+				watchPaths: Array.isArray(s.watchPaths)
+					? s.watchPaths.map((p) => String(p).trim()).filter(Boolean)
+					: [],
+				platforms: normalizePlatforms(s.platforms ?? pre.platforms),
+				holdout: false,
+			});
+		}
+
+		return out;
+	}
+
 	async dispatchReleaseWorkflow(input: {
 		repo: string;
 		workflowFile: string;
@@ -744,6 +976,22 @@ export class GitHubHostPlugin implements ScmCiPlugin {
 				itemKind: "push",
 				headBranch: ref,
 				headSha: typeof payload.after === "string" ? payload.after : null,
+				ciConclusion: null,
+				shouldSyncRepo: Boolean(repo),
+			};
+		}
+
+		if (eventType === "release") {
+			const rel = payload.release as { tag_name?: string; target_commitish?: string } | undefined;
+			return {
+				provider: "github",
+				eventType,
+				repo,
+				action,
+				itemNumber: null,
+				itemKind: "other",
+				headBranch: rel?.tag_name ?? null,
+				headSha: rel?.target_commitish ?? null,
 				ciConclusion: null,
 				shouldSyncRepo: Boolean(repo),
 			};

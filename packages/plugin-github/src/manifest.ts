@@ -66,6 +66,7 @@ export function buildGitHubAppManifest(options: {
 			"check_run",
 			"status",
 			"push",
+			"release",
 			"workflow_run",
 		],
 	};

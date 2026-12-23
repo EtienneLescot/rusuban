@@ -1,6 +1,6 @@
 import { generateKeyPairSync } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
-import { GitHubHostPlugin } from "./client.js";
+import { extractPlatformSha256FromAssets, GitHubHostPlugin } from "./client.js";
 import { createGitHubAppJwt } from "./jwt.js";
 import { buildGitHubAppManifest } from "./manifest.js";
 
@@ -184,5 +184,20 @@ describe("@rusuban/plugin-github", () => {
 			headSha: "deadbeef",
 			shouldSyncRepo: true,
 		});
+	});
+
+	it("extracts 3-OS installer SHA-256 digests and ignores checksum sidecars", () => {
+		const macSha = "a".repeat(64);
+		const winSha = "b".repeat(64);
+		const linSha = "c".repeat(64);
+		const sidecarSha = "d".repeat(64);
+		const out = extractPlatformSha256FromAssets([
+			{ name: "App-macOS-native.dmg.sha256", size: 90, sha256: sidecarSha, downloadUrl: "" },
+			{ name: "App-macOS-native.dmg", size: 1000, sha256: macSha, downloadUrl: "" },
+			{ name: "App.Setup.3.0.0-rc.7-x64.exe", size: 2000, sha256: winSha, downloadUrl: "" },
+			{ name: "App-Linux-3.0.0-rc.7-x86_64.AppImage", size: 3000, sha256: linSha, downloadUrl: "" },
+			{ name: "latest-v3.json", size: 500, sha256: sidecarSha, downloadUrl: "" },
+		]);
+		expect(out).toEqual({ macos: macSha, windows: winSha, linux: linSha });
 	});
 });
