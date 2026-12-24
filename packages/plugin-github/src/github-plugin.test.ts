@@ -200,4 +200,118 @@ describe("@rusuban/plugin-github", () => {
 		]);
 		expect(out).toEqual({ macos: macSha, windows: winSha, linux: linSha });
 	});
+
+	it("parses Refract parity.config.json, states requiredControls, and sequence actions/assertions", async () => {
+		const b64 = (obj: unknown) => Buffer.from(JSON.stringify(obj), "utf8").toString("base64");
+		const files: Record<string, unknown> = {
+			"parity.config.json": {
+				name: "Demo",
+				platforms: { macos: { lang: "swift", root: "native/macos" } },
+				ssot: {
+					states: "parity/states.json",
+					sequences: "parity/sequences.json",
+					contracts: "parity/contracts.json",
+					rubric: "parity/rubric.json",
+					invariants: "parity/invariants.yaml",
+				},
+			},
+			"parity/states.json": {
+				states: [
+					{
+						id: "HUD-01",
+						group: "HUD",
+						surface: "HUD Overlay",
+						priority: "P0",
+						gate: "smoke-core",
+						watchPaths: ["crates/app/**"],
+						preconditions: {},
+						requiredControls: [
+							{ id: "hud.record", cardinality: 1, labels: { en: "Record button" } },
+							{ id: "hud.orient", cardinality: 1, labels: { en: "Orientation toggle" } },
+						],
+						visibilityRules: [],
+						platformExceptions: [{ platform: "linux", reason: "Wayland portal" }],
+						rubric: ["hud-parity"],
+					},
+					{
+						id: "HUD-02",
+						group: "HUD",
+						surface: "HUD Overlay",
+						priority: "P1",
+						preconditions: {},
+						requiredControls: [{ id: "hud.lang", labels: { en: "Language popover" } }],
+						visibilityRules: [],
+						platformExceptions: [],
+					},
+				],
+			},
+			"parity/sequences.json": {
+				sequences: [
+					{
+						id: "J3",
+						group: "Timeline",
+						surface: "Timeline Empty Scrub",
+						priority: "P0",
+						gate: "release-blocker",
+						watchPaths: ["crates/core/**"],
+						platforms: ["macos", "windows", "linux"],
+						actions: [
+							{
+								id: "scrub-ruler",
+								type: "drag",
+								description: "Drag on ruler",
+								expect: "Playhead tracks",
+							},
+						],
+						assertions: {
+							minDurationSec: 2,
+							maxFrozenFrameRun: 1,
+							requireMonotonicTimecode: true,
+							requireAudioTrack: true,
+						},
+					},
+				],
+			},
+		};
+
+		const plugin = new GitHubHostPlugin({
+			token: "ghp_test",
+			fetchImpl: async (input) => {
+				const url = String(input);
+				const match = /\/contents\/(.+?)\?ref=/.exec(url);
+				const key = match?.[1] ? decodeURIComponent(match[1]) : "";
+				if (key && files[key]) {
+					return new Response(JSON.stringify({ content: b64(files[key]) }), { status: 200 });
+				}
+				return new Response("Not Found", { status: 404 });
+			},
+		});
+
+		const catalog = await plugin.readParityCatalog("example-org/sample-app", "feat/v3");
+		expect(catalog).toHaveLength(3);
+		expect(catalog[0]).toMatchObject({
+			id: "HUD-01",
+			title: "HUD Overlay — Record button",
+			priority: "P0",
+			gate: "smoke-core",
+			mode: "static",
+			rubric: ["hud-parity"],
+			platformExceptions: [{ platform: "linux", reason: "Wayland portal" }],
+		});
+		expect(catalog[0]?.checks).toHaveLength(2);
+		expect(catalog[1]?.title).toBe("HUD Overlay — Language popover");
+		expect(catalog[2]).toMatchObject({
+			id: "J3",
+			title: "Timeline Empty Scrub",
+			mode: "animated-sequence",
+			gate: "release-blocker",
+		});
+		expect(catalog[2]?.checks?.map((c) => c.kind)).toEqual([
+			"action",
+			"assertion",
+			"assertion",
+			"assertion",
+			"assertion",
+		]);
+	});
 });

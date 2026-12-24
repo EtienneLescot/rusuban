@@ -25,6 +25,7 @@ import type {
 	EvidenceBundleRecord,
 	HoldoutScenarioRecord,
 	RcScenarioCell,
+	RcScenarioCheck,
 	RcScenarioRow,
 } from "../durable-objects/project.js";
 import type { RunnerOs, SdlcPhase, Tier, WorkflowMode } from "../types/env.js";
@@ -244,7 +245,7 @@ export function ProtocolMatrixCellAdapter(
 		expires_at: string | null;
 	}>,
 	bundles: EvidenceBundleRecord[],
-	expectedSha256: Partial<Record<RunnerOs, string>>,
+	_expectedSha256: Partial<Record<RunnerOs, string>>,
 ): RcScenarioRow[] {
 	const cellLookup = new Map<string, RcMatrixCell>();
 	for (const c of matrix) {
@@ -263,15 +264,18 @@ export function ProtocolMatrixCellAdapter(
 					scenarioId: scenario.id,
 					platform: os,
 					status: "SKIP_ENV",
-					binarySha256: expectedSha256[os] ?? "",
-					sha256Verified: Boolean(expectedSha256[os]),
+					binarySha256: "",
+					sha256Verified: false,
+					sha256Mismatch: false,
 					durationSec: 0,
-					summary: `Not targeted on ${os}`,
+					summary: `Non ciblé sur ${os}`,
 				};
 				continue;
 			}
 			const waiver = c.waiverId ? waiverLookup.get(`${scenario.id}:${os}`) : undefined;
 			const bundle = c.bundleId ? bundleLookup.get(c.bundleId) : undefined;
+			const actualSha = c.binarySha256 ?? "";
+			const hasExecutedSha = Boolean(actualSha);
 			cells[os] = {
 				scenarioId: scenario.id,
 				platform: os,
@@ -290,12 +294,30 @@ export function ProtocolMatrixCellAdapter(
 						}
 					: undefined,
 				evidenceBundleId: c.bundleId,
-				binarySha256: c.binarySha256 ?? expectedSha256[os] ?? "",
-				sha256Verified: !c.sha256Mismatch,
+				binarySha256: actualSha,
+				sha256Verified: hasExecutedSha && !c.sha256Mismatch,
+				sha256Mismatch: Boolean(c.sha256Mismatch),
 				durationSec: bundle?.durationSec ?? 0,
 				summary: c.reason ?? c.status,
 			};
 		}
+
+		const publicSpec = !scenario.holdout ? scenario.spec : undefined;
+		const checks = Array.isArray(publicSpec?.checks)
+			? (publicSpec.checks as RcScenarioCheck[])
+			: undefined;
+		const rubric = Array.isArray(publicSpec?.rubric) ? (publicSpec.rubric as string[]) : undefined;
+		const platformExceptions = Array.isArray(publicSpec?.platformExceptions)
+			? (publicSpec.platformExceptions as Array<{
+					platform: string;
+					reason: string;
+					ruleId?: string;
+				}>)
+			: undefined;
+		const assertions =
+			publicSpec?.assertions && typeof publicSpec.assertions === "object"
+				? (publicSpec.assertions as Record<string, string | number | boolean>)
+				: undefined;
 
 		return {
 			id: scenario.id,
@@ -305,6 +327,10 @@ export function ProtocolMatrixCellAdapter(
 			gate: scenario.gate,
 			mode: scenario.mode,
 			watchPaths: scenario.watchPaths,
+			...(checks && checks.length > 0 ? { checks } : {}),
+			...(rubric && rubric.length > 0 ? { rubric } : {}),
+			...(platformExceptions && platformExceptions.length > 0 ? { platformExceptions } : {}),
+			...(assertions ? { assertions } : {}),
 			cells,
 		};
 	});

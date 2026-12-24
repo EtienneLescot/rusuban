@@ -57,6 +57,8 @@ export interface SyncProjectResult {
 	todoCount: number;
 	autoMergedPrs: number[];
 	parityScenariosSynced?: number;
+	parityScenariosPruned?: number;
+	parityRefUsed?: string;
 	trackedRcTags?: string[];
 	error?: string;
 }
@@ -70,8 +72,12 @@ export async function syncProjectWithGitHub(
 	env: CloudEnv,
 	projectId: string,
 	pluginOverride?: GitHubHostPlugin,
+	options?: { parityRef?: string },
 ): Promise<SyncProjectResult> {
 	const stub = env.PROJECT_DO.getByName(projectId);
+	if (options?.parityRef !== undefined) {
+		await stub.setParityRef(options.parityRef);
+	}
 	const meta = await stub.getProjectMeta();
 	const repo = meta?.repo?.trim() ?? "";
 	const defaultBranch = meta?.defaultBranch?.trim() || "main";
@@ -123,25 +129,65 @@ export async function syncProjectWithGitHub(
 		rules,
 	});
 
-	// Best-effort sync of optional `parity/` QA catalog & latest GitHub RC/pre-releases
-	// (automatically tracks new RCs with exact 3-OS SHA-256 digests and smart delta changedFiles)
+	// Best-effort sync of GitHub RC/pre-releases AND optional `parity/` QA catalog.
+	// Resolution order for `parity/`:
+	//   1. Explicit project `parityRef` (when next major release lives on an integration branch)
+	//   2. Latest RC release commit SHA / tag (`rel.targetCommitish`)
+	//   3. Repository default branch (`branch`)
 	let parityScenariosSynced = 0;
+	let parityScenariosPruned = 0;
+	let parityRefUsed: string | undefined;
 	const trackedRcTags: string[] = [];
+	let rcReleases: Awaited<ReturnType<GitHubHostPlugin["listRecentReleases"]>> = [];
+
 	try {
-		const scenarios = await plugin.readParityCatalog(repo, branch);
-		if (scenarios.length > 0) {
-			const res = await stub.upsertHoldoutScenariosBatch(scenarios);
-			parityScenariosSynced = res.count;
+		const releases = await plugin.listRecentReleases(repo, 8);
+		rcReleases = releases.filter((r) => r.prerelease || /(?:^|[.\-_])rc[.\-_]?\d+/i.test(r.tag));
+	} catch {
+		// Releases API is optional in tests or repos without releases
+	}
+
+	try {
+		const latestRcRef = rcReleases[0]?.targetCommitish || rcReleases[0]?.tag || "";
+		const candidateRefs = [
+			...new Set(
+				[options?.parityRef?.trim() || meta?.parityRef?.trim() || "", latestRcRef, branch].filter(
+					Boolean,
+				),
+			),
+		];
+		for (const ref of candidateRefs) {
+			const scenarios = await plugin.readParityCatalog(repo, ref);
+			if (scenarios.length > 0) {
+				const mapped = scenarios.map((s) => ({
+					id: s.id,
+					domain: s.domain,
+					title: s.title,
+					priority: s.priority,
+					gate: s.gate,
+					mode: s.mode,
+					watchPaths: s.watchPaths,
+					platforms: s.platforms,
+					holdout: s.holdout,
+					spec: {
+						...(s.checks?.length ? { checks: s.checks } : {}),
+						...(s.rubric?.length ? { rubric: s.rubric } : {}),
+						...(s.platformExceptions?.length ? { platformExceptions: s.platformExceptions } : {}),
+						...(s.assertions ? { assertions: s.assertions } : {}),
+					},
+				}));
+				const res = await stub.upsertHoldoutScenariosBatch(mapped, { replaceNonHoldout: true });
+				parityScenariosSynced = res.count;
+				parityScenariosPruned = res.pruned;
+				parityRefUsed = ref;
+				break;
+			}
 		}
 	} catch {
 		// Optional parity catalog may be absent or inaccessible in some repos
 	}
 
 	try {
-		const releases = await plugin.listRecentReleases(repo, 8);
-		const rcReleases = releases.filter(
-			(r) => r.prerelease || /(?:^|[.\-_])rc[.\-_]?\d+/i.test(r.tag),
-		);
 		// Sync the latest 2 RC releases (oldest first) so prevTag carry-over resolves cleanly
 		const windowRcs = rcReleases.slice(0, 2).reverse();
 		for (let idx = 0; idx < windowRcs.length; idx += 1) {
@@ -167,7 +213,7 @@ export async function syncProjectWithGitHub(
 			trackedRcTags.push(rel.tag);
 		}
 	} catch {
-		// Releases API is optional in tests or repos without releases
+		// Releases sync is optional in isolated tests
 	}
 
 	// Server-side autonomous merge (at most 1 eligible PR per sync, strictly when Merge Switch is armed)
@@ -226,6 +272,8 @@ export async function syncProjectWithGitHub(
 		todoCount: synced.todoCount,
 		autoMergedPrs,
 		parityScenariosSynced,
+		parityScenariosPruned,
+		...(parityRefUsed ? { parityRefUsed } : {}),
 		trackedRcTags,
 	};
 }

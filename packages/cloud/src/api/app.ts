@@ -430,7 +430,24 @@ export function createApiApp(options: ApiAppOptions = {}): OpenAPIHono<{
 			if (denied) return denied;
 
 			const { id: projectId } = c.req.valid("param");
-			const result = await syncProjectWithGitHub(c.env, projectId);
+			let parityRef: string | undefined;
+			try {
+				const rawText = await c.req.text();
+				if (rawText.trim()) {
+					const parsed = JSON.parse(rawText) as { parityRef?: unknown };
+					if (typeof parsed.parityRef === "string") {
+						parityRef = parsed.parityRef;
+					}
+				}
+			} catch {
+				// Optional JSON body
+			}
+			const result = await syncProjectWithGitHub(
+				c.env,
+				projectId,
+				undefined,
+				parityRef !== undefined ? { parityRef } : undefined,
+			);
 			if (!result.ok) {
 				return c.json(result, 400);
 			}
@@ -674,6 +691,7 @@ export function createApiApp(options: ApiAppOptions = {}): OpenAPIHono<{
 								repo: z.string().default(""),
 								defaultBranch: z.string().default("main"),
 								workflowMode: z.enum(["release-train", "continuous"]).default("release-train"),
+								parityRef: z.string().optional(),
 							}),
 						},
 					},
@@ -1297,6 +1315,7 @@ export function createApiApp(options: ApiAppOptions = {}): OpenAPIHono<{
 					content: {
 						"application/json": {
 							schema: z.object({
+								replaceNonHoldout: z.boolean().optional(),
 								scenarios: z
 									.array(
 										z.object({
@@ -1315,6 +1334,7 @@ export function createApiApp(options: ApiAppOptions = {}): OpenAPIHono<{
 												.array(z.enum(["macos", "windows", "linux"]))
 												.default(["macos", "windows", "linux"]),
 											holdout: z.boolean().default(false),
+											spec: z.record(z.string(), z.unknown()).optional(),
 										}),
 									)
 									.min(1),
@@ -1336,9 +1356,11 @@ export function createApiApp(options: ApiAppOptions = {}): OpenAPIHono<{
 			if (denied) return denied;
 
 			const { id: projectId } = c.req.valid("param");
-			const { scenarios } = c.req.valid("json");
-			const res =
-				await c.env.PROJECT_DO.getByName(projectId).upsertHoldoutScenariosBatch(scenarios);
+			const { scenarios, replaceNonHoldout } = c.req.valid("json");
+			const res = await c.env.PROJECT_DO.getByName(projectId).upsertHoldoutScenariosBatch(
+				scenarios,
+				replaceNonHoldout ? { replaceNonHoldout: true } : undefined,
+			);
 			return c.json({ ok: true, ...res });
 		},
 	);

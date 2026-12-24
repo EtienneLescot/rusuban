@@ -118,6 +118,13 @@ export interface EvidenceBundleRecord {
 	createdAt: string;
 }
 
+export interface RcScenarioCheck {
+	id: string;
+	label: string;
+	kind: "control" | "action" | "assertion";
+	detail?: string;
+}
+
 export interface RcScenarioCell {
 	scenarioId: string;
 	platform: RunnerOs;
@@ -136,6 +143,7 @@ export interface RcScenarioCell {
 	evidenceBundleId?: string;
 	binarySha256: string;
 	sha256Verified: boolean;
+	sha256Mismatch?: boolean;
 	durationSec: number;
 	summary: string;
 }
@@ -148,6 +156,10 @@ export interface RcScenarioRow {
 	gate: RcGateKind;
 	mode: "static" | "animated-sequence" | "measurement" | "human-only";
 	watchPaths: string[];
+	checks?: RcScenarioCheck[];
+	rubric?: string[];
+	platformExceptions?: Array<{ platform: string; reason: string; ruleId?: string }>;
+	assertions?: Record<string, string | number | boolean>;
 	cells: Record<RunnerOs, RcScenarioCell>;
 }
 
@@ -330,6 +342,13 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 			} catch {
 				// Column already exists on upgraded DO instances
 			}
+			try {
+				this.ctx.storage.sql.exec(
+					"ALTER TABLE project_meta ADD COLUMN parity_ref TEXT NOT NULL DEFAULT ''",
+				);
+			} catch {
+				// Column already exists on upgraded DO instances
+			}
 		});
 	}
 
@@ -339,22 +358,35 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 		repo: string;
 		defaultBranch?: string;
 		workflowMode?: WorkflowMode;
+		parityRef?: string;
 	}): void {
 		const now = new Date().toISOString();
 		this.ctx.storage.sql.exec(
-			`INSERT INTO project_meta (id, name, repo, default_branch, workflow_mode, updated_at)
-			 VALUES (?, ?, ?, ?, ?, ?)
+			`INSERT INTO project_meta (id, name, repo, default_branch, workflow_mode, parity_ref, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?)
 			 ON CONFLICT(id) DO UPDATE SET
 			   name = excluded.name,
 			   repo = excluded.repo,
 			   default_branch = excluded.default_branch,
 			   workflow_mode = COALESCE(NULLIF(excluded.workflow_mode, ''), project_meta.workflow_mode),
+			   parity_ref = CASE WHEN ? = 1 THEN excluded.parity_ref ELSE project_meta.parity_ref END,
 			   updated_at = excluded.updated_at`,
 			input.id,
 			input.name,
 			input.repo,
 			input.defaultBranch ?? "main",
 			input.workflowMode ?? "release-train",
+			input.parityRef?.trim() ?? "",
+			now,
+			input.parityRef !== undefined ? 1 : 0,
+		);
+	}
+
+	setParityRef(parityRef: string): void {
+		const now = new Date().toISOString();
+		this.ctx.storage.sql.exec(
+			"UPDATE project_meta SET parity_ref = ?, updated_at = ?",
+			parityRef.trim(),
 			now,
 		);
 	}
@@ -365,6 +397,7 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 		repo: string;
 		defaultBranch: string;
 		workflowMode: WorkflowMode;
+		parityRef: string;
 	} | null {
 		const row = this.ctx.storage.sql
 			.exec<{
@@ -373,7 +406,10 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 				repo: string;
 				default_branch: string;
 				workflow_mode?: string;
-			}>("SELECT id, name, repo, default_branch, workflow_mode FROM project_meta LIMIT 1")
+				parity_ref?: string;
+			}>(
+				"SELECT id, name, repo, default_branch, workflow_mode, parity_ref FROM project_meta LIMIT 1",
+			)
 			.toArray()[0];
 		if (!row) return null;
 		return {
@@ -382,6 +418,7 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 			repo: row.repo,
 			defaultBranch: row.default_branch,
 			workflowMode: row.workflow_mode === "continuous" ? "continuous" : "release-train",
+			parityRef: row.parity_ref?.trim() ?? "",
 		};
 	}
 
@@ -799,11 +836,33 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 			holdout?: boolean;
 			spec?: Record<string, unknown>;
 		}>,
-	): { count: number } {
+		options?: { replaceNonHoldout?: boolean },
+	): { count: number; pruned: number } {
 		for (const s of scenarios) {
 			this.upsertHoldoutScenario(s);
 		}
-		return { count: scenarios.length };
+		let pruned = 0;
+		if (options?.replaceNonHoldout && scenarios.length > 0) {
+			const incomingIds = new Set(scenarios.map((s) => s.id));
+			const existing = this.ctx.storage.sql
+				.exec<{ id: string }>("SELECT id FROM holdout_scenarios WHERE holdout = 0")
+				.toArray();
+			for (const row of existing) {
+				if (!incomingIds.has(row.id)) {
+					this.ctx.storage.sql.exec("DELETE FROM holdout_scenarios WHERE id = ?", row.id);
+					pruned += 1;
+				}
+			}
+		}
+		if (scenarios.length > 0) {
+			const campaigns = this.ctx.storage.sql
+				.exec<{ tag: string }>("SELECT tag FROM rc_campaigns ORDER BY created_at ASC")
+				.toArray();
+			for (const c of campaigns) {
+				this.evaluateRcCampaign(c.tag);
+			}
+		}
+		return { count: scenarios.length, pruned };
 	}
 
 	listHoldoutScenarios(includeSpec = false, role?: McpRole): HoldoutScenarioRecord[] {
@@ -1098,7 +1157,7 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 			.toArray()[0];
 		if (!campaign) return null;
 
-		const scenarios = this.listHoldoutScenarios(false);
+		const scenarios = this.listHoldoutScenarios(true);
 		const bundles = this.listEvidenceBundles(tag);
 		const expectedSha256 = JSON.parse(campaign.expected_sha256_json) as Partial<
 			Record<RunnerOs, string>
