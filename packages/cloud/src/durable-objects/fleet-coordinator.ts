@@ -48,14 +48,25 @@ export type AcquireLeaseResult =
 
 const DEFAULT_LEASE_TTL_MS = 15 * 60_000;
 const HEARTBEAT_STALE_MS = 120_000;
+const HEARTBEAT_SQL_SYNC_INTERVAL_MS = 10 * 60_000;
 const VALID_RUNNER_OS = new Set<RunnerOs>(["macos", "windows", "linux"]);
 const VALID_RUNNER_TRUST = new Set<TrustMode>(["dedicated-qa", "ephemeral-vm", "personal"]);
+
+interface RunnerSocketAttachment {
+	runnerId: string;
+	heartbeatAt?: string;
+	lastCapsJson?: string | null;
+	lastTccReady?: number | null;
+	lastVncUrl?: string | null;
+	lastSqlSyncMs?: number;
+}
 
 /**
  * FleetCoordinatorDO:
  * - Accepts outbound runner WebSockets (`/ws/runner`) with WebSocket Hibernation.
  * - Authenticates enrollment/runner tokens using Web Crypto SHA-256 + timingSafeEqual.
  * - Maintains online runners, capabilities, atomic leases with FIFO queue & disconnect expiry.
+ * - Keeps high-frequency heartbeats in memory + Hibernation attachments to avoid SQLite row-write storms.
  * - Relays `desktop.rpc` / `job.dispatch` / `supervisor.exec` RPC calls to connected runners.
  */
 export class FleetCoordinatorDO extends DurableObject<CloudEnv> {
@@ -63,6 +74,7 @@ export class FleetCoordinatorDO extends DurableObject<CloudEnv> {
 		string,
 		{ resolve: (value: unknown) => void; reject: (err: Error) => void }
 	>();
+	private liveHeartbeats = new Map<string, string>();
 
 	constructor(ctx: DurableObjectState, env: CloudEnv) {
 		super(ctx, env);
@@ -239,11 +251,27 @@ export class FleetCoordinatorDO extends DurableObject<CloudEnv> {
 			now,
 		);
 
+		this.liveHeartbeats.set(input.id, now);
 		const runner = this.getRunner(input.id);
 		if (!runner) {
 			throw new Error(`Runner ${input.id} not found after registration`);
 		}
 		return runner;
+	}
+
+	private resolveLiveHeartbeat(runnerId: string, sqlHeartbeatAt: string): string {
+		let best = sqlHeartbeatAt;
+		const mem = this.liveHeartbeats.get(runnerId);
+		if (mem && mem > best) {
+			best = mem;
+		}
+		for (const ws of this.ctx.getWebSockets(runnerId)) {
+			const att = ws.deserializeAttachment() as RunnerSocketAttachment | null;
+			if (att?.heartbeatAt && att.heartbeatAt > best) {
+				best = att.heartbeatAt;
+			}
+		}
+		return best;
 	}
 
 	listRunners(filter?: {
@@ -319,7 +347,7 @@ export class FleetCoordinatorDO extends DurableObject<CloudEnv> {
 				status: effectiveStatus,
 				capabilities,
 				hardware: r.hardware,
-				heartbeatAt: r.heartbeat_at,
+				heartbeatAt: this.resolveLiveHeartbeat(r.id, r.heartbeat_at),
 				tccReady: r.tcc_ready === 1,
 				vncUrl: r.vnc_url ?? undefined,
 				lease,
@@ -632,14 +660,18 @@ export class FleetCoordinatorDO extends DurableObject<CloudEnv> {
 		}
 		const staleThreshold = new Date(Date.now() - HEARTBEAT_STALE_MS).toISOString();
 		const staleRunners = this.ctx.storage.sql
-			.exec<{ id: string }>(
-				"SELECT id FROM runners WHERE status != 'offline' AND heartbeat_at < ?",
+			.exec<{ id: string; heartbeat_at: string }>(
+				"SELECT id, heartbeat_at FROM runners WHERE status != 'offline' AND heartbeat_at < ?",
 				staleThreshold,
 			)
 			.toArray();
 		for (const sr of staleRunners) {
-			// Only mark offline if no live WebSocket exists
-			if (this.ctx.getWebSockets(sr.id).length === 0) {
+			// Only mark offline if no live WebSocket exists and no recent in-memory heartbeat exists
+			if (
+				this.ctx.getWebSockets(sr.id).length === 0 &&
+				this.resolveLiveHeartbeat(sr.id, sr.heartbeat_at) < staleThreshold
+			) {
+				this.liveHeartbeats.delete(sr.id);
 				this.ctx.storage.sql.exec("DELETE FROM leases WHERE runner_id = ?", sr.id);
 				this.ctx.storage.sql.exec("UPDATE runners SET status = 'offline' WHERE id = ?", sr.id);
 			}
@@ -799,7 +831,13 @@ export class FleetCoordinatorDO extends DurableObject<CloudEnv> {
 		const client = pair[0];
 		const server = pair[1];
 		this.ctx.acceptWebSocket(server, [auth.runnerId]);
-		server.serializeAttachment({ runnerId: auth.runnerId });
+		this.liveHeartbeats.set(auth.runnerId, now);
+		const initialAttachment: RunnerSocketAttachment = {
+			runnerId: auth.runnerId,
+			heartbeatAt: now,
+			lastSqlSyncMs: Date.now(),
+		};
+		server.serializeAttachment(initialAttachment);
 		server.send(
 			JSON.stringify({
 				jsonrpc: "2.0",
@@ -813,7 +851,7 @@ export class FleetCoordinatorDO extends DurableObject<CloudEnv> {
 
 	override async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
 		if (typeof message !== "string") return;
-		const attachment = ws.deserializeAttachment() as { runnerId?: string } | null;
+		const attachment = ws.deserializeAttachment() as RunnerSocketAttachment | null;
 		const runnerId = attachment?.runnerId ?? this.ctx.getTags(ws)[0];
 		if (!runnerId) return;
 
@@ -879,6 +917,7 @@ export class FleetCoordinatorDO extends DurableObject<CloudEnv> {
 			// Never allow runner.hello to self-escalate trust or os_control on a personal runner
 			const safeOsControl =
 				p.osControl === "root-daemon" || p.osControl === "standard" ? p.osControl : null;
+			const capsJson = Array.isArray(p.capabilities) ? JSON.stringify(p.capabilities) : null;
 			this.ctx.storage.sql.exec(
 				`UPDATE runners SET
 				   name = COALESCE(?, name),
@@ -898,7 +937,7 @@ export class FleetCoordinatorDO extends DurableObject<CloudEnv> {
 				osVersion,
 				typeof p.arch === "string" ? p.arch : null,
 				safeOsControl,
-				Array.isArray(p.capabilities) ? JSON.stringify(p.capabilities) : null,
+				capsJson,
 				hardwareStr,
 				tccReady,
 				vncUrl,
@@ -906,6 +945,15 @@ export class FleetCoordinatorDO extends DurableObject<CloudEnv> {
 				now,
 				runnerId,
 			);
+			this.liveHeartbeats.set(runnerId, now);
+			ws.serializeAttachment({
+				runnerId,
+				heartbeatAt: now,
+				lastCapsJson: capsJson ?? attachment?.lastCapsJson ?? null,
+				lastTccReady: tccReady ?? attachment?.lastTccReady ?? null,
+				lastVncUrl: vncUrl ?? attachment?.lastVncUrl ?? null,
+				lastSqlSyncMs: Date.now(),
+			} satisfies RunnerSocketAttachment);
 			if (msg.id !== undefined) {
 				ws.send(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { ok: true, runnerId } }));
 			}
@@ -927,25 +975,52 @@ export class FleetCoordinatorDO extends DurableObject<CloudEnv> {
 
 		if (msg.method === "runner.heartbeat") {
 			const p = msg.params ?? {};
+			const nowMs = Date.now();
+			const capsJson = Array.isArray(p.capabilities) ? JSON.stringify(p.capabilities) : null;
+			const tccReady = typeof p.tccReady === "boolean" ? (p.tccReady ? 1 : 0) : null;
 			const vncUrl =
 				typeof p.vncUrl === "string"
 					? p.vncUrl
 					: typeof p.vncAccessUrl === "string"
 						? p.vncAccessUrl
 						: null;
-			this.ctx.storage.sql.exec(
-				`UPDATE runners SET
-				   heartbeat_at = ?,
-				   capabilities_json = COALESCE(?, capabilities_json),
-				   tcc_ready = COALESCE(?, tcc_ready),
-				   vnc_url = COALESCE(?, vnc_url)
-				 WHERE id = ?`,
-				now,
-				Array.isArray(p.capabilities) ? JSON.stringify(p.capabilities) : null,
-				typeof p.tccReady === "boolean" ? (p.tccReady ? 1 : 0) : null,
-				vncUrl,
+
+			this.liveHeartbeats.set(runnerId, now);
+			const metadataChanged =
+				(capsJson !== null && capsJson !== attachment?.lastCapsJson) ||
+				(tccReady !== null && tccReady !== attachment?.lastTccReady) ||
+				(vncUrl !== null && vncUrl !== attachment?.lastVncUrl);
+			const syncDue =
+				!attachment?.lastSqlSyncMs ||
+				nowMs - attachment.lastSqlSyncMs >= HEARTBEAT_SQL_SYNC_INTERVAL_MS;
+
+			let nextSyncMs = attachment?.lastSqlSyncMs ?? nowMs;
+			if (metadataChanged || syncDue) {
+				this.ctx.storage.sql.exec(
+					`UPDATE runners SET
+					   heartbeat_at = ?,
+					   capabilities_json = COALESCE(?, capabilities_json),
+					   tcc_ready = COALESCE(?, tcc_ready),
+					   vnc_url = COALESCE(?, vnc_url)
+					 WHERE id = ?`,
+					now,
+					capsJson,
+					tccReady,
+					vncUrl,
+					runnerId,
+				);
+				nextSyncMs = nowMs;
+			}
+
+			ws.serializeAttachment({
 				runnerId,
-			);
+				heartbeatAt: now,
+				lastCapsJson: capsJson ?? attachment?.lastCapsJson ?? null,
+				lastTccReady: tccReady ?? attachment?.lastTccReady ?? null,
+				lastVncUrl: vncUrl ?? attachment?.lastVncUrl ?? null,
+				lastSqlSyncMs: nextSyncMs,
+			} satisfies RunnerSocketAttachment);
+
 			if (msg.id !== undefined) {
 				ws.send(
 					JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { ok: true, serverTime: now } }),
@@ -968,12 +1043,27 @@ export class FleetCoordinatorDO extends DurableObject<CloudEnv> {
 	}
 
 	private async handleRunnerDisconnect(ws: WebSocket): Promise<void> {
-		const attachment = ws.deserializeAttachment() as { runnerId?: string } | null;
+		const attachment = ws.deserializeAttachment() as RunnerSocketAttachment | null;
 		const runnerId = attachment?.runnerId ?? this.ctx.getTags(ws)[0];
 		if (!runnerId) return;
 
+		// Ignore stale socket closes if a newer WebSocket for the same runner is already connected
+		const otherSockets = this.ctx.getWebSockets(runnerId).filter((s) => s !== ws);
+		if (otherSockets.length > 0) return;
+
+		const lastHb = this.liveHeartbeats.get(runnerId) ?? attachment?.heartbeatAt;
+		this.liveHeartbeats.delete(runnerId);
+
 		// Disconnect expiry: mark offline and immediately release any active lease held on this runner
 		this.ctx.storage.sql.exec("DELETE FROM leases WHERE runner_id = ?", runnerId);
-		this.ctx.storage.sql.exec("UPDATE runners SET status = 'offline' WHERE id = ?", runnerId);
+		if (lastHb) {
+			this.ctx.storage.sql.exec(
+				"UPDATE runners SET status = 'offline', heartbeat_at = ? WHERE id = ?",
+				lastHb,
+				runnerId,
+			);
+		} else {
+			this.ctx.storage.sql.exec("UPDATE runners SET status = 'offline' WHERE id = ?", runnerId);
+		}
 	}
 }

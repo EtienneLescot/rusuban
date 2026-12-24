@@ -228,6 +228,80 @@ describe("Durable Objects: FleetCoordinatorDO, ProjectDO, RunDO", () => {
 		pWs.close(1000, "done");
 	});
 
+	it("tracks high-frequency heartbeats in memory/attachment without offline race on socket reconnect", async () => {
+		const fleet = cloudEnv.FLEET_COORDINATOR.getByName("global");
+		const enroll = await fleet.createEnrollToken({
+			os: "macos",
+			trust: "dedicated-qa",
+			name: "mac-hb-test",
+			createdBy: "owner@example.test",
+		});
+
+		const wsRes1 = await SELF.fetch("https://cloud.example.test/ws/runner?runnerId=mac-hb-1", {
+			headers: { Upgrade: "websocket", Authorization: `Bearer ${enroll.token}` },
+		});
+		expect(wsRes1.status).toBe(101);
+		const ws1 = wsRes1.webSocket;
+		if (!ws1) throw new Error("Expected ws1");
+		ws1.accept();
+
+		ws1.send(
+			JSON.stringify({
+				jsonrpc: "2.0",
+				id: "h1",
+				method: "runner.hello",
+				params: {
+					name: "mac-hb-test",
+					os: "macos",
+					arch: "arm64",
+					capabilities: ["display", "cua-driver"],
+					tccReady: true,
+				},
+			}),
+		);
+		await new Promise((r) => setTimeout(r, 40));
+		const beforeHb = await fleet.getRunner("mac-hb-1");
+		expect(beforeHb?.status).toBe("online");
+
+		// Send identical heartbeat after a short delay -> live heartbeatAt advances cleanly
+		await new Promise((r) => setTimeout(r, 25));
+		ws1.send(
+			JSON.stringify({
+				jsonrpc: "2.0",
+				method: "runner.heartbeat",
+				params: {
+					capabilities: ["display", "cua-driver"],
+					tccReady: true,
+				},
+			}),
+		);
+		await new Promise((r) => setTimeout(r, 40));
+		const afterHb = await fleet.getRunner("mac-hb-1");
+		expect(afterHb?.status).toBe("online");
+		expect(
+			afterHb?.heartbeatAt && beforeHb?.heartbeatAt && afterHb.heartbeatAt >= beforeHb.heartbeatAt,
+		).toBe(true);
+
+		// Reconnect with a newer socket for the same runner using the same token, then close stale ws1
+		const wsRes2 = await SELF.fetch("https://cloud.example.test/ws/runner?runnerId=mac-hb-1", {
+			headers: { Upgrade: "websocket", Authorization: `Bearer ${enroll.token}` },
+		});
+		expect(wsRes2.status).toBe(101);
+		const ws2 = wsRes2.webSocket;
+		if (!ws2) throw new Error("Expected ws2");
+		ws2.accept();
+
+		ws1.close(1000, "replaced");
+		await new Promise((r) => setTimeout(r, 50));
+		const duringReconnect = await fleet.getRunner("mac-hb-1");
+		expect(duringReconnect?.status).toBe("online");
+
+		ws2.close(1000, "shutdown");
+		await new Promise((r) => setTimeout(r, 50));
+		const afterAllClosed = await fleet.getRunner("mac-hb-1");
+		expect(afterAllClosed?.status).toBe("offline");
+	});
+
 	it("enforces Tier 2 SDLC gates and deterministic RC gate evaluation via ProjectDO", async () => {
 		const proj = cloudEnv.PROJECT_DO.getByName("demo-do-test");
 		await proj.initProject({
