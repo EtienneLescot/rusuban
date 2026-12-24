@@ -1,13 +1,21 @@
 import { useCallback, useEffect, useState } from "react";
-import { fetchGitHubCatalog, fetchGitHubPluginStatus } from "../api/client";
+import {
+	fetchGitHubCatalog,
+	fetchGitHubPluginStatus,
+	type UpdateAcpConfigPayload,
+} from "../api/client";
 import type {
+	AcpHarness,
+	AcpRoleKey,
 	GitHubCatalogRepo,
 	GitHubCatalogResponse,
 	GitHubPluginStatus,
 	MaintainerOverview,
+	ProjectAcpConfig,
 	ProjectRcPolicy,
 	ProjectSummary,
 	RcTransferMode,
+	RunnerNode,
 	WorkflowMode,
 } from "../types/factory";
 
@@ -16,11 +24,14 @@ interface PluginsRulesViewProps {
 	projects: ProjectSummary[];
 	maintainer?: MaintainerOverview;
 	rcPolicy?: ProjectRcPolicy;
+	acpConfig?: ProjectAcpConfig;
+	runners?: RunnerNode[];
 	demoMode: boolean;
 	onSyncNow: () => Promise<void>;
 	onToggleMergeSwitch: (armed: boolean) => Promise<void>;
 	onChangeWorkflowMode: (mode: WorkflowMode) => Promise<void>;
 	onUpdateRcPolicy?: (patch: Partial<ProjectRcPolicy>) => Promise<void>;
+	onUpdateAcpConfig?: (patch: UpdateAcpConfigPayload) => Promise<void>;
 	onImportJudgments: (items: Record<string, unknown>) => Promise<void>;
 	onActivateRepo: (repo: {
 		id: string;
@@ -75,16 +86,64 @@ const TRANSFER_MODE_OPTIONS: Array<{
 	},
 ];
 
+const ACP_PROVIDER_OPTIONS: Array<{
+	id: AcpHarness;
+	label: string;
+	cmd: string;
+	cap: string;
+	summary: string;
+}> = [
+	{
+		id: "codex",
+		label: "Codex",
+		cmd: "codex-acp",
+		cap: "acp-codex",
+		summary:
+			"Adaptateur officiel @agentclientprotocol/codex-acp pour bouclage rapide & refactoring.",
+	},
+	{
+		id: "antigravity",
+		label: "Antigravity (agy)",
+		cmd: "agy acp",
+		cap: "acp-antigravity",
+		summary: "Serveur ACP natif Antigravity CLI (Gemini 4 Neon / Carbon / Hydrogen, skills & MCP).",
+	},
+	{
+		id: "claude",
+		label: "Claude",
+		cmd: "claude-agent-acp",
+		cap: "acp-claude",
+		summary: "Adaptateur officiel @agentclientprotocol/claude-agent-acp (Claude Agent SDK).",
+	},
+	{
+		id: "opencode",
+		label: "OpenCode",
+		cmd: "opencode acp",
+		cap: "acp-opencode",
+		summary: "Serveur ACP open source multi-fournisseurs intégré à OpenCode.",
+	},
+];
+
+const ACP_ROLES: Array<{ key: AcpRoleKey; label: string }> = [
+	{ key: "dev", label: "Dev" },
+	{ key: "qa-critic", label: "QA Critic" },
+	{ key: "discovery", label: "Discovery" },
+	{ key: "release", label: "Release" },
+];
+
 export function PluginsRulesView({
 	project,
 	projects,
 	maintainer,
 	rcPolicy,
+	acpConfig,
+	runners = [],
 	demoMode,
 	onSyncNow,
 	onToggleMergeSwitch,
 	onChangeWorkflowMode,
 	onUpdateRcPolicy,
+	onUpdateAcpConfig,
 	onImportJudgments,
 	onActivateRepo,
 	onUnregisterProject,
@@ -110,12 +169,47 @@ export function PluginsRulesView({
 	const [policyGlobalsDraft, setPolicyGlobalsDraft] = useState<string>(
 		(rcPolicy?.globalInvalidatePaths ?? []).join("\n"),
 	);
+	const [savingAcp, setSavingAcp] = useState(false);
+	const [acpHarnessDraft, setAcpHarnessDraft] = useState<AcpHarness>(
+		acpConfig?.defaultHarness ?? "claude",
+	);
+	const [acpModelDraft, setAcpModelDraft] = useState<string>(acpConfig?.defaultModel ?? "");
+	const [acpRoleHarnessesDraft, setAcpRoleHarnessesDraft] = useState<Record<string, string>>(
+		acpConfig?.roleHarnesses ?? {},
+	);
 
 	useEffect(() => {
 		setPolicyModeDraft(rcPolicy?.mode ?? "balanced");
 		setPolicyHopsDraft(rcPolicy?.maxCarryOverHops ?? 3);
 		setPolicyGlobalsDraft((rcPolicy?.globalInvalidatePaths ?? []).join("\n"));
 	}, [rcPolicy]);
+
+	useEffect(() => {
+		setAcpHarnessDraft(acpConfig?.defaultHarness ?? "claude");
+		setAcpModelDraft(acpConfig?.defaultModel ?? "");
+		setAcpRoleHarnessesDraft(acpConfig?.roleHarnesses ?? {});
+	}, [acpConfig]);
+
+	async function handleSaveAcpConfig(nextHarness?: AcpHarness) {
+		if (!onUpdateAcpConfig) return;
+		const harnessToSave = nextHarness ?? acpHarnessDraft;
+		if (nextHarness) setAcpHarnessDraft(nextHarness);
+		setSavingAcp(true);
+		try {
+			const roleHarnesses: Record<string, AcpHarness | null> = {};
+			for (const roleDef of ACP_ROLES) {
+				const v = acpRoleHarnessesDraft[roleDef.key];
+				roleHarnesses[roleDef.key] = v ? (v as AcpHarness) : null;
+			}
+			await onUpdateAcpConfig({
+				defaultHarness: harnessToSave,
+				defaultModel: acpModelDraft.trim() || null,
+				roleHarnesses,
+			});
+		} finally {
+			setSavingAcp(false);
+		}
+	}
 
 	async function handleSaveRcPolicy(nextMode?: RcTransferMode) {
 		if (!onUpdateRcPolicy) return;
@@ -922,6 +1016,141 @@ export function PluginsRulesView({
 						onClick={() => void handleSaveRcPolicy()}
 					>
 						{savingPolicy ? "Enregistrement..." : "Enregistrer la politique RC"}
+					</button>
+				</div>
+			</section>
+
+			{/* 3c. Fournisseur ACP par défaut (Codex / Antigravity agy / Claude / OpenCode) */}
+			<section className="card-panel" aria-label="Configuration des agents ACP">
+				<div
+					style={{
+						display: "flex",
+						flexWrap: "wrap",
+						alignItems: "center",
+						justifyContent: "space-between",
+						gap: 10,
+						marginBottom: 12,
+					}}
+				>
+					<div>
+						<h3 style={{ margin: 0, fontSize: 15.5, color: "var(--text-hi)" }}>
+							Agent ACP par défaut (MCP-native)
+						</h3>
+						<span style={{ fontSize: 12, color: "var(--text-3)" }}>
+							Piloté via MCP (<code className="mono">acp_config_get</code>,{" "}
+							<code className="mono">acp_config_set</code>,{" "}
+							<code className="mono">acp_run_start</code>) et surchargeable à la volée sur chaque
+							intention dans <strong>Workflow</strong>.
+						</span>
+					</div>
+					<span className="tag blue mono">
+						Défaut :{" "}
+						{ACP_PROVIDER_OPTIONS.find((p) => p.id === acpHarnessDraft)?.label ?? acpHarnessDraft}
+					</span>
+				</div>
+
+				<fieldset
+					className="acp-provider-grid fieldset-reset"
+					aria-label="Sélection du harnais ACP"
+				>
+					{ACP_PROVIDER_OPTIONS.map((opt) => {
+						const active = acpHarnessDraft === opt.id;
+						const readyRunners = runners.filter(
+							(r) => r.status !== "offline" && r.capabilities.includes(opt.cap),
+						);
+						return (
+							<button
+								key={opt.id}
+								type="button"
+								aria-pressed={active}
+								disabled={savingAcp}
+								className={`rc-policy-card ${active ? "active" : ""}`}
+								onClick={() => void handleSaveAcpConfig(opt.id)}
+							>
+								<div className="rc-policy-card-head">
+									<strong>{opt.label}</strong>
+									<span className={`tag ${readyRunners.length > 0 ? "green" : ""}`}>
+										{readyRunners.length} runner(s)
+									</span>
+								</div>
+								<p>{opt.summary}</p>
+								<div className="mono" style={{ fontSize: 10.5, color: "var(--text-3)" }}>
+									{opt.cmd}
+									{readyRunners.length > 0
+										? ` · ${readyRunners.map((r) => r.name).join(", ")}`
+										: " · aucun runner en ligne"}
+								</div>
+							</button>
+						);
+					})}
+				</fieldset>
+
+				<div className="acp-advanced-grid">
+					<div className="field">
+						<label htmlFor="acp-default-model">Modèle par défaut (optionnel)</label>
+						<input
+							id="acp-default-model"
+							type="text"
+							className="mono"
+							placeholder="ex: gemini-4-neon, claude-sonnet-4-6, gpt-5-codex"
+							value={acpModelDraft}
+							onChange={(e) => setAcpModelDraft(e.target.value)}
+						/>
+						<span style={{ fontSize: 11, color: "var(--text-3)" }}>
+							Laisser vide pour utiliser le modèle par défaut du harnais CLI.
+						</span>
+					</div>
+
+					<div className="acp-role-grid">
+						{ACP_ROLES.map((r) => (
+							<div key={r.key} className="field">
+								<label htmlFor={`acp-role-${r.key}`}>Rôle {r.label}</label>
+								<select
+									id={`acp-role-${r.key}`}
+									value={acpRoleHarnessesDraft[r.key] ?? ""}
+									onChange={(e) =>
+										setAcpRoleHarnessesDraft((prev) => ({
+											...prev,
+											[r.key]: e.target.value,
+										}))
+									}
+								>
+									<option value="">Hériter ({acpHarnessDraft})</option>
+									<option value="codex">Codex</option>
+									<option value="antigravity">Antigravity (agy)</option>
+									<option value="claude">Claude</option>
+									<option value="opencode">OpenCode</option>
+								</select>
+							</div>
+						))}
+					</div>
+				</div>
+
+				<div
+					style={{
+						display: "flex",
+						flexWrap: "wrap",
+						alignItems: "center",
+						justifyContent: "space-between",
+						gap: 10,
+						marginTop: 12,
+					}}
+				>
+					<span style={{ fontSize: 11.5, color: "var(--text-3)" }}>
+						Fallback auto si absent sur le runner :{" "}
+						<code className="mono">
+							{(acpConfig?.fallbackOrder ?? ["claude", "codex", "antigravity", "opencode"]).join(
+								" → ",
+							)}
+						</code>
+					</span>
+					<button
+						type="button"
+						className="btn btn-primary btn-sm"
+						disabled={savingAcp}
+						onClick={() => void handleSaveAcpConfig()}
+					>
+						{savingAcp ? "Enregistrement..." : "Enregistrer la config ACP"}
 					</button>
 				</div>
 			</section>

@@ -1,10 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
+	acpHarnessCapability,
 	createWireError,
 	createWireNotification,
 	createWireRequest,
 	createWireSuccess,
+	normalizeAcpHarness,
 	parseWireMessage,
+	resolveEffectiveAcpSelection,
 	safeParseWireMessage,
 	WIRE_METHODS,
 } from "./index.js";
@@ -153,5 +156,100 @@ describe("WSS JSON-RPC 2.0 Wire Protocol", () => {
 				result: {},
 			}).ok,
 		).toBe(false);
+	});
+
+	it("supports antigravity (agy) harness aliases and deterministic ACP selection cascade", () => {
+		expect(normalizeAcpHarness("agy")).toBe("antigravity");
+		expect(normalizeAcpHarness("Antigravity")).toBe("antigravity");
+		expect(normalizeAcpHarness("claude-agent-acp")).toBe("claude");
+		expect(normalizeAcpHarness("codex-acp")).toBe("codex");
+		expect(normalizeAcpHarness("unknown-harness")).toBeNull();
+		expect(acpHarnessCapability("antigravity")).toBe("acp-antigravity");
+
+		const agyStart = createWireRequest(9, "acp.start", {
+			runId: "run-agy-1",
+			projectId: "sample-app",
+			harness: "antigravity",
+			role: "dev",
+			mcpUrl: "https://cloud.example.test/mcp",
+			mcpToken: "tok_secret",
+			repoUrl: "https://git.example.test/org/repo.git",
+			branch: "main",
+			prompt: "Implement feature",
+			model: "gemini-4-neon",
+		});
+		expect(parseWireMessage(agyStart).kind).toBe("request");
+
+		const config = {
+			defaultHarness: "claude" as const,
+			defaultModel: "claude-sonnet",
+			roleHarnesses: { "qa-critic": "antigravity" as const },
+			roleModels: { "qa-critic": "gemini-4-neon" },
+			fallbackOrder: ["claude" as const, "codex" as const, "antigravity" as const],
+			featureOverrides: {
+				"#42": { harness: "codex" as const, model: "gpt-5-codex" },
+			},
+		};
+
+		// 1. Explicit wins over everything
+		const explicit = resolveEffectiveAcpSelection({
+			config,
+			featureRef: "#42",
+			role: "qa-critic",
+			explicitHarness: "agy",
+			runnerCapabilities: ["acp-antigravity", "acp-codex"],
+		});
+		expect(explicit.harness).toBe("antigravity");
+		expect(explicit.harnessSource).toBe("explicit");
+		expect(explicit.runnerSupportsHarness).toBe(true);
+		expect(explicit.fallbackUsed).toBe(false);
+
+		// 2. Per-feature override wins over role and project default
+		const feat = resolveEffectiveAcpSelection({
+			config,
+			featureRef: "#42",
+			role: "dev",
+			runnerCapabilities: ["acp-codex", "acp-claude"],
+		});
+		expect(feat.harness).toBe("codex");
+		expect(feat.harnessSource).toBe("feature-override");
+		expect(feat.model).toBe("gpt-5-codex");
+		expect(feat.modelSource).toBe("feature-override");
+
+		// 3. Role default wins over project default
+		const roleSel = resolveEffectiveAcpSelection({
+			config,
+			featureRef: "#99",
+			role: "qa-critic",
+			runnerCapabilities: ["acp-antigravity"],
+		});
+		expect(roleSel.harness).toBe("antigravity");
+		expect(roleSel.harnessSource).toBe("role-default");
+		expect(roleSel.model).toBe("gemini-4-neon");
+
+		// 4. Automatic fallback when implicit harness is missing on runner
+		const fb = resolveEffectiveAcpSelection({
+			config,
+			featureRef: "#99",
+			role: "qa-critic",
+			runnerCapabilities: ["acp-codex"],
+		});
+		expect(fb.harness).toBe("codex");
+		expect(fb.requestedHarness).toBe("antigravity");
+		expect(fb.harnessSource).toBe("fallback");
+		expect(fb.fallbackUsed).toBe(true);
+		expect(fb.runnerSupportsHarness).toBe(true);
+
+		// 5. Explicit harness never silently falls back if runner lacks it
+		const explicitMissing = resolveEffectiveAcpSelection({
+			config,
+			featureRef: "#99",
+			role: "dev",
+			explicitHarness: "antigravity",
+			runnerCapabilities: ["acp-codex"],
+		});
+		expect(explicitMissing.harness).toBe("antigravity");
+		expect(explicitMissing.fallbackUsed).toBe(false);
+		expect(explicitMissing.runnerSupportsHarness).toBe(false);
 	});
 });

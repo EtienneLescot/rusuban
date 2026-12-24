@@ -130,4 +130,59 @@ describe("detectCapabilities", () => {
 		assert.equal(caps.tools.refract.available, true);
 		assert.equal(caps.tools.opencode.available, true);
 	});
+
+	it("detects agy acp (1.5+) and claude-agent-acp, while rejecting legacy agy without acp", async () => {
+		const execModern: ExecFn = async (cmd, args) => {
+			if (cmd === "which") {
+				const bin = args[0] ?? "";
+				if (["agy", "claude-agent-acp", "codex-acp"].includes(bin)) {
+					return { code: 0, stdout: `/usr/local/bin/${bin}\n`, stderr: "" };
+				}
+				return { code: 1, stdout: "", stderr: "" };
+			}
+			if (cmd === "test") return { code: 1, stdout: "", stderr: "" };
+			if (args[0] === "acp" && args[1] === "--help") {
+				return {
+					code: 0,
+					stdout: "Usage: agy acp [flags]\nStart the Agent Client Protocol (ACP) stdio server\n",
+					stderr: "",
+				};
+			}
+			if (args.includes("--version")) {
+				return { code: 0, stdout: "1.5.30\n", stderr: "" };
+			}
+			return { code: 1, stdout: "", stderr: "" };
+		};
+
+		const modern = await detectCapabilities({
+			platform: "darwin",
+			arch: "arm64",
+			hostname: "mac-acp",
+			cpus: [{ model: "Apple M1" }],
+			exec: execModern,
+		});
+		assert.equal(modern.tools.antigravity.available, true);
+		assert.equal(modern.tools.claude.available, true);
+		assert.equal(modern.tools.codex.available, true);
+
+		const execLegacyAgy: ExecFn = async (cmd, args) => {
+			if (cmd === "which" && args[0] === "agy") {
+				return { code: 0, stdout: "/usr/local/bin/agy\n", stderr: "" };
+			}
+			if (cmd === "test") return { code: 1, stdout: "", stderr: "" };
+			if (args[0] === "acp" && args[1] === "--help") {
+				return { code: 0, stdout: "Usage of agy:\n  --print\n", stderr: "" };
+			}
+			return { code: 1, stdout: "", stderr: "" };
+		};
+		const legacy = await detectCapabilities({
+			platform: "darwin",
+			arch: "arm64",
+			hostname: "mac-old-agy",
+			cpus: [{ model: "Apple M1" }],
+			exec: execLegacyAgy,
+		});
+		assert.equal(legacy.tools.antigravity.available, false);
+		assert.equal(legacy.tools.claude.available, false);
+	});
 });

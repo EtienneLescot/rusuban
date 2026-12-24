@@ -75,7 +75,8 @@ const TOOL_CANDIDATES: Record<RunnerToolName, { bin: string; versionArgs: string
 	"cua-driver": { bin: "cua-driver", versionArgs: ["--version"] },
 	tart: { bin: "tart", versionArgs: ["--version"] },
 	codex: { bin: "codex-acp", versionArgs: ["--version"] },
-	claude: { bin: "claude", versionArgs: ["--version"] },
+	claude: { bin: "claude-agent-acp", versionArgs: ["--version"] },
+	antigravity: { bin: "agy", versionArgs: ["--version"] },
 	opencode: { bin: "opencode", versionArgs: ["--version"] },
 	cloudflared: { bin: "cloudflared", versionArgs: ["--version"] },
 };
@@ -92,23 +93,37 @@ async function findExecutable(
 	}
 	const home = os.homedir();
 	if (osName === "macos") {
-		for (const prefix of [`${home}/.local/bin`, "/opt/homebrew/bin", "/usr/local/bin"]) {
+		for (const prefix of [
+			`${home}/.local/bin`,
+			`${home}/.agy/bin`,
+			"/opt/homebrew/bin",
+			"/usr/local/bin",
+		]) {
 			const candidate = `${prefix}/${bin}`;
 			const check = await exec("test", ["-x", candidate]);
 			if (check.code === 0) return candidate;
 		}
 	} else if (osName === "linux") {
-		for (const prefix of [`${home}/.local/bin`, "/usr/local/bin"]) {
+		for (const prefix of [`${home}/.local/bin`, `${home}/.agy/bin`, "/usr/local/bin"]) {
 			const candidate = `${prefix}/${bin}`;
 			const check = await exec("test", ["-x", candidate]);
 			if (check.code === 0) return candidate;
 		}
-	} else if (osName === "windows" && bin === "cua-driver") {
+	} else if (osName === "windows") {
 		const localAppData = process.env.LOCALAPPDATA ?? `${home}\\AppData\\Local`;
-		for (const candidate of [
-			`${localAppData}\\Programs\\Cua\\cua-driver\\bin\\cua-driver.exe`,
-			`${home}\\.cua-driver\\packages\\current\\cua-driver.exe`,
-		]) {
+		const appData = process.env.APPDATA ?? `${home}\\AppData\\Roaming`;
+		const extraCandidates: string[] = [];
+		if (bin === "cua-driver") {
+			extraCandidates.push(
+				`${localAppData}\\Programs\\Cua\\cua-driver\\bin\\cua-driver.exe`,
+				`${home}\\.cua-driver\\packages\\current\\cua-driver.exe`,
+			);
+		} else if (bin === "agy") {
+			extraCandidates.push(`${localAppData}\\agy\\bin\\agy.exe`);
+		} else {
+			extraCandidates.push(`${appData}\\npm\\${bin}.cmd`, `${home}\\.local\\bin\\${bin}.exe`);
+		}
+		for (const candidate of extraCandidates) {
 			const check = await exec("cmd", ["/c", "if", "exist", candidate, "echo", "ok"]);
 			if (check.code === 0 && check.stdout.includes("ok")) return candidate;
 		}
@@ -122,10 +137,18 @@ async function probeTool(name: RunnerToolName, osName: RunnerOs, exec: ExecFn): 
 	if (!resolved && name === "refract") {
 		resolved = await findExecutable("refract", osName, exec);
 	}
-	if (!resolved && name === "codex") {
-		resolved = await findExecutable("codex", osName, exec);
+	if (!resolved && name === "claude") {
+		resolved = await findExecutable("claude-code-acp", osName, exec);
 	}
 	if (!resolved) return { available: false };
+
+	if (name === "antigravity") {
+		const acpHelp = await exec(resolved, ["acp", "--help"], { timeoutMs: 4000 });
+		const combined = `${acpHelp.stdout}\n${acpHelp.stderr}`;
+		if (acpHelp.code !== 0 || !/Usage:\s*agy\s+acp|Agent Client Protocol/i.test(combined)) {
+			return { available: false };
+		}
+	}
 
 	const ver = await exec(resolved, spec.versionArgs, { timeoutMs: 4000 });
 	const firstLine = ver.stdout.trim().split(/\r?\n/)[0]?.trim();

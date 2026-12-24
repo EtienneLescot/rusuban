@@ -87,6 +87,7 @@ export type RunnerToolName =
 	| "tart"
 	| "codex"
 	| "claude"
+	| "antigravity"
 	| "opencode"
 	| "cloudflared";
 
@@ -233,7 +234,7 @@ export interface SupervisorExecParams {
 
 export interface AcpStartParams {
 	runId: string;
-	harness: AcpHarness | "codex-acp" | "claude-acp";
+	harness: AcpHarness | "codex-acp" | "claude-acp" | "agy";
 	repoDir: string;
 	ref?: string;
 	worktreeDir?: string;
@@ -241,6 +242,7 @@ export interface AcpStartParams {
 	role: McpRole;
 	mcpUrl: string;
 	mcpBearerToken: string;
+	model?: string;
 	autoApproveSafeTools?: boolean;
 	timeoutMs?: number;
 }

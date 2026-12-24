@@ -1,20 +1,36 @@
 import { type CSSProperties, useState } from "react";
 import type { AnswerCardPayload } from "../api/client";
 import { getPhasesForMode } from "../data/demoFixtures";
-import type { DecisionCard, FeaturePipelineItem, Tier, WorkflowMode } from "../types/factory";
+import type {
+	AcpHarness,
+	DecisionCard,
+	FeaturePipelineItem,
+	ProjectAcpConfig,
+	Tier,
+	WorkflowMode,
+} from "../types/factory";
 
 interface WorkflowViewProps {
 	workflowMode?: WorkflowMode;
 	features: FeaturePipelineItem[];
 	cards: DecisionCard[];
 	selectedIntentRef?: string;
+	acpConfig?: ProjectAcpConfig;
 	onSelectIntent: (intentRef: string | undefined) => void;
 	onOpenNewIntent: () => void;
 	onJumpToIntentEvidence: (intentRef: string) => void;
 	onJumpToIntentRc: (rcTag?: string) => void;
 	onAnswerCard: (cardId: string, payload: AnswerCardPayload) => Promise<void>;
 	onMergePr?: (prNumber: number, headSha?: string) => Promise<void>;
+	onSetFeatureAcp?: (featureRef: string, harness: AcpHarness | null) => Promise<void>;
 }
+
+const ACP_SHORT_LABEL: Record<AcpHarness, string> = {
+	codex: "Codex",
+	antigravity: "Antigravity (agy)",
+	claude: "Claude",
+	opencode: "OpenCode",
+};
 
 const CARD_KIND_LABEL: Record<DecisionCard["kind"], string> = {
 	brief: "Brief",
@@ -31,12 +47,14 @@ export function WorkflowView({
 	features,
 	cards,
 	selectedIntentRef,
+	acpConfig,
 	onSelectIntent,
 	onOpenNewIntent,
 	onJumpToIntentEvidence,
 	onJumpToIntentRc,
 	onAnswerCard,
 	onMergePr,
+	onSetFeatureAcp,
 }: WorkflowViewProps) {
 	const [tierFilter, setTierFilter] = useState<Tier | "all">("all");
 	const [originFilter, setOriginFilter] = useState<OriginFilter>("all");
@@ -46,6 +64,8 @@ export function WorkflowView({
 	const [notes, setNotes] = useState<Record<string, string>>({});
 	const [submittingId, setSubmittingId] = useState<string | null>(null);
 	const [mergingPr, setMergingPr] = useState<number | null>(null);
+	const [savingAcpRef, setSavingAcpRef] = useState<string | null>(null);
+	const projectDefaultHarness: AcpHarness = acpConfig?.defaultHarness ?? "claude";
 
 	const phases = getPhasesForMode(workflowMode);
 	const railStyle = { "--phase-count": String(phases.length) } as CSSProperties;
@@ -260,6 +280,33 @@ export function WorkflowView({
 											{phases[currentPhaseIdx]?.label ?? feature.phase}
 										</span>
 										{feature.rcTag && <span className="tag mono">{feature.rcTag}</span>}
+										{onSetFeatureAcp && (
+											<label className="acp-intent-picker" title="Harnais ACP pour cette intention">
+												<span className="mono">ACP</span>
+												<select
+													aria-label={`Agent ACP pour ${feature.ref}`}
+													disabled={savingAcpRef === feature.ref}
+													value={feature.acpOverride?.harness ?? ""}
+													onChange={async (e) => {
+														const next = e.target.value ? (e.target.value as AcpHarness) : null;
+														setSavingAcpRef(feature.ref);
+														try {
+															await onSetFeatureAcp(feature.ref, next);
+														} finally {
+															setSavingAcpRef(null);
+														}
+													}}
+												>
+													<option value="">
+														Défaut ({ACP_SHORT_LABEL[projectDefaultHarness]})
+													</option>
+													<option value="codex">Codex</option>
+													<option value="antigravity">Antigravity (agy)</option>
+													<option value="claude">Claude</option>
+													<option value="opencode">OpenCode</option>
+												</select>
+											</label>
+										)}
 										<span
 											className="mono"
 											style={{ fontSize: 11, color: "var(--text-3)", marginLeft: "auto" }}

@@ -204,17 +204,27 @@ export function createApiApp(options: ApiAppOptions = {}): OpenAPIHono<{
 			const projectStub = c.env.PROJECT_DO.getByName(projectId);
 			const fleetStub = c.env.FLEET_COORDINATOR.getByName("global");
 
-			const [meta, features, cards, runners, campaigns, rawBundles, maintainerState, rcPolicy] =
-				await Promise.all([
-					projectStub.getProjectMeta(),
-					projectStub.listFeatures(),
-					projectStub.listCards(),
-					fleetStub.listRunners(),
-					projectStub.listRcCampaigns(),
-					projectStub.listEvidenceBundles(releaseQuery),
-					projectStub.getMaintainerState(),
-					projectStub.getRcPolicy(),
-				]);
+			const [
+				meta,
+				features,
+				cards,
+				runners,
+				campaigns,
+				rawBundles,
+				maintainerState,
+				rcPolicy,
+				acpConfig,
+			] = await Promise.all([
+				projectStub.getProjectMeta(),
+				projectStub.listFeatures(),
+				projectStub.listCards(),
+				fleetStub.listRunners(),
+				projectStub.listRcCampaigns(),
+				projectStub.listEvidenceBundles(releaseQuery),
+				projectStub.getMaintainerState(),
+				projectStub.getRcPolicy(),
+				projectStub.getAcpConfig(),
+			]);
 
 			const d1Match = registeredProjects.find((p) => p.id === projectId);
 			const projectSummary = meta ??
@@ -244,6 +254,7 @@ export function createApiApp(options: ApiAppOptions = {}): OpenAPIHono<{
 					rawBundles,
 					activeReleaseTag,
 					rcPolicy,
+					acpConfig,
 					maintainer: {
 						...maintainerState,
 						githubAuthMode: ghPlugin.auth.mode,
@@ -1077,6 +1088,187 @@ export function createApiApp(options: ApiAppOptions = {}): OpenAPIHono<{
 				},
 			});
 			return c.json({ ok: true, policy });
+		},
+	);
+
+	app.openapi(
+		createRoute({
+			method: "get",
+			path: "/api/v1/projects/{id}/acp",
+			tags: ["ACP"],
+			request: {
+				params: z.object({ id: z.string().min(1) }),
+			},
+			responses: {
+				200: {
+					description:
+						"Project ACP provider configuration (codex / claude / antigravity / opencode) and per-intention overrides",
+					content: { "application/json": { schema: z.record(z.string(), z.unknown()) } },
+				},
+				401: { description: "Unauthorized" },
+			},
+		}),
+		async (c) => {
+			const denied = await requireHumanOrCi(c);
+			if (denied) return denied;
+			const { id: projectId } = c.req.valid("param");
+			const [config, runners] = await Promise.all([
+				c.env.PROJECT_DO.getByName(projectId).getAcpConfig(),
+				c.env.FLEET_COORDINATOR.getByName("global").listRunners(),
+			]);
+			return c.json({ ok: true, config, runners });
+		},
+	);
+
+	app.openapi(
+		createRoute({
+			method: "put",
+			path: "/api/v1/projects/{id}/acp",
+			tags: ["ACP"],
+			request: {
+				params: z.object({ id: z.string().min(1) }),
+				body: {
+					content: {
+						"application/json": {
+							schema: z.object({
+								defaultHarness: z
+									.enum(["codex", "claude", "antigravity", "agy", "opencode"])
+									.optional(),
+								defaultModel: z.string().nullable().optional(),
+								roleHarnesses: z
+									.object({
+										discovery: z
+											.enum(["codex", "claude", "antigravity", "agy", "opencode"])
+											.nullable()
+											.optional(),
+										dev: z
+											.enum(["codex", "claude", "antigravity", "agy", "opencode"])
+											.nullable()
+											.optional(),
+										"qa-critic": z
+											.enum(["codex", "claude", "antigravity", "agy", "opencode"])
+											.nullable()
+											.optional(),
+										release: z
+											.enum(["codex", "claude", "antigravity", "agy", "opencode"])
+											.nullable()
+											.optional(),
+									})
+									.optional(),
+								roleModels: z
+									.object({
+										discovery: z.string().nullable().optional(),
+										dev: z.string().nullable().optional(),
+										"qa-critic": z.string().nullable().optional(),
+										release: z.string().nullable().optional(),
+									})
+									.optional(),
+								fallbackOrder: z
+									.array(z.enum(["codex", "claude", "antigravity", "agy", "opencode"]))
+									.min(1)
+									.optional(),
+							}),
+						},
+					},
+				},
+			},
+			responses: {
+				200: {
+					description: "Project ACP configuration updated",
+					content: { "application/json": { schema: z.record(z.string(), z.unknown()) } },
+				},
+				401: { description: "Unauthorized" },
+			},
+		}),
+		async (c) => {
+			const denied = await requireHuman(c);
+			if (denied) return denied;
+			const { id: projectId } = c.req.valid("param");
+			const body = c.req.valid("json");
+			const principal = c.get("principal");
+			const config = await c.env.PROJECT_DO.getByName(projectId).setAcpConfig(body);
+			await recordAuditLog(c.env, {
+				projectId,
+				actor: principal?.actor ?? "unknown",
+				actorRole: principal?.role ?? "owner",
+				action: "acp.config_update",
+				targetType: "project",
+				targetId: projectId,
+				payload: {
+					defaultHarness: config.defaultHarness,
+					defaultModel: config.defaultModel ?? null,
+					fallbackOrder: config.fallbackOrder,
+				},
+			});
+			return c.json({ ok: true, config });
+		},
+	);
+
+	app.openapi(
+		createRoute({
+			method: "put",
+			path: "/api/v1/projects/{id}/acp/intent",
+			tags: ["ACP"],
+			request: {
+				params: z.object({ id: z.string().min(1) }),
+				body: {
+					content: {
+						"application/json": {
+							schema: z.object({
+								featureRef: z.string().min(1),
+								harness: z
+									.enum(["codex", "claude", "antigravity", "agy", "opencode"])
+									.nullable()
+									.optional(),
+								model: z.string().nullable().optional(),
+								clear: z.boolean().optional(),
+							}),
+						},
+					},
+				},
+			},
+			responses: {
+				200: {
+					description: "Per-intention ACP harness/model override updated",
+					content: { "application/json": { schema: z.record(z.string(), z.unknown()) } },
+				},
+				400: { description: "Invalid ACP override payload" },
+				401: { description: "Unauthorized" },
+			},
+		}),
+		async (c) => {
+			const denied = await requireHumanOrCi(c);
+			if (denied) return denied;
+			const { id: projectId } = c.req.valid("param");
+			const body = c.req.valid("json");
+			const principal = c.get("principal");
+			try {
+				const config = await c.env.PROJECT_DO.getByName(projectId).setFeatureAcpOverride(
+					body.featureRef,
+					{
+						harness: body.harness,
+						model: body.model,
+						clear: body.clear,
+						updatedBy: principal?.actor ?? "owner",
+					},
+				);
+				await recordAuditLog(c.env, {
+					projectId,
+					actor: principal?.actor ?? "unknown",
+					actorRole: principal?.role ?? "owner",
+					action: "acp.feature_override",
+					targetType: "feature",
+					targetId: body.featureRef,
+					payload: {
+						harness: body.harness ?? null,
+						model: body.model ?? null,
+						clear: Boolean(body.clear),
+					},
+				});
+				return c.json({ ok: true, config });
+			} catch (err) {
+				return c.json({ error: err instanceof Error ? err.message : "Invalid ACP override" }, 400);
+			}
 		},
 	);
 

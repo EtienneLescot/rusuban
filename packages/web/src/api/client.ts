@@ -1,11 +1,13 @@
 import { buildDemoOverview } from "../data/demoFixtures";
 import type {
+	AcpHarness,
 	CutRcResponse,
 	DashboardOverview,
 	EnrollTokenResponse,
 	FeaturePipelineItem,
 	GitHubCatalogResponse,
 	GitHubPluginStatus,
+	ProjectAcpConfig,
 	ProjectRcPolicy,
 	ProjectSummary,
 	RcReleaseCampaign,
@@ -557,4 +559,74 @@ export async function importLocalJudgmentsApi(
 	});
 	await throwIfNotOk(res);
 	return (await res.json()) as { importedItems: number; openedCards: number };
+}
+
+export interface UpdateAcpConfigPayload {
+	defaultHarness?: AcpHarness;
+	defaultModel?: string | null;
+	roleHarnesses?: Record<string, AcpHarness | null>;
+	roleModels?: Record<string, string | null>;
+	fallbackOrder?: AcpHarness[];
+}
+
+export async function updateProjectAcpConfigApi(
+	projectId: string,
+	patch: UpdateAcpConfigPayload,
+	demoMode: boolean,
+): Promise<ProjectAcpConfig> {
+	if (demoMode) {
+		return {
+			defaultHarness: patch.defaultHarness ?? "claude",
+			...(patch.defaultModel ? { defaultModel: patch.defaultModel } : {}),
+			roleHarnesses: {},
+			roleModels: {},
+			fallbackOrder: patch.fallbackOrder ?? ["claude", "codex", "antigravity", "opencode"],
+			featureOverrides: {},
+		};
+	}
+	const res = await fetch(`/api/v1/projects/${encodeURIComponent(projectId)}/acp`, {
+		method: "PUT",
+		headers: { "Content-Type": "application/json" },
+		body: JSON.stringify(patch),
+	});
+	await throwIfNotOk(res);
+	const data = (await res.json()) as { config: ProjectAcpConfig };
+	return data.config;
+}
+
+export async function setFeatureAcpOverrideApi(
+	projectId: string,
+	payload: {
+		featureRef: string;
+		harness?: AcpHarness | null;
+		model?: string | null;
+		clear?: boolean;
+	},
+	demoMode: boolean,
+): Promise<ProjectAcpConfig> {
+	if (demoMode) {
+		return {
+			defaultHarness: "claude",
+			roleHarnesses: {},
+			roleModels: {},
+			fallbackOrder: ["claude", "codex", "antigravity", "opencode"],
+			featureOverrides:
+				payload.clear || !payload.harness
+					? {}
+					: {
+							[payload.featureRef]: {
+								harness: payload.harness,
+								...(payload.model ? { model: payload.model } : {}),
+							},
+						},
+		};
+	}
+	const res = await fetch(`/api/v1/projects/${encodeURIComponent(projectId)}/acp/intent`, {
+		method: "PUT",
+		headers: { "Content-Type": "application/json" },
+		body: JSON.stringify(payload),
+	});
+	await throwIfNotOk(res);
+	const data = (await res.json()) as { config: ProjectAcpConfig };
+	return data.config;
 }

@@ -14,9 +14,12 @@ import {
 	mergePrApi,
 	registerProjectApi,
 	releaseRunnerLease,
+	setFeatureAcpOverrideApi,
 	setMergeSwitchApi,
 	syncProjectSourceApi,
+	type UpdateAcpConfigPayload,
 	unregisterProjectApi,
+	updateProjectAcpConfigApi,
 	updateRcPolicyApi,
 } from "./api/client";
 import { ErrorBoundary } from "./components/ErrorBoundary";
@@ -29,6 +32,7 @@ import { WorkflowView } from "./components/WorkflowView";
 import { buildDemoOverview, recomputeReleaseVerdict } from "./data/demoFixtures";
 import { buildDashboardHref, type DashboardRouteState, parseDashboardLocation } from "./lib/router";
 import type {
+	AcpHarness,
 	CutRcResponse,
 	DashboardOverview,
 	EnrollTokenResponse,
@@ -542,6 +546,64 @@ export function App() {
 		}
 	}
 
+	async function handleUpdateAcpConfig(patch: UpdateAcpConfigPayload) {
+		try {
+			const updated = await updateProjectAcpConfigApi(
+				overview.project.id,
+				patch,
+				overview.mode === "demo",
+			);
+			setOverview((prev) => ({
+				...prev,
+				acpConfig: updated,
+			}));
+			const labels: Record<AcpHarness, string> = {
+				codex: "Codex",
+				claude: "Claude",
+				antigravity: "Antigravity (agy)",
+				opencode: "OpenCode",
+			};
+			showToast(`Configuration ACP mise à jour : ${labels[updated.defaultHarness]} par défaut.`);
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : "Erreur";
+			showToast(`Impossible de mettre à jour la config ACP : ${msg}`, "error");
+		}
+	}
+
+	async function handleSetFeatureAcpOverride(
+		featureRef: string,
+		harness: AcpHarness | null,
+		model?: string | null,
+	) {
+		try {
+			const updated = await setFeatureAcpOverrideApi(
+				overview.project.id,
+				{
+					featureRef,
+					harness,
+					model,
+					clear: harness === null && !model,
+				},
+				overview.mode === "demo",
+			);
+			setOverview((prev) => ({
+				...prev,
+				acpConfig: updated,
+				features: prev.features.map((f) =>
+					f.ref === featureRef ? { ...f, acpOverride: updated.featureOverrides[featureRef] } : f,
+				),
+			}));
+			showToast(
+				harness
+					? `Intention ${featureRef} basculée sur ACP ${harness === "antigravity" ? "Antigravity (agy)" : harness}.`
+					: `Intention ${featureRef} réinitialisée sur le réglage ACP du projet.`,
+			);
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : "Erreur";
+			showToast(`Impossible de changer l'agent ACP : ${msg}`, "error");
+		}
+	}
+
 	async function handleImportJudgments(items: Record<string, unknown>) {
 		try {
 			const res = await importLocalJudgmentsApi(
@@ -812,6 +874,8 @@ export function App() {
 								}
 								onAnswerCard={handleAnswerCard}
 								onMergePr={handleMergePr}
+								acpConfig={overview.acpConfig}
+								onSetFeatureAcp={handleSetFeatureAcpOverride}
 							/>
 						)}
 
@@ -874,11 +938,14 @@ export function App() {
 								projects={overview.projects}
 								maintainer={overview.maintainer}
 								rcPolicy={overview.rcPolicy}
+								acpConfig={overview.acpConfig}
+								runners={overview.runners}
 								demoMode={overview.mode === "demo"}
 								onSyncNow={handleSyncGitHub}
 								onToggleMergeSwitch={handleToggleMergeSwitch}
 								onChangeWorkflowMode={handleChangeWorkflowMode}
 								onUpdateRcPolicy={handleUpdateRcPolicy}
+								onUpdateAcpConfig={handleUpdateAcpConfig}
 								onImportJudgments={handleImportJudgments}
 								onActivateRepo={handleActivateCatalogRepo}
 								onUnregisterProject={handleUnregisterProject}

@@ -164,8 +164,164 @@ export const SupervisorOtaUpdateParamsSchema = z.object({
 });
 export type SupervisorOtaUpdateParams = z.infer<typeof SupervisorOtaUpdateParamsSchema>;
 
-export const AcpHarnessSchema = z.enum(["codex", "claude", "opencode"]);
+export const ACP_HARNESSES = ["codex", "claude", "antigravity", "opencode"] as const;
+export const AcpHarnessSchema = z.enum(ACP_HARNESSES);
 export type AcpHarness = z.infer<typeof AcpHarnessSchema>;
+
+export const ACP_ROLE_KEYS = ["discovery", "dev", "qa-critic", "release"] as const;
+export const AcpRoleKeySchema = z.enum(ACP_ROLE_KEYS);
+export type AcpRoleKey = z.infer<typeof AcpRoleKeySchema>;
+
+const ACP_HARNESS_ALIAS_MAP: Record<string, AcpHarness> = {
+	codex: "codex",
+	"codex-acp": "codex",
+	claude: "claude",
+	"claude-acp": "claude",
+	"claude-code": "claude",
+	"claude-code-acp": "claude",
+	"claude-agent-acp": "claude",
+	antigravity: "antigravity",
+	agy: "antigravity",
+	"agy-acp": "antigravity",
+	gravity: "antigravity",
+	opencode: "opencode",
+	"opencode-acp": "opencode",
+};
+
+export function normalizeAcpHarness(input: string | null | undefined): AcpHarness | null {
+	if (!input) return null;
+	const key = input.trim().toLowerCase();
+	return ACP_HARNESS_ALIAS_MAP[key] ?? null;
+}
+
+export function acpHarnessCapability(
+	harness: AcpHarness,
+): "acp-codex" | "acp-claude" | "acp-antigravity" | "acp-opencode" {
+	return `acp-${harness}`;
+}
+
+export const FeatureAcpOverrideSchema = z.object({
+	harness: AcpHarnessSchema.optional(),
+	model: z.string().min(1).optional(),
+	updatedBy: z.string().optional(),
+	updatedAt: z.string().optional(),
+});
+export type FeatureAcpOverride = z.infer<typeof FeatureAcpOverrideSchema>;
+
+export const ProjectAcpConfigSchema = z.object({
+	defaultHarness: AcpHarnessSchema.default("claude"),
+	defaultModel: z.string().min(1).optional(),
+	roleHarnesses: z.record(z.string(), AcpHarnessSchema).default({}),
+	roleModels: z.record(z.string(), z.string().min(1)).default({}),
+	fallbackOrder: z.array(AcpHarnessSchema).default(["claude", "codex", "antigravity", "opencode"]),
+	featureOverrides: z.record(z.string(), FeatureAcpOverrideSchema).default({}),
+});
+export type ProjectAcpConfig = z.infer<typeof ProjectAcpConfigSchema>;
+
+export type AcpSelectionSource =
+	| "explicit"
+	| "feature-override"
+	| "role-default"
+	| "project-default"
+	| "fallback";
+
+export interface ResolvedAcpSelection {
+	harness: AcpHarness;
+	requestedHarness: AcpHarness;
+	harnessSource: AcpSelectionSource;
+	model?: string;
+	modelSource?: "explicit" | "feature-override" | "role-default" | "project-default";
+	requiredCapability: "acp-codex" | "acp-claude" | "acp-antigravity" | "acp-opencode";
+	fallbackUsed: boolean;
+	runnerSupportsHarness: boolean | null;
+}
+
+export function resolveEffectiveAcpSelection(input: {
+	config?: Partial<ProjectAcpConfig> | null;
+	featureRef?: string;
+	role?: AcpRoleKey;
+	explicitHarness?: string;
+	explicitModel?: string;
+	runnerCapabilities?: string[];
+}): ResolvedAcpSelection {
+	const cfg = input.config ?? {};
+	const featureOverride =
+		input.featureRef && cfg.featureOverrides ? cfg.featureOverrides[input.featureRef] : undefined;
+	const roleKey = input.role ?? "dev";
+
+	let requestedHarness: AcpHarness = "claude";
+	let harnessSource: AcpSelectionSource = "project-default";
+
+	const normExplicit = normalizeAcpHarness(input.explicitHarness);
+	if (normExplicit) {
+		requestedHarness = normExplicit;
+		harnessSource = "explicit";
+	} else if (featureOverride?.harness) {
+		requestedHarness = featureOverride.harness;
+		harnessSource = "feature-override";
+	} else if (cfg.roleHarnesses?.[roleKey]) {
+		requestedHarness = cfg.roleHarnesses[roleKey];
+		harnessSource = "role-default";
+	} else if (cfg.defaultHarness) {
+		requestedHarness = cfg.defaultHarness;
+		harnessSource = "project-default";
+	}
+
+	let model: string | undefined;
+	let modelSource: ResolvedAcpSelection["modelSource"];
+	const cleanExplicitModel = input.explicitModel?.trim();
+	if (cleanExplicitModel) {
+		model = cleanExplicitModel;
+		modelSource = "explicit";
+	} else if (featureOverride?.model?.trim()) {
+		model = featureOverride.model.trim();
+		modelSource = "feature-override";
+	} else if (cfg.roleModels?.[roleKey]?.trim()) {
+		model = cfg.roleModels[roleKey].trim();
+		modelSource = "role-default";
+	} else if (cfg.defaultModel?.trim()) {
+		model = cfg.defaultModel.trim();
+		modelSource = "project-default";
+	}
+
+	let harness = requestedHarness;
+	let fallbackUsed = false;
+	let runnerSupportsHarness: boolean | null = null;
+
+	if (input.runnerCapabilities) {
+		const capSet = new Set(input.runnerCapabilities);
+		const requestedCap = acpHarnessCapability(requestedHarness);
+		if (capSet.has(requestedCap)) {
+			runnerSupportsHarness = true;
+		} else if (harnessSource !== "explicit") {
+			const order =
+				cfg.fallbackOrder && cfg.fallbackOrder.length > 0
+					? cfg.fallbackOrder
+					: (["claude", "codex", "antigravity", "opencode"] as const);
+			const match = order.find((candidate) => capSet.has(acpHarnessCapability(candidate)));
+			if (match) {
+				harness = match;
+				harnessSource = "fallback";
+				fallbackUsed = true;
+				runnerSupportsHarness = true;
+			} else {
+				runnerSupportsHarness = false;
+			}
+		} else {
+			runnerSupportsHarness = false;
+		}
+	}
+
+	return {
+		harness,
+		requestedHarness,
+		harnessSource,
+		...(model ? { model, modelSource } : {}),
+		requiredCapability: acpHarnessCapability(harness),
+		fallbackUsed,
+		runnerSupportsHarness,
+	};
+}
 
 export const AcpStartParamsSchema = z.object({
 	runId: z.string().min(1),
