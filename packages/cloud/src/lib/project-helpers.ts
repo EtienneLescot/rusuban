@@ -28,7 +28,7 @@ import type {
 	RcScenarioCheck,
 	RcScenarioRow,
 } from "../durable-objects/project.js";
-import type { RunnerOs, SdlcPhase, Tier, WorkflowMode } from "../types/env.js";
+import type { SdlcPhase, Tier, WorkflowMode } from "../types/env.js";
 
 export {
 	assertMcpResourceAccess,
@@ -238,14 +238,14 @@ export function ProtocolMatrixCellAdapter(
 	waivers: Array<{
 		id: string;
 		scenario_id: string;
-		platform: RunnerOs;
+		platform: string;
 		reason: string;
 		granted_by: string;
 		granted_at: string;
 		expires_at: string | null;
 	}>,
 	bundles: EvidenceBundleRecord[],
-	_expectedSha256: Partial<Record<RunnerOs, string>>,
+	targets: string[] = ["macos", "windows", "linux"],
 ): RcScenarioRow[] {
 	const cellLookup = new Map<string, RcMatrixCell>();
 	for (const c of matrix) {
@@ -253,35 +253,37 @@ export function ProtocolMatrixCellAdapter(
 	}
 	const waiverLookup = new Map(waivers.map((w) => [`${w.scenario_id}:${w.platform}`, w]));
 	const bundleLookup = new Map(bundles.map((b) => [b.id, b]));
-	const platforms: RunnerOs[] = ["macos", "windows", "linux"];
+	const targetList = targets.length > 0 ? targets : ["macos", "windows", "linux"];
 
 	return scenarios.map((scenario) => {
-		const cells = {} as Record<RunnerOs, RcScenarioCell>;
-		for (const os of platforms) {
-			const c = cellLookup.get(`${scenario.id}:${os}`);
+		const cells: Record<string, RcScenarioCell> = {};
+		for (const target of targetList) {
+			const c = cellLookup.get(`${scenario.id}:${target}`);
 			if (!c) {
-				cells[os] = {
+				cells[target] = {
 					scenarioId: scenario.id,
-					platform: os,
+					platform: target,
 					status: "SKIP_ENV",
 					binarySha256: "",
 					sha256Verified: false,
 					sha256Mismatch: false,
 					durationSec: 0,
-					summary: `Non ciblé sur ${os}`,
+					summary: `Non ciblé sur ${target}`,
 				};
 				continue;
 			}
-			const waiver = c.waiverId ? waiverLookup.get(`${scenario.id}:${os}`) : undefined;
+			const waiver = c.waiverId ? waiverLookup.get(`${scenario.id}:${target}`) : undefined;
 			const bundle = c.bundleId ? bundleLookup.get(c.bundleId) : undefined;
 			const actualSha = c.binarySha256 ?? "";
 			const hasExecutedSha = Boolean(actualSha);
-			cells[os] = {
+			cells[target] = {
 				scenarioId: scenario.id,
-				platform: os,
+				platform: target,
 				status: c.status,
 				carriedOverFrom: c.carriedFromRelease,
+				...(typeof c.carryOverHops === "number" ? { carryOverHops: c.carryOverHops } : {}),
 				staleReason: c.invalidatedByPaths?.join(", "),
+				...(c.invalidationKind ? { invalidationKind: c.invalidationKind } : {}),
 				waiver: waiver
 					? {
 							id: waiver.id,

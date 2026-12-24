@@ -35,7 +35,7 @@ import {
 	authenticateHumanRequest,
 	type JwksFetcher,
 } from "../middleware/auth.js";
-import type { AuthPrincipal, CloudEnv, RunnerOs, WorkflowMode } from "../types/env.js";
+import type { AuthPrincipal, CloudEnv, WorkflowMode } from "../types/env.js";
 
 export interface AppVariables {
 	principal?: AuthPrincipal;
@@ -204,7 +204,7 @@ export function createApiApp(options: ApiAppOptions = {}): OpenAPIHono<{
 			const projectStub = c.env.PROJECT_DO.getByName(projectId);
 			const fleetStub = c.env.FLEET_COORDINATOR.getByName("global");
 
-			const [meta, features, cards, runners, campaigns, rawBundles, maintainerState] =
+			const [meta, features, cards, runners, campaigns, rawBundles, maintainerState, rcPolicy] =
 				await Promise.all([
 					projectStub.getProjectMeta(),
 					projectStub.listFeatures(),
@@ -213,6 +213,7 @@ export function createApiApp(options: ApiAppOptions = {}): OpenAPIHono<{
 					projectStub.listRcCampaigns(),
 					projectStub.listEvidenceBundles(releaseQuery),
 					projectStub.getMaintainerState(),
+					projectStub.getRcPolicy(),
 				]);
 
 			const d1Match = registeredProjects.find((p) => p.id === projectId);
@@ -242,6 +243,7 @@ export function createApiApp(options: ApiAppOptions = {}): OpenAPIHono<{
 					campaigns,
 					rawBundles,
 					activeReleaseTag,
+					rcPolicy,
 					maintainer: {
 						...maintainerState,
 						githubAuthMode: ghPlugin.auth.mode,
@@ -870,6 +872,7 @@ export function createApiApp(options: ApiAppOptions = {}): OpenAPIHono<{
 								prevTag: z.string().optional(),
 								changedFiles: z.array(z.string()).default([]),
 								bump: z.enum(["patch", "minor", "major"]).optional(),
+								transferMode: z.enum(["strict", "balanced", "surgical"]).optional(),
 								dispatchWorkflow: z.boolean().default(true),
 							}),
 						},
@@ -899,6 +902,7 @@ export function createApiApp(options: ApiAppOptions = {}): OpenAPIHono<{
 				prevTag: body.prevTag,
 				changedFiles: body.changedFiles,
 				bump: body.bump,
+				transferMode: body.transferMode,
 				dispatchWorkflow: body.dispatchWorkflow,
 			});
 
@@ -999,6 +1003,85 @@ export function createApiApp(options: ApiAppOptions = {}): OpenAPIHono<{
 
 	app.openapi(
 		createRoute({
+			method: "get",
+			path: "/api/v1/projects/{id}/rc/policy",
+			tags: ["Release Candidate"],
+			request: {
+				params: z.object({ id: z.string().min(1) }),
+			},
+			responses: {
+				200: {
+					description: "Project RC transfer policy (Smart Carry-Over mode, targets, blast radius)",
+					content: { "application/json": { schema: z.record(z.string(), z.unknown()) } },
+				},
+				401: { description: "Unauthorized" },
+			},
+		}),
+		async (c) => {
+			const denied = await requireHumanOrCi(c);
+			if (denied) return denied;
+			const { id: projectId } = c.req.valid("param");
+			const policy = await c.env.PROJECT_DO.getByName(projectId).getRcPolicy();
+			return c.json({ ok: true, policy });
+		},
+	);
+
+	app.openapi(
+		createRoute({
+			method: "put",
+			path: "/api/v1/projects/{id}/rc/policy",
+			tags: ["Release Candidate"],
+			request: {
+				params: z.object({ id: z.string().min(1) }),
+				body: {
+					content: {
+						"application/json": {
+							schema: z.object({
+								mode: z.enum(["strict", "balanced", "surgical"]).optional(),
+								maxCarryOverHops: z.number().int().min(0).max(20).optional(),
+								globalInvalidatePaths: z.array(z.string().min(1)).optional(),
+								targets: z.array(z.string().min(1)).optional(),
+								targetRoots: z.record(z.string(), z.array(z.string().min(1))).optional(),
+							}),
+						},
+					},
+				},
+			},
+			responses: {
+				200: {
+					description: "Project RC transfer policy updated and active RC campaigns re-evaluated",
+					content: { "application/json": { schema: z.record(z.string(), z.unknown()) } },
+				},
+				401: { description: "Unauthorized" },
+			},
+		}),
+		async (c) => {
+			const denied = await requireHumanOrCi(c);
+			if (denied) return denied;
+			const { id: projectId } = c.req.valid("param");
+			const body = c.req.valid("json");
+			const principal = c.get("principal");
+			const policy = await c.env.PROJECT_DO.getByName(projectId).setRcPolicy(body);
+			await recordAuditLog(c.env, {
+				projectId,
+				actor: principal?.actor ?? "unknown",
+				actorRole: principal?.role ?? "owner",
+				action: "rc.policy_update",
+				targetType: "project",
+				targetId: projectId,
+				payload: {
+					mode: policy.mode,
+					maxCarryOverHops: policy.maxCarryOverHops,
+					globalInvalidatePathsCount: policy.globalInvalidatePaths.length,
+					targets: policy.targets,
+				},
+			});
+			return c.json({ ok: true, policy });
+		},
+	);
+
+	app.openapi(
+		createRoute({
 			method: "post",
 			path: "/api/v1/projects/{id}/releases/{tag}/waivers",
 			tags: ["Release Candidate"],
@@ -1012,7 +1095,10 @@ export function createApiApp(options: ApiAppOptions = {}): OpenAPIHono<{
 						"application/json": {
 							schema: z.object({
 								scenarioId: z.string().min(1),
-								platform: z.enum(["macos", "windows", "linux"]),
+								platform: z
+									.string()
+									.min(1)
+									.regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/),
 								reason: z.string().min(1),
 								expiresAt: z.iso.datetime({ offset: true }).optional(),
 							}),
@@ -1188,13 +1274,10 @@ export function createApiApp(options: ApiAppOptions = {}): OpenAPIHono<{
 							schema: z.object({
 								tag: z.string().min(1),
 								commitSha: z.string().min(1),
-								expectedSha256: z.object({
-									macos: z.string().optional(),
-									windows: z.string().optional(),
-									linux: z.string().optional(),
-								}),
+								expectedSha256: z.record(z.string(), z.string()),
 								changedFiles: z.array(z.string()).default([]),
 								prevTag: z.string().optional(),
+								policyMode: z.enum(["strict", "balanced", "surgical"]).optional(),
 								githubIssueNumber: z.number().int().optional(),
 								githubIssueUrl: z.string().optional(),
 							}),
@@ -1220,9 +1303,10 @@ export function createApiApp(options: ApiAppOptions = {}): OpenAPIHono<{
 				projectId,
 				tag: body.tag,
 				commitSha: body.commitSha,
-				expectedSha256: body.expectedSha256 as Partial<Record<RunnerOs, string>>,
+				expectedSha256: body.expectedSha256,
 				changedFiles: body.changedFiles,
 				prevTag: body.prevTag,
+				policyMode: body.policyMode,
 				githubIssueNumber: body.githubIssueNumber,
 				githubIssueUrl: body.githubIssueUrl,
 			});
@@ -1331,7 +1415,12 @@ export function createApiApp(options: ApiAppOptions = {}): OpenAPIHono<{
 												.default("static"),
 											watchPaths: z.array(z.string()).default([]),
 											platforms: z
-												.array(z.enum(["macos", "windows", "linux"]))
+												.array(
+													z
+														.string()
+														.min(1)
+														.regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/),
+												)
 												.default(["macos", "windows", "linux"]),
 											holdout: z.boolean().default(false),
 											spec: z.record(z.string(), z.unknown()).optional(),

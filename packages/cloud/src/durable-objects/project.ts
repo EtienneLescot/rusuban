@@ -118,6 +118,16 @@ export interface EvidenceBundleRecord {
 	createdAt: string;
 }
 
+export type RcTransferMode = "strict" | "balanced" | "surgical";
+
+export interface ProjectRcPolicy {
+	mode: RcTransferMode;
+	maxCarryOverHops: number;
+	globalInvalidatePaths: string[];
+	targets: string[];
+	targetRoots: Record<string, string[]>;
+}
+
 export interface RcScenarioCheck {
 	id: string;
 	label: string;
@@ -127,14 +137,16 @@ export interface RcScenarioCheck {
 
 export interface RcScenarioCell {
 	scenarioId: string;
-	platform: RunnerOs;
+	platform: string;
 	status: RcCellStatus;
 	carriedOverFrom?: string;
+	carryOverHops?: number;
 	staleReason?: string;
+	invalidationKind?: string;
 	waiver?: {
 		id: string;
 		scenarioId: string;
-		platform: RunnerOs;
+		platform: string;
 		reason: string;
 		grantedBy: string;
 		grantedAt: string;
@@ -160,7 +172,7 @@ export interface RcScenarioRow {
 	rubric?: string[];
 	platformExceptions?: Array<{ platform: string; reason: string; ruleId?: string }>;
 	assertions?: Record<string, string | number | boolean>;
-	cells: Record<RunnerOs, RcScenarioCell>;
+	cells: Record<string, RcScenarioCell>;
 }
 
 export interface RcCampaignRecord {
@@ -172,7 +184,11 @@ export interface RcCampaignRecord {
 	githubIssueNumber: number;
 	githubIssueUrl: string;
 	createdAt: string;
-	expectedSha256: Partial<Record<RunnerOs, string>>;
+	expectedSha256: Record<string, string>;
+	targets: string[];
+	policyMode: RcTransferMode;
+	changedFilesCount: number;
+	globalInvalidatedBy?: string[];
 	counts: {
 		p0Passed: number;
 		p0Total: number;
@@ -192,7 +208,7 @@ export interface HoldoutScenarioRecord {
 	gate: RcGateKind;
 	mode: "static" | "animated-sequence" | "measurement" | "human-only";
 	watchPaths: string[];
-	platforms: RunnerOs[];
+	platforms: string[];
 	holdout: boolean;
 	spec?: Record<string, unknown>;
 }
@@ -349,6 +365,34 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 			} catch {
 				// Column already exists on upgraded DO instances
 			}
+			try {
+				this.ctx.storage.sql.exec(
+					"ALTER TABLE project_meta ADD COLUMN rc_policy_json TEXT NOT NULL DEFAULT '{}'",
+				);
+			} catch {
+				// Column already exists on upgraded DO instances
+			}
+			try {
+				this.ctx.storage.sql.exec(
+					"ALTER TABLE rc_campaigns ADD COLUMN policy_mode TEXT NOT NULL DEFAULT ''",
+				);
+			} catch {
+				// Column already exists on upgraded DO instances
+			}
+			try {
+				this.ctx.storage.sql.exec(
+					"ALTER TABLE rc_campaigns ADD COLUMN targets_json TEXT NOT NULL DEFAULT '[]'",
+				);
+			} catch {
+				// Column already exists on upgraded DO instances
+			}
+			try {
+				this.ctx.storage.sql.exec(
+					"ALTER TABLE rc_campaigns ADD COLUMN global_invalidated_json TEXT NOT NULL DEFAULT '[]'",
+				);
+			} catch {
+				// Column already exists on upgraded DO instances
+			}
 		});
 	}
 
@@ -389,6 +433,94 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 			parityRef.trim(),
 			now,
 		);
+	}
+
+	getRcPolicy(): ProjectRcPolicy {
+		const row = this.ctx.storage.sql
+			.exec<{ rc_policy_json?: string }>("SELECT rc_policy_json FROM project_meta LIMIT 1")
+			.toArray()[0];
+		let parsed: Partial<ProjectRcPolicy> = {};
+		try {
+			parsed = JSON.parse(row?.rc_policy_json || "{}") as Partial<ProjectRcPolicy>;
+		} catch {
+			parsed = {};
+		}
+		const mode: RcTransferMode =
+			parsed.mode === "strict" || parsed.mode === "surgical" || parsed.mode === "balanced"
+				? parsed.mode
+				: "balanced";
+		const maxCarryOverHops =
+			typeof parsed.maxCarryOverHops === "number" &&
+			Number.isInteger(parsed.maxCarryOverHops) &&
+			parsed.maxCarryOverHops >= 0 &&
+			parsed.maxCarryOverHops <= 20
+				? parsed.maxCarryOverHops
+				: 3;
+		const globalInvalidatePaths = Array.isArray(parsed.globalInvalidatePaths)
+			? parsed.globalInvalidatePaths.map((p) => String(p).trim()).filter(Boolean)
+			: [];
+		const targets = Array.isArray(parsed.targets)
+			? parsed.targets.map((t) => String(t).trim().toLowerCase()).filter(Boolean)
+			: [];
+		const targetRoots: Record<string, string[]> = {};
+		if (parsed.targetRoots && typeof parsed.targetRoots === "object") {
+			for (const [k, v] of Object.entries(parsed.targetRoots)) {
+				const key = k.trim().toLowerCase();
+				if (!key || !Array.isArray(v)) continue;
+				const roots = v.map((r) => String(r).trim()).filter(Boolean);
+				if (roots.length > 0) targetRoots[key] = roots;
+			}
+		}
+		return {
+			mode,
+			maxCarryOverHops,
+			globalInvalidatePaths,
+			targets,
+			targetRoots,
+		};
+	}
+
+	setRcPolicy(patch: Partial<ProjectRcPolicy>): ProjectRcPolicy {
+		const current = this.getRcPolicy();
+		const next: ProjectRcPolicy = {
+			mode:
+				patch.mode === "strict" || patch.mode === "surgical" || patch.mode === "balanced"
+					? patch.mode
+					: current.mode,
+			maxCarryOverHops:
+				typeof patch.maxCarryOverHops === "number" &&
+				Number.isInteger(patch.maxCarryOverHops) &&
+				patch.maxCarryOverHops >= 0 &&
+				patch.maxCarryOverHops <= 20
+					? patch.maxCarryOverHops
+					: current.maxCarryOverHops,
+			globalInvalidatePaths:
+				patch.globalInvalidatePaths !== undefined
+					? patch.globalInvalidatePaths.map((p) => String(p).trim()).filter(Boolean)
+					: current.globalInvalidatePaths,
+			targets:
+				patch.targets !== undefined
+					? [...new Set(patch.targets.map((t) => String(t).trim().toLowerCase()).filter(Boolean))]
+					: current.targets,
+			targetRoots: patch.targetRoots !== undefined ? patch.targetRoots : current.targetRoots,
+		};
+		const now = new Date().toISOString();
+		const existingMeta = this.getProjectMeta();
+		if (existingMeta) {
+			this.ctx.storage.sql.exec(
+				"UPDATE project_meta SET rc_policy_json = ?, updated_at = ?",
+				JSON.stringify(next),
+				now,
+			);
+		}
+		// Re-evaluate RC campaigns chronologically so Smart Carry-Over updates immediately
+		const campaigns = this.ctx.storage.sql
+			.exec<{ tag: string }>("SELECT tag FROM rc_campaigns ORDER BY created_at ASC")
+			.toArray();
+		for (const c of campaigns) {
+			this.evaluateRcCampaign(c.tag);
+		}
+		return next;
 	}
 
 	getProjectMeta(): {
@@ -790,7 +922,7 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 		gate: RcGateKind;
 		mode: "static" | "animated-sequence" | "measurement" | "human-only";
 		watchPaths: string[];
-		platforms: RunnerOs[];
+		platforms: string[];
 		holdout?: boolean;
 		spec?: Record<string, unknown>;
 	}): void {
@@ -832,7 +964,7 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 			gate: RcGateKind;
 			mode: "static" | "animated-sequence" | "measurement" | "human-only";
 			watchPaths: string[];
-			platforms: RunnerOs[];
+			platforms: string[];
 			holdout?: boolean;
 			spec?: Record<string, unknown>;
 		}>,
@@ -1025,7 +1157,7 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 		id?: string;
 		releaseTag: string;
 		scenarioId: string;
-		platform: RunnerOs;
+		platform: string;
 		reason: string;
 		grantedBy: string;
 		expiresAt?: string;
@@ -1034,7 +1166,7 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 		waiver?: {
 			id: string;
 			scenarioId: string;
-			platform: RunnerOs;
+			platform: string;
 			reason: string;
 			grantedBy: string;
 			grantedAt: string;
@@ -1098,21 +1230,27 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 		projectId: string;
 		tag: string;
 		commitSha: string;
-		expectedSha256: Partial<Record<RunnerOs, string>>;
+		expectedSha256: Record<string, string | undefined>;
 		changedFiles?: string[];
 		prevTag?: string;
 		githubIssueNumber?: number;
 		githubIssueUrl?: string;
+		policyMode?: RcTransferMode;
 	}): RcCampaignRecord {
 		const now = new Date().toISOString();
+		const cleanedSha: Record<string, string> = {};
+		for (const [k, v] of Object.entries(input.expectedSha256 ?? {})) {
+			if (typeof v === "string" && v.trim()) cleanedSha[k.trim().toLowerCase()] = v.trim();
+		}
 		this.ctx.storage.sql.exec(
-			`INSERT INTO rc_campaigns (tag, project_id, commit_sha, verdict, github_issue_number, github_issue_url, expected_sha256_json, changed_files_json, prev_tag, created_at, updated_at)
-			 VALUES (?, ?, ?, 'NEEDS_OWNER_DECISION', ?, ?, ?, ?, ?, ?, ?)
+			`INSERT INTO rc_campaigns (tag, project_id, commit_sha, verdict, github_issue_number, github_issue_url, expected_sha256_json, changed_files_json, prev_tag, policy_mode, created_at, updated_at)
+			 VALUES (?, ?, ?, 'NEEDS_OWNER_DECISION', ?, ?, ?, ?, ?, ?, ?, ?)
 			 ON CONFLICT(tag) DO UPDATE SET
 			   commit_sha = excluded.commit_sha,
 			   expected_sha256_json = excluded.expected_sha256_json,
 			   changed_files_json = excluded.changed_files_json,
 			   prev_tag = COALESCE(excluded.prev_tag, rc_campaigns.prev_tag),
+			   policy_mode = CASE WHEN excluded.policy_mode != '' THEN excluded.policy_mode ELSE rc_campaigns.policy_mode END,
 			   github_issue_number = CASE WHEN excluded.github_issue_number > 0 THEN excluded.github_issue_number ELSE rc_campaigns.github_issue_number END,
 			   github_issue_url = CASE WHEN excluded.github_issue_url != '' THEN excluded.github_issue_url ELSE rc_campaigns.github_issue_url END,
 			   updated_at = excluded.updated_at`,
@@ -1121,9 +1259,10 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 			input.commitSha,
 			input.githubIssueNumber ?? 0,
 			input.githubIssueUrl ?? "",
-			JSON.stringify(input.expectedSha256),
+			JSON.stringify(cleanedSha),
 			JSON.stringify(input.changedFiles ?? []),
 			input.prevTag ?? null,
+			input.policyMode ?? "",
 			now,
 			now,
 		);
@@ -1152,6 +1291,7 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 				expected_sha256_json: string;
 				changed_files_json: string;
 				prev_tag: string | null;
+				policy_mode?: string;
 				created_at: string;
 			}>("SELECT * FROM rc_campaigns WHERE tag = ?", tag)
 			.toArray()[0];
@@ -1159,17 +1299,35 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 
 		const scenarios = this.listHoldoutScenarios(true);
 		const bundles = this.listEvidenceBundles(tag);
-		const expectedSha256 = JSON.parse(campaign.expected_sha256_json) as Partial<
-			Record<RunnerOs, string>
-		>;
+		const expectedSha256 = JSON.parse(campaign.expected_sha256_json) as Record<string, string>;
 		const changedFiles = JSON.parse(campaign.changed_files_json) as string[];
+		const projectPolicy = this.getRcPolicy();
+		const effectiveMode: RcTransferMode =
+			campaign.policy_mode === "strict" ||
+			campaign.policy_mode === "balanced" ||
+			campaign.policy_mode === "surgical"
+				? campaign.policy_mode
+				: projectPolicy.mode;
+
+		// Resolve dynamic target list (platform-agnostic: desktop, mobile, web, api, cli...)
+		const discoveredTargets = new Set<string>(projectPolicy.targets);
+		for (const s of scenarios) {
+			for (const p of s.platforms) discoveredTargets.add(p);
+		}
+		for (const k of Object.keys(expectedSha256)) {
+			if (expectedSha256[k]) discoveredTargets.add(k);
+		}
+		const targets =
+			discoveredTargets.size > 0 ? Array.from(discoveredTargets) : ["macos", "windows", "linux"];
 
 		const previousResults: Array<{
 			scenarioId: string;
-			platform: RunnerOs;
+			platform: string;
 			status: RcCellStatus;
 			binarySha256?: string;
 			bundleId?: string;
+			carriedFromRelease?: string;
+			carryOverHops?: number;
 		}> = [];
 		if (campaign.prev_tag) {
 			const prevRow = this.ctx.storage.sql
@@ -1181,17 +1339,20 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 			if (prevRow) {
 				const prevMatrix = JSON.parse(prevRow.matrix_json) as RcScenarioRow[];
 				for (const row of prevMatrix) {
-					for (const os of ["macos", "windows", "linux"] as const) {
-						const cell = row.cells[os];
+					for (const [targetId, cell] of Object.entries(row.cells ?? {})) {
 						if (cell) {
 							previousResults.push({
 								scenarioId: row.id,
-								platform: os,
+								platform: targetId,
 								status: cell.status,
 								...(cell.binarySha256 && /^[a-f0-9]{64}$/i.test(cell.binarySha256)
 									? { binarySha256: cell.binarySha256.toLowerCase() }
 									: {}),
 								...(cell.evidenceBundleId ? { bundleId: cell.evidenceBundleId } : {}),
+								...(cell.carriedOverFrom ? { carriedFromRelease: cell.carriedOverFrom } : {}),
+								...(typeof cell.carryOverHops === "number"
+									? { carryOverHops: cell.carryOverHops }
+									: {}),
 							});
 						}
 					}
@@ -1203,13 +1364,18 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 			.exec<{
 				id: string;
 				scenario_id: string;
-				platform: RunnerOs;
+				platform: string;
 				reason: string;
 				granted_by: string;
 				granted_at: string;
 				expires_at: string | null;
 			}>("SELECT * FROM waivers WHERE release_tag = ?", tag)
 			.toArray();
+
+		const normalizedExpected: Record<string, string> = {};
+		for (const [k, v] of Object.entries(expectedSha256)) {
+			if (v && /^[a-f0-9]{64}$/i.test(v)) normalizedExpected[k] = v.toLowerCase();
+		}
 
 		const evaluated = evaluateRcGate({
 			projectId: campaign.project_id,
@@ -1226,11 +1392,7 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 				platforms: s.platforms,
 				holdout: s.holdout,
 			})),
-			expectedSha256ByPlatform: {
-				...(expectedSha256.macos ? { macos: expectedSha256.macos.toLowerCase() } : {}),
-				...(expectedSha256.windows ? { windows: expectedSha256.windows.toLowerCase() } : {}),
-				...(expectedSha256.linux ? { linux: expectedSha256.linux.toLowerCase() } : {}),
-			},
+			expectedSha256ByPlatform: normalizedExpected,
 			currentResults: bundles.map((b) => ({
 				scenarioId: b.scenarioId,
 				platform: b.platform,
@@ -1246,6 +1408,12 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 			})),
 			previousResults,
 			changedFiles,
+			policy: {
+				mode: effectiveMode,
+				maxCarryOverHops: projectPolicy.maxCarryOverHops,
+				globalInvalidatePaths: projectPolicy.globalInvalidatePaths,
+				targetRoots: projectPolicy.targetRoots,
+			},
 			waivers: waivers.map((w) => ({
 				id: w.id,
 				projectId: campaign.project_id,
@@ -1265,7 +1433,7 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 			evaluated.matrix,
 			waivers,
 			bundles,
-			expectedSha256,
+			targets,
 		);
 
 		const counts = {
@@ -1277,15 +1445,18 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 			failed: evaluated.summary.failed,
 		};
 
+		const globalInvalidatedBy = evaluated.globalInvalidatedBy ?? [];
 		const now = new Date().toISOString();
 		this.ctx.storage.sql.exec(
 			`UPDATE rc_campaigns
-			 SET verdict = ?, blocking_reasons_json = ?, counts_json = ?, matrix_json = ?, updated_at = ?
+			 SET verdict = ?, blocking_reasons_json = ?, counts_json = ?, matrix_json = ?, targets_json = ?, global_invalidated_json = ?, updated_at = ?
 			 WHERE tag = ?`,
 			evaluated.verdict,
 			JSON.stringify(evaluated.blockingReasons),
 			JSON.stringify(counts),
 			JSON.stringify(rows),
+			JSON.stringify(targets),
+			JSON.stringify(globalInvalidatedBy),
 			now,
 			tag,
 		);
@@ -1300,6 +1471,10 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 			githubIssueUrl: campaign.github_issue_url,
 			createdAt: campaign.created_at,
 			expectedSha256,
+			targets,
+			policyMode: effectiveMode,
+			changedFilesCount: changedFiles.length,
+			...(globalInvalidatedBy.length > 0 ? { globalInvalidatedBy } : {}),
 			counts,
 			scenarios: rows,
 		};
@@ -1316,12 +1491,30 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 				github_issue_number: number;
 				github_issue_url: string;
 				expected_sha256_json: string;
+				changed_files_json?: string;
+				policy_mode?: string;
+				targets_json?: string;
+				global_invalidated_json?: string;
 				counts_json: string;
 				matrix_json: string;
 				created_at: string;
 			}>("SELECT * FROM rc_campaigns WHERE tag = ?", tag)
 			.toArray()[0];
 		if (!r) return null;
+		const projectPolicy = this.getRcPolicy();
+		const policyMode: RcTransferMode =
+			r.policy_mode === "strict" || r.policy_mode === "balanced" || r.policy_mode === "surgical"
+				? r.policy_mode
+				: projectPolicy.mode;
+		const storedTargets = JSON.parse(r.targets_json || "[]") as string[];
+		const targets =
+			storedTargets.length > 0
+				? storedTargets
+				: projectPolicy.targets.length > 0
+					? projectPolicy.targets
+					: ["macos", "windows", "linux"];
+		const changedFiles = JSON.parse(r.changed_files_json || "[]") as string[];
+		const globalInvalidatedBy = JSON.parse(r.global_invalidated_json || "[]") as string[];
 		return {
 			tag: r.tag,
 			project: r.project_id,
@@ -1331,7 +1524,11 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 			githubIssueNumber: r.github_issue_number,
 			githubIssueUrl: r.github_issue_url,
 			createdAt: r.created_at,
-			expectedSha256: JSON.parse(r.expected_sha256_json) as Partial<Record<RunnerOs, string>>,
+			expectedSha256: JSON.parse(r.expected_sha256_json) as Record<string, string>,
+			targets,
+			policyMode,
+			changedFilesCount: changedFiles.length,
+			...(globalInvalidatedBy.length > 0 ? { globalInvalidatedBy } : {}),
 			counts: JSON.parse(r.counts_json) as RcCampaignRecord["counts"],
 			scenarios: JSON.parse(r.matrix_json) as RcScenarioRow[],
 		};

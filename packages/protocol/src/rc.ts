@@ -3,6 +3,8 @@ import {
 	ActorSchema,
 	IsoDateTimeSchema,
 	normalizeSha256,
+	type RcTransferMode,
+	RcTransferModeSchema,
 	type RcVerdictKind,
 	RcVerdictKindSchema,
 	ScenarioGateSchema,
@@ -12,8 +14,8 @@ import {
 	type ScenarioStatus,
 	ScenarioStatusSchema,
 	Sha256Schema,
-	type TargetOs,
-	TargetOsSchema,
+	type TargetId,
+	TargetIdSchema,
 } from "./common.js";
 
 export const ScenarioCatalogEntrySchema = z.object({
@@ -24,7 +26,7 @@ export const ScenarioCatalogEntrySchema = z.object({
 	gate: ScenarioGateSchema,
 	mode: ScenarioModeSchema,
 	watchPaths: z.array(z.string().min(1)).default([]),
-	platforms: z.array(TargetOsSchema).min(1),
+	platforms: z.array(TargetIdSchema).min(1),
 	holdout: z.boolean().optional(),
 });
 export type ScenarioCatalogEntry = z.infer<typeof ScenarioCatalogEntrySchema>;
@@ -34,7 +36,7 @@ export const WaiverSchema = z.object({
 	projectId: z.string().min(1),
 	releaseTag: z.string().min(1),
 	scenarioId: z.string().min(1),
-	platform: TargetOsSchema,
+	platform: TargetIdSchema,
 	reason: z.string().min(1),
 	approvedBy: ActorSchema.refine((actor) => actor.kind === "human", {
 		message: "FR-091: Waivers must be approved by a human actor (agents cannot self-approve).",
@@ -47,7 +49,7 @@ export type Waiver = z.infer<typeof WaiverSchema>;
 
 export const RcObservedResultSchema = z.object({
 	scenarioId: z.string().min(1),
-	platform: TargetOsSchema,
+	platform: TargetIdSchema,
 	status: z.enum(["PASS", "FAIL", "SKIP_ENV"]),
 	binarySha256: Sha256Schema,
 	bundleId: z.string().min(1).optional(),
@@ -58,12 +60,33 @@ export type RcObservedResult = z.infer<typeof RcObservedResultSchema>;
 
 export const RcPreviousCellSchema = z.object({
 	scenarioId: z.string().min(1),
-	platform: TargetOsSchema,
+	platform: TargetIdSchema,
 	status: ScenarioStatusSchema,
 	binarySha256: Sha256Schema.optional(),
 	bundleId: z.string().min(1).optional(),
+	carriedFromRelease: z.string().min(1).optional(),
+	carryOverHops: z.number().int().nonnegative().optional(),
 });
 export type RcPreviousCell = z.infer<typeof RcPreviousCellSchema>;
+
+export const RcInvalidationKindSchema = z.enum([
+	"global",
+	"watch-path",
+	"domain-blast",
+	"hop-limit",
+	"policy-strict",
+	"smoke-core",
+	"new-series",
+]);
+export type RcInvalidationKind = z.infer<typeof RcInvalidationKindSchema>;
+
+export const RcCarryOverPolicySchema = z.object({
+	mode: RcTransferModeSchema.default("balanced"),
+	maxCarryOverHops: z.number().int().min(0).max(20).default(3),
+	globalInvalidatePaths: z.array(z.string().min(1)).default([]),
+	targetRoots: z.record(TargetIdSchema, z.array(z.string().min(1))).default({}),
+});
+export type RcCarryOverPolicy = z.infer<typeof RcCarryOverPolicySchema>;
 
 export const RcMatrixCellSchema = z.object({
 	scenarioId: z.string().min(1),
@@ -72,13 +95,15 @@ export const RcMatrixCellSchema = z.object({
 	priority: ScenarioPrioritySchema,
 	gate: ScenarioGateSchema,
 	mode: ScenarioModeSchema,
-	platform: TargetOsSchema,
+	platform: TargetIdSchema,
 	status: ScenarioStatusSchema,
 	binarySha256: Sha256Schema.optional(),
 	bundleId: z.string().min(1).optional(),
 	waiverId: z.string().min(1).optional(),
 	carriedFromRelease: z.string().min(1).optional(),
+	carryOverHops: z.number().int().nonnegative().optional(),
 	invalidatedByPaths: z.array(z.string()).optional(),
+	invalidationKind: RcInvalidationKindSchema.optional(),
 	sha256Mismatch: z.boolean().optional(),
 	reason: z.string().optional(),
 });
@@ -103,6 +128,8 @@ export const RcGateVerdictSchema = z.object({
 	previousReleaseTag: z.string().min(1).optional(),
 	evaluatedAt: IsoDateTimeSchema,
 	verdict: RcVerdictKindSchema,
+	policyMode: RcTransferModeSchema.optional(),
+	globalInvalidatedBy: z.array(z.string()).optional(),
 	summary: RcStatusCountsSchema,
 	byPriority: z.object({
 		P0: RcStatusCountsSchema,
@@ -121,19 +148,14 @@ export const EvaluateRcGateInputSchema = z.object({
 	releaseTag: z.string().min(1),
 	previousReleaseTag: z.string().min(1).optional(),
 	catalog: z.array(ScenarioCatalogEntrySchema),
-	expectedSha256ByPlatform: z
-		.object({
-			macos: Sha256Schema.optional(),
-			windows: Sha256Schema.optional(),
-			linux: Sha256Schema.optional(),
-		})
-		.optional(),
+	expectedSha256ByPlatform: z.record(TargetIdSchema, Sha256Schema.optional()).optional(),
 	currentResults: z.array(RcObservedResultSchema).default([]),
 	previousResults: z.array(RcPreviousCellSchema).default([]),
 	changedFiles: z.array(z.string()).default([]),
 	waivers: z.array(WaiverSchema).default([]),
 	evaluatedAt: IsoDateTimeSchema.optional(),
 	allowP0CarryOver: z.boolean().optional(),
+	policy: RcCarryOverPolicySchema.optional(),
 });
 export type EvaluateRcGateInput = z.input<typeof EvaluateRcGateInputSchema>;
 
@@ -253,6 +275,28 @@ function findMatchingChangedPaths(
 	return matches;
 }
 
+/**
+ * Extracts the release series prefix from an RC tag (e.g. `v3.0.0-rc.2` -> `v3.0.0`,
+ * `0.0.0-native.3.0.0.rc.6` -> `0.0.0-native.3.0.0`).
+ */
+export function extractReleaseSeries(tag: string): string {
+	return tag
+		.trim()
+		.toLowerCase()
+		.replace(/(?:[.\-_])rc(?:[.\-_]?\d+)?$/i, "");
+}
+
+/**
+ * Returns true when two release tags belong to the same RC series (so carry-over is eligible).
+ * Cross-series transitions (e.g. `v2.5.0-rc.4` -> `v3.0.0-rc.1`) always force a 100% fresh RC1.
+ */
+export function isSameReleaseSeries(prevTag: string | undefined, currentTag: string): boolean {
+	if (!prevTag?.trim()) return false;
+	const prevSeries = extractReleaseSeries(prevTag);
+	const currSeries = extractReleaseSeries(currentTag);
+	return Boolean(prevSeries && currSeries && prevSeries === currSeries);
+}
+
 function isWaivable(entry: ScenarioCatalogEntry): boolean {
 	return entry.priority !== "P0" && entry.gate !== "smoke-core" && entry.gate !== "release-blocker";
 }
@@ -273,29 +317,78 @@ function isWaiverValid(waiver: Waiver, evaluatedAtMs: number): boolean {
 	return true;
 }
 
-function cellKey(scenarioId: string, platform: TargetOs): string {
+function cellKey(scenarioId: string, platform: TargetId): string {
 	return `${scenarioId}::${platform}`;
 }
 
+function domainTargetKey(domain: string, platform: TargetId): string {
+	return `${domain}::${platform}`;
+}
+
 /**
- * Pure deterministic RC gate evaluator:
- * 1. Verifies binary SHA-256 against expectedSha256ByPlatform when configured (rejects stale/mismatched builds).
- * 2. Requires fresh PASS for P0 (unless allowP0CarryOver is explicitly true) and for all `smoke-core` gates.
- * 3. Applies Smart Carry-Over from rc.(N-1) when watchPaths do not match changedFiles.
- * 4. Marks previously passed scenarios as STALE when any watchPath matches changedFiles.
- * 5. Applies valid, non-expired human-signed waivers on non-blocker (non-P0 / non-smoke-core / non-release-blocker) scenarios.
- * 6. Produces deterministic PROMOTE_READY | BLOCKED_CUT_NEXT_RC | NEEDS_OWNER_DECISION verdict.
+ * Filters `changedFiles` down to the files relevant to `target` using `targetRoots`:
+ * - A file matching one or more target roots ONLY applies to those matching targets (target isolation).
+ * - A file outside all declared target roots (shared core, API schemas, lockfiles, CI) applies to ALL targets.
+ */
+function resolveChangedFilesForTarget(
+	target: TargetId,
+	changedFiles: readonly string[],
+	targetRoots: Record<string, string[]>,
+): string[] {
+	const rootEntries = Object.entries(targetRoots).filter(([, globs]) => globs.length > 0);
+	if (rootEntries.length === 0) {
+		return [...changedFiles];
+	}
+	const relevant: string[] = [];
+	for (const file of changedFiles) {
+		const owningTargets: string[] = [];
+		for (const [rootTarget, globs] of rootEntries) {
+			const expanded = globs.flatMap((g) => {
+				const clean = normalizePosixPath(g).replace(/\/+$/, "");
+				return clean.includes("*") ? [clean] : [clean, `${clean}/**`];
+			});
+			if (expanded.some((pattern) => matchesWatchPath(file, pattern))) {
+				owningTargets.push(rootTarget);
+			}
+		}
+		if (owningTargets.length === 0 || owningTargets.includes(target)) {
+			relevant.push(file);
+		}
+	}
+	return relevant;
+}
+
+/**
+ * Pure deterministic, platform-agnostic RC gate evaluator:
+ * 1. Verifies binary/artifact SHA-256 against expectedSha256ByPlatform when configured.
+ * 2. Enforces 100% fresh runs on RC1 (no previous tag in the same release series).
+ * 3. Applies transfer policy (`strict` | `balanced` | `surgical`):
+ *    - `strict`: 100% fresh runs on every RC (zero carry-over).
+ *    - `balanced`: smoke-core + previous FAILs + target-isolated watchPaths + domain blast radius + globalInvalidatePaths + hop limit.
+ *    - `surgical`: smoke-core + previous FAILs + exact target-isolated watchPaths + globalInvalidatePaths + hop limit (no domain blast).
+ * 4. Applies valid, non-expired human-signed waivers on non-blocker scenarios (FR-091).
+ * 5. Produces deterministic PROMOTE_READY | BLOCKED_CUT_NEXT_RC | NEEDS_OWNER_DECISION verdict.
  */
 export function evaluateRcGate(rawInput: EvaluateRcGateInput): RcGateVerdict {
 	const input = EvaluateRcGateInputSchema.parse(rawInput);
 	const evaluatedAt = input.evaluatedAt ?? new Date().toISOString();
 	const evaluatedAtMs = Date.parse(evaluatedAt);
 
-	const expectedByPlatform = new Map<TargetOs, string>();
+	const policy = input.policy;
+	const policyMode: RcTransferMode | undefined = policy?.mode;
+	const targetRoots = policy?.targetRoots ?? {};
+	const globalInvalidatedBy = policy
+		? findMatchingChangedPaths(policy.globalInvalidatePaths, input.changedFiles)
+		: [];
+	const sameSeries = input.previousReleaseTag
+		? isSameReleaseSeries(input.previousReleaseTag, input.releaseTag)
+		: false;
+
+	const expectedByPlatform = new Map<TargetId, string>();
 	if (input.expectedSha256ByPlatform) {
-		for (const [os, sha] of Object.entries(input.expectedSha256ByPlatform)) {
+		for (const [target, sha] of Object.entries(input.expectedSha256ByPlatform)) {
 			if (sha) {
-				expectedByPlatform.set(os as TargetOs, normalizeSha256(sha));
+				expectedByPlatform.set(target, normalizeSha256(sha));
 			}
 		}
 	}
@@ -321,6 +414,37 @@ export function evaluateRcGate(rawInput: EvaluateRcGateInput): RcGateVerdict {
 		}
 	}
 
+	// Pass 1: compute target-isolated changed files and direct watchPath hits per (scenario, target)
+	// plus domain blast-radius rollup per (domain, target) for `balanced` mode.
+	const changedByTargetCache = new Map<TargetId, string[]>();
+	const getChangedForTarget = (target: TargetId): string[] => {
+		const cached = changedByTargetCache.get(target);
+		if (cached) return cached;
+		const resolved = resolveChangedFilesForTarget(target, input.changedFiles, targetRoots);
+		changedByTargetCache.set(target, resolved);
+		return resolved;
+	};
+
+	const directHitsByCell = new Map<string, string[]>();
+	const domainBlastByDomainTarget = new Map<string, Set<string>>();
+
+	for (const entry of input.catalog) {
+		for (const platform of entry.platforms) {
+			const targetChanged = getChangedForTarget(platform);
+			const touched = findMatchingChangedPaths(entry.watchPaths, targetChanged);
+			directHitsByCell.set(cellKey(entry.id, platform), touched);
+			if (touched.length > 0) {
+				const dk = domainTargetKey(entry.domain, platform);
+				let set = domainBlastByDomainTarget.get(dk);
+				if (!set) {
+					set = new Set<string>();
+					domainBlastByDomainTarget.set(dk, set);
+				}
+				for (const f of touched) set.add(f);
+			}
+		}
+	}
+
 	const summary = emptyCounts();
 	const byPriority: Record<ScenarioPriority, RcStatusCounts> = {
 		P0: emptyCounts(),
@@ -332,22 +456,27 @@ export function evaluateRcGate(rawInput: EvaluateRcGateInput): RcGateVerdict {
 	const blockingReasons: string[] = [];
 	const ownerActionReasons: string[] = [];
 
+	// Pass 2: evaluate every (scenario, target) cell deterministically
 	for (const entry of input.catalog) {
-		const touchedFiles = findMatchingChangedPaths(entry.watchPaths, input.changedFiles);
-
 		for (const platform of entry.platforms) {
 			const key = cellKey(entry.id, platform);
 			const current = currentMap.get(key);
 			const previous = prevMap.get(key);
 			const waiver = waiverMap.get(key);
 			const expectedSha = expectedByPlatform.get(platform);
+			const touchedFiles = directHitsByCell.get(key) ?? [];
+			const domainBlastFiles = Array.from(
+				domainBlastByDomainTarget.get(domainTargetKey(entry.domain, platform)) ?? [],
+			);
 
 			let status: ScenarioStatus = "NOT_RUN";
 			let binarySha256: string | undefined;
 			let bundleId: string | undefined;
 			let waiverId: string | undefined;
 			let carriedFromRelease: string | undefined;
+			let carryOverHops: number | undefined;
 			let invalidatedByPaths: string[] | undefined;
+			let invalidationKind: RcInvalidationKind | undefined;
 			let sha256Mismatch = false;
 			let reason: string | undefined;
 
@@ -358,38 +487,68 @@ export function evaluateRcGate(rawInput: EvaluateRcGateInput): RcGateVerdict {
 				if (expectedSha && actualSha !== expectedSha) {
 					status = "FAIL";
 					sha256Mismatch = true;
-					reason = `Binary SHA-256 mismatch on ${platform} for ${entry.id}: expected ${expectedSha}, got ${actualSha}.`;
+					reason = `Artifact SHA-256 mismatch on ${platform} for ${entry.id}: expected ${expectedSha}, got ${actualSha}.`;
 				} else {
 					status = current.status;
+					carryOverHops = 0;
 					reason = current.reason;
 				}
 			} else {
 				const prevPassed =
 					previous !== undefined &&
 					(previous.status === "PASS" || previous.status === "CARRIED_OVER");
-				const requiresFreshRun =
-					entry.gate === "smoke-core" ||
-					(entry.priority === "P0" && input.allowP0CarryOver !== true);
+				const nextHops = (previous?.carryOverHops ?? 0) + 1;
 
-				if (touchedFiles.length > 0 && prevPassed) {
+				if (!prevPassed) {
+					status = "NOT_RUN";
+					reason =
+						previous?.status === "FAIL"
+							? `Previous RC failed on ${platform}; fresh run required on ${input.releaseTag}.`
+							: `Scenario ${entry.id} has not run on ${platform} for ${input.releaseTag}.`;
+				} else if (input.previousReleaseTag && !sameSeries) {
+					status = "NOT_RUN";
+					invalidationKind = "new-series";
+					reason = `New release series (${input.releaseTag} vs ${input.previousReleaseTag}); 100% fresh run required.`;
+				} else if (policyMode === "strict") {
+					status = "NOT_RUN";
+					invalidationKind = "policy-strict";
+					reason = `Strict transfer policy requires a fresh run on ${input.releaseTag}.`;
+				} else if (entry.gate === "smoke-core") {
+					status = touchedFiles.length > 0 || globalInvalidatedBy.length > 0 ? "STALE" : "NOT_RUN";
+					invalidationKind = "smoke-core";
+					if (touchedFiles.length > 0) invalidatedByPaths = touchedFiles;
+					else if (globalInvalidatedBy.length > 0) invalidatedByPaths = globalInvalidatedBy;
+					reason = `${entry.priority}/smoke-core always requires a fresh run on ${input.releaseTag}.`;
+				} else if (globalInvalidatedBy.length > 0) {
 					status = "STALE";
+					invalidationKind = "global";
+					invalidatedByPaths = globalInvalidatedBy;
+					reason = `Global invalidation triggered by shared critical paths (${globalInvalidatedBy.slice(0, 3).join(", ")}).`;
+				} else if (touchedFiles.length > 0) {
+					status = "STALE";
+					invalidationKind = "watch-path";
 					invalidatedByPaths = touchedFiles;
-					reason = `Invalidated by changed watchPaths (${touchedFiles.join(", ")}); fresh run required.`;
-				} else if (prevPassed && !requiresFreshRun) {
+					reason = `Invalidated on ${platform} by changed watchPaths (${touchedFiles.join(", ")}); fresh run required.`;
+				} else if (policyMode === "balanced" && domainBlastFiles.length > 0) {
+					status = "STALE";
+					invalidationKind = "domain-blast";
+					invalidatedByPaths = domainBlastFiles;
+					reason = `Invalidated by domain blast radius (${entry.domain} on ${platform}: ${domainBlastFiles.slice(0, 3).join(", ")}).`;
+				} else if (policy && nextHops > policy.maxCarryOverHops) {
+					status = "STALE";
+					invalidationKind = "hop-limit";
+					reason = `Carry-over limit reached (${policy.maxCarryOverHops} consecutive RCs max); fresh run required.`;
+				} else if (!policy && entry.priority === "P0" && input.allowP0CarryOver !== true) {
+					// Legacy behavior when caller omits `policy`
+					status = "NOT_RUN";
+					reason = `${entry.priority}/${entry.gate} requires a fresh run on ${input.releaseTag}.`;
+				} else {
 					status = "CARRIED_OVER";
 					binarySha256 = previous.binarySha256 ? normalizeSha256(previous.binarySha256) : undefined;
 					bundleId = previous.bundleId;
-					carriedFromRelease = input.previousReleaseTag ?? "rc.prev";
-					reason = `Carried over from ${carriedFromRelease} (watchPaths untouched).`;
-				} else if (prevPassed && requiresFreshRun) {
-					status = touchedFiles.length > 0 ? "STALE" : "NOT_RUN";
-					if (touchedFiles.length > 0) {
-						invalidatedByPaths = touchedFiles;
-					}
-					reason = `${entry.priority}/${entry.gate} requires a fresh run on ${input.releaseTag}.`;
-				} else {
-					status = "NOT_RUN";
-					reason = `Scenario ${entry.id} has not run on ${platform} for ${input.releaseTag}.`;
+					carriedFromRelease = previous.carriedFromRelease ?? input.previousReleaseTag ?? "rc.prev";
+					carryOverHops = nextHops;
+					reason = `Carried over from ${carriedFromRelease} (hop ${nextHops}; ${platform} scope untouched).`;
 				}
 			}
 
@@ -403,7 +562,7 @@ export function evaluateRcGate(rawInput: EvaluateRcGateInput): RcGateVerdict {
 			) {
 				if (sha256Mismatch) {
 					blockingReasons.push(
-						`${entry.id} [${platform}]: waiver cannot override binary SHA-256 mismatch.`,
+						`${entry.id} [${platform}]: waiver cannot override artifact SHA-256 mismatch.`,
 					);
 				} else if (!isWaivable(entry)) {
 					blockingReasons.push(
@@ -465,7 +624,9 @@ export function evaluateRcGate(rawInput: EvaluateRcGateInput): RcGateVerdict {
 				...(bundleId !== undefined ? { bundleId } : {}),
 				...(waiverId !== undefined ? { waiverId } : {}),
 				...(carriedFromRelease !== undefined ? { carriedFromRelease } : {}),
+				...(carryOverHops !== undefined ? { carryOverHops } : {}),
 				...(invalidatedByPaths !== undefined ? { invalidatedByPaths } : {}),
+				...(invalidationKind !== undefined ? { invalidationKind } : {}),
 				...(sha256Mismatch ? { sha256Mismatch } : {}),
 				...(reason !== undefined ? { reason } : {}),
 			});
@@ -489,6 +650,8 @@ export function evaluateRcGate(rawInput: EvaluateRcGateInput): RcGateVerdict {
 			: {}),
 		evaluatedAt,
 		verdict,
+		...(policyMode ? { policyMode } : {}),
+		...(globalInvalidatedBy.length > 0 ? { globalInvalidatedBy } : {}),
 		summary,
 		byPriority,
 		blockingReasons,

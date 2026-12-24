@@ -157,7 +157,18 @@ export async function syncProjectWithGitHub(
 			),
 		];
 		for (const ref of candidateRefs) {
-			const scenarios = await plugin.readParityCatalog(repo, ref);
+			const [scenarios, parityCfg] = await Promise.all([
+				plugin.readParityCatalog(repo, ref),
+				plugin.readParityProjectConfig(repo, ref),
+			]);
+			if (parityCfg.targets.length > 0 || Object.keys(parityCfg.targetRoots).length > 0) {
+				await stub.setRcPolicy({
+					...(parityCfg.targets.length > 0 ? { targets: parityCfg.targets } : {}),
+					...(Object.keys(parityCfg.targetRoots).length > 0
+						? { targetRoots: parityCfg.targetRoots }
+						: {}),
+				});
+			}
 			if (scenarios.length > 0) {
 				const mapped = scenarios.map((s) => ({
 					id: s.id,

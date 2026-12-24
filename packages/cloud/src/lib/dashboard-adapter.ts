@@ -4,6 +4,7 @@ import type {
 	DecisionCardRecord,
 	EvidenceBundleRecord,
 	FeatureRecord,
+	ProjectRcPolicy,
 	RcCampaignRecord,
 	RcScenarioCell,
 } from "../durable-objects/project.js";
@@ -392,29 +393,33 @@ export function deriveRefractSummaryForDashboard(
 
 export function normalizeReleasesForDashboard(campaigns: RcCampaignRecord[]): RcCampaignRecord[] {
 	return campaigns.map((c) => {
-		const expectedSha256: Record<RunnerOs, string> = {
-			macos: c.expectedSha256?.macos ?? "",
-			linux: c.expectedSha256?.linux ?? "",
-			windows: c.expectedSha256?.windows ?? "",
-		};
+		const targets =
+			Array.isArray(c.targets) && c.targets.length > 0 ? c.targets : [...PLATFORM_ORDER];
+		const expectedSha256: Record<string, string> = {};
+		for (const t of targets) {
+			expectedSha256[t] = c.expectedSha256?.[t] ?? "";
+		}
 		const scenarios = (c.scenarios ?? []).map((row) => {
-			const cells = {} as Record<RunnerOs, RcScenarioCell>;
-			for (const os of PLATFORM_ORDER) {
-				cells[os] = row.cells?.[os] ?? {
+			const cells: Record<string, RcScenarioCell> = {};
+			for (const t of targets) {
+				cells[t] = row.cells?.[t] ?? {
 					scenarioId: row.id,
-					platform: os,
+					platform: t,
 					status: "NOT_RUN",
 					binarySha256: "",
 					sha256Verified: false,
 					sha256Mismatch: false,
 					durationSec: 0,
-					summary: `Non exécuté sur ${os}`,
+					summary: `Non exécuté sur ${t}`,
 				};
 			}
 			return { ...row, cells };
 		});
 		return {
 			...c,
+			targets,
+			policyMode: c.policyMode ?? "balanced",
+			changedFilesCount: c.changedFilesCount ?? 0,
 			blockingReasons: c.blockingReasons ?? [],
 			expectedSha256,
 			counts: {
@@ -439,6 +444,7 @@ export function buildLiveDashboardOverview(input: {
 	campaigns: RcCampaignRecord[];
 	rawBundles: EvidenceBundleRecord[];
 	activeReleaseTag: string;
+	rcPolicy?: ProjectRcPolicy;
 	maintainer?: {
 		workflowMode: WorkflowMode;
 		mergeSwitch: { armed: boolean; updatedBy: string; updatedAt: string };
@@ -571,6 +577,7 @@ export function buildLiveDashboardOverview(input: {
 		evidenceBundles,
 		releases,
 		activeReleaseTag: input.activeReleaseTag,
+		...(input.rcPolicy ? { rcPolicy: input.rcPolicy } : {}),
 		...(maintainerSummary ? { maintainer: maintainerSummary } : {}),
 		fetchedAt: nowIso,
 	};

@@ -54,6 +54,7 @@ export function recomputeReleaseVerdict(campaign: RcReleaseCampaign): RcReleaseC
 	for (const row of campaign.scenarios) {
 		for (const os of PLATFORM_ORDER) {
 			const cell = row.cells[os];
+			if (!cell) continue;
 			if (row.priority === "P0") {
 				p0Total += 1;
 				if (cell.status === "PASS") {
@@ -91,6 +92,7 @@ export function recomputeReleaseVerdict(campaign: RcReleaseCampaign): RcReleaseC
 		campaign.scenarios.some((row) =>
 			PLATFORM_ORDER.some((os) => {
 				const cell = row.cells[os];
+				if (!cell) return false;
 				return (
 					!cell.sha256Verified ||
 					(cell.status === "FAIL" &&

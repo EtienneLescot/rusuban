@@ -282,7 +282,7 @@ export interface NormalizedGitHubRelease {
 	createdAt: string;
 	publishedAt: string | null;
 	assets: NormalizedGitHubReleaseAsset[];
-	expectedSha256: Partial<Record<"macos" | "windows" | "linux", string>>;
+	expectedSha256: Record<string, string>;
 }
 
 export interface ParsedParityCheck {
@@ -300,12 +300,18 @@ export interface ParsedParityScenario {
 	gate: "smoke-core" | "release-blocker" | "core" | "advisory";
 	mode: "static" | "animated-sequence" | "measurement" | "human-only";
 	watchPaths: string[];
-	platforms: Array<"macos" | "windows" | "linux">;
+	platforms: string[];
 	holdout: boolean;
 	checks?: ParsedParityCheck[];
 	rubric?: string[];
 	platformExceptions?: Array<{ platform: string; reason: string; ruleId?: string }>;
 	assertions?: Record<string, string | number | boolean>;
+}
+
+export interface ParsedParityProjectConfig {
+	targets: string[];
+	targetRoots: Record<string, string[]>;
+	coreRoot?: string;
 }
 
 function parseAssetDigestSha256(digest: unknown): string | null {
@@ -316,7 +322,7 @@ function parseAssetDigestSha256(digest: unknown): string | null {
 
 export function extractPlatformSha256FromAssets(
 	assets: NormalizedGitHubReleaseAsset[],
-): Partial<Record<"macos" | "windows" | "linux", string>> {
+): Record<string, string> {
 	const installers = assets.filter((a) => {
 		const lower = a.name.toLowerCase();
 		return (
@@ -341,11 +347,17 @@ export function extractPlatformSha256FromAssets(
 	const macos = pick([/\.dmg$/i, /mac.*\.zip$/i, /darwin.*\.zip$/i]);
 	const windows = pick([/setup.*\.exe$/i, /\.exe$/i, /\.msi$/i, /win.*\.zip$/i]);
 	const linux = pick([/\.appimage$/i, /\.deb$/i, /linux.*\.tar\.gz$/i]);
+	const ios = pick([/\.ipa$/i, /ios.*\.zip$/i]);
+	const android = pick([/\.apk$/i, /\.aab$/i]);
+	const web = pick([/web.*\.tar\.gz$/i, /web.*\.zip$/i, /dist.*\.tar\.gz$/i]);
 
 	return {
 		...(macos ? { macos } : {}),
 		...(windows ? { windows } : {}),
 		...(linux ? { linux } : {}),
+		...(ios ? { ios } : {}),
+		...(android ? { android } : {}),
+		...(web ? { web } : {}),
 	};
 }
 
@@ -366,14 +378,14 @@ function normalizeGate(
 	return priority === "P0" ? "smoke-core" : "core";
 }
 
-function normalizePlatforms(raw: unknown): Array<"macos" | "windows" | "linux"> {
-	if (!Array.isArray(raw)) return ["macos", "windows", "linux"];
-	const out = raw
-		.map((p) => String(p).toLowerCase())
-		.filter(
-			(p): p is "macos" | "windows" | "linux" => p === "macos" || p === "windows" || p === "linux",
-		);
-	return out.length > 0 ? [...new Set(out)] : ["macos", "windows", "linux"];
+function normalizePlatforms(raw: unknown, fallbackTargets: string[]): string[] {
+	const validId = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
+	if (!Array.isArray(raw)) {
+		return fallbackTargets.length > 0 ? [...fallbackTargets] : ["macos", "windows", "linux"];
+	}
+	const out = raw.map((p) => String(p).trim().toLowerCase()).filter((p) => validId.test(p));
+	if (out.length > 0) return [...new Set(out)];
+	return fallbackTargets.length > 0 ? [...fallbackTargets] : ["macos", "windows", "linux"];
 }
 
 export class GitHubHostPlugin implements ScmCiPlugin {
@@ -788,6 +800,39 @@ export class GitHubHostPlugin implements ScmCiPlugin {
 		}
 	}
 
+	async readParityProjectConfig(repo: string, ref: string): Promise<ParsedParityProjectConfig> {
+		try {
+			const res = await this.rest<{ content?: string }>(
+				repo,
+				`/repos/${repo}/contents/parity.config.json?ref=${encodeURIComponent(ref)}`,
+			);
+			if (!res.data.content) return { targets: [], targetRoots: {} };
+			const doc = JSON.parse(decodeBase64Utf8(res.data.content)) as Record<string, unknown>;
+			const rawPlatforms = (doc.platforms as Record<string, unknown> | undefined) ?? {};
+			const targets: string[] = [];
+			const targetRoots: Record<string, string[]> = {};
+			for (const [key, val] of Object.entries(rawPlatforms)) {
+				const tid = key.trim().toLowerCase();
+				if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(tid)) continue;
+				targets.push(tid);
+				if (val && typeof val === "object") {
+					const root = String((val as { root?: unknown }).root ?? "").trim();
+					if (root) {
+						targetRoots[tid] = [root.replace(/\/+$/, "")];
+					}
+				}
+			}
+			const coreObj = doc.core as { root?: unknown } | undefined;
+			const coreRoot =
+				typeof coreObj?.root === "string" && coreObj.root.trim()
+					? coreObj.root.trim().replace(/\/+$/, "")
+					: undefined;
+			return { targets, targetRoots, ...(coreRoot ? { coreRoot } : {}) };
+		} catch {
+			return { targets: [], targetRoots: {} };
+		}
+	}
+
 	async readParityCatalog(repo: string, ref: string): Promise<ParsedParityScenario[]> {
 		const readJsonFile = async (filePath: string): Promise<Record<string, unknown> | null> => {
 			try {
@@ -804,6 +849,11 @@ export class GitHubHostPlugin implements ScmCiPlugin {
 		};
 
 		const configDoc = await readJsonFile("parity.config.json");
+		const configuredTargets = Object.keys(
+			(configDoc?.platforms as Record<string, unknown> | undefined) ?? {},
+		)
+			.map((k) => k.trim().toLowerCase())
+			.filter((k) => /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(k));
 		const ssot = (configDoc?.ssot as Record<string, unknown> | undefined) ?? {};
 		const statesPath =
 			typeof ssot.states === "string" && ssot.states.trim()
@@ -984,7 +1034,7 @@ export class GitHubHostPlugin implements ScmCiPlugin {
 				watchPaths: Array.isArray(s.watchPaths)
 					? s.watchPaths.map((p) => String(p).trim()).filter(Boolean)
 					: [],
-				platforms: normalizePlatforms(s.platforms ?? pre.platforms),
+				platforms: normalizePlatforms(s.platforms ?? pre.platforms, configuredTargets),
 				holdout: false,
 				...(checks.length > 0 ? { checks } : {}),
 				...(rubric.length > 0 ? { rubric } : {}),
@@ -1028,7 +1078,7 @@ export class GitHubHostPlugin implements ScmCiPlugin {
 				watchPaths: Array.isArray(s.watchPaths)
 					? s.watchPaths.map((p) => String(p).trim()).filter(Boolean)
 					: [],
-				platforms: normalizePlatforms(s.platforms ?? pre.platforms),
+				platforms: normalizePlatforms(s.platforms ?? pre.platforms, configuredTargets),
 				holdout: false,
 				...(checks.length > 0 ? { checks } : {}),
 				...(rubric.length > 0 ? { rubric } : {}),

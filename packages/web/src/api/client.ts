@@ -6,8 +6,10 @@ import type {
 	FeaturePipelineItem,
 	GitHubCatalogResponse,
 	GitHubPluginStatus,
+	ProjectRcPolicy,
 	ProjectSummary,
 	RcReleaseCampaign,
+	RcTransferMode,
 	RunnerOs,
 	SdlcPhase,
 	Tier,
@@ -29,7 +31,7 @@ export interface CreateEnrollTokenPayload {
 
 export interface GrantWaiverPayload {
 	scenarioId: string;
-	platform: RunnerOs;
+	platform: string;
 	reason: string;
 	expiresAt?: string;
 }
@@ -57,6 +59,7 @@ export interface CutRcPayload {
 	commitSha?: string;
 	prevTag?: string;
 	bump?: "patch" | "minor" | "major";
+	transferMode?: RcTransferMode;
 	dispatchWorkflow?: boolean;
 }
 
@@ -427,6 +430,31 @@ export async function fetchGitHubCatalog(demoMode: boolean): Promise<GitHubCatal
 	});
 	await throwIfNotOk(res);
 	return (await res.json()) as GitHubCatalogResponse;
+}
+
+export async function updateRcPolicyApi(
+	projectId: string,
+	patch: Partial<ProjectRcPolicy>,
+	demoMode: boolean,
+): Promise<ProjectRcPolicy> {
+	const fallback: ProjectRcPolicy = {
+		mode: patch.mode ?? "balanced",
+		maxCarryOverHops: patch.maxCarryOverHops ?? 3,
+		globalInvalidatePaths: patch.globalInvalidatePaths ?? [],
+		targets: patch.targets ?? ["macos", "windows", "linux"],
+		targetRoots: patch.targetRoots ?? {},
+	};
+	if (demoMode) {
+		return fallback;
+	}
+	const res = await fetch(`/api/v1/projects/${encodeURIComponent(projectId)}/rc/policy`, {
+		method: "PUT",
+		headers: { "Content-Type": "application/json" },
+		body: JSON.stringify(patch),
+	});
+	await throwIfNotOk(res);
+	const data = (await res.json()) as { policy?: ProjectRcPolicy };
+	return data.policy ?? fallback;
 }
 
 export async function unregisterProjectApi(

@@ -3,6 +3,22 @@ import { z } from "zod";
 export const TargetOsSchema = z.enum(["macos", "windows", "linux"]);
 export type TargetOs = z.infer<typeof TargetOsSchema>;
 
+/**
+ * Platform-agnostic qualification target identifier (e.g. "macos", "windows", "linux",
+ * "ios", "android", "web", "chromium", "webkit", "api", "cli").
+ */
+export const TargetIdSchema = z
+	.string()
+	.min(1)
+	.regex(
+		/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/,
+		"Expected an alphanumeric target identifier (e.g. web, ios, android, macos, api)",
+	);
+export type TargetId = z.infer<typeof TargetIdSchema>;
+
+export const RcTransferModeSchema = z.enum(["strict", "balanced", "surgical"]);
+export type RcTransferMode = z.infer<typeof RcTransferModeSchema>;
+
 export const Sha256Schema = z
 	.string()
 	.regex(/^[a-fA-F0-9]{64}$/, "Expected a 64-character hexadecimal SHA-256 digest");

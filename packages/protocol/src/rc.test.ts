@@ -280,4 +280,171 @@ describe("RC Gate Evaluation & Smart Carry-Over", () => {
 			verdict.matrix.find((c) => c.scenarioId === "webcam-pip" && c.platform === "windows")?.status,
 		).toBe("FAIL");
 	});
+
+	it("supports agnostic targets (ios/android/web), target isolation, domain blast radius, strict/balanced/surgical modes, globalInvalidatePaths, and hop limits", () => {
+		const mobileCatalog: ScenarioCatalogEntry[] = [
+			{
+				id: "app-smoke",
+				title: "App boots cleanly",
+				domain: "launch",
+				priority: "P0",
+				gate: "smoke-core",
+				mode: "static",
+				watchPaths: ["ios/App/**", "android/app/**"],
+				platforms: ["ios", "android"],
+			},
+			{
+				id: "checkout-pay",
+				title: "Checkout payment flow",
+				domain: "checkout",
+				priority: "P0",
+				gate: "release-blocker",
+				mode: "animated-sequence",
+				watchPaths: ["ios/Checkout/**", "android/checkout/**", "shared/billing/**"],
+				platforms: ["ios", "android"],
+			},
+			{
+				id: "checkout-receipt",
+				title: "Checkout receipt view",
+				domain: "checkout",
+				priority: "P0",
+				gate: "release-blocker",
+				mode: "static",
+				watchPaths: ["ios/Receipt/**", "android/receipt/**"],
+				platforms: ["ios", "android"],
+			},
+			{
+				id: "profile-settings",
+				title: "Profile settings",
+				domain: "profile",
+				priority: "P0",
+				gate: "release-blocker",
+				mode: "static",
+				watchPaths: ["ios/Profile/**", "android/profile/**"],
+				platforms: ["ios", "android"],
+			},
+		];
+
+		const prevAllPass = mobileCatalog.flatMap((s) =>
+			s.platforms.map((platform) => ({
+				scenarioId: s.id,
+				platform,
+				status: "PASS" as const,
+				binarySha256: SHA_MAC,
+				carryOverHops: 0,
+			})),
+		);
+
+		const targetRoots = { ios: ["ios"], android: ["android"] };
+
+		const balanced = evaluateRcGate({
+			projectId: "mobile-app",
+			releaseTag: "v3.0.0-rc.2",
+			previousReleaseTag: "v3.0.0-rc.1",
+			catalog: mobileCatalog,
+			changedFiles: ["ios/Checkout/PayButton.swift"],
+			previousResults: prevAllPass,
+			policy: {
+				mode: "balanced",
+				maxCarryOverHops: 3,
+				globalInvalidatePaths: ["Cargo.lock", "shared/abi/**"],
+				targetRoots,
+			},
+			evaluatedAt: NOW,
+		});
+		const findCell = (v: typeof balanced, id: string, p: string) =>
+			v.matrix.find((c) => c.scenarioId === id && c.platform === p);
+
+		expect(findCell(balanced, "checkout-pay", "ios")?.status).toBe("STALE");
+		expect(findCell(balanced, "checkout-pay", "ios")?.invalidationKind).toBe("watch-path");
+		expect(findCell(balanced, "checkout-pay", "android")?.status).toBe("CARRIED_OVER");
+		expect(findCell(balanced, "checkout-receipt", "ios")?.status).toBe("STALE");
+		expect(findCell(balanced, "checkout-receipt", "ios")?.invalidationKind).toBe("domain-blast");
+		expect(findCell(balanced, "checkout-receipt", "android")?.status).toBe("CARRIED_OVER");
+		expect(findCell(balanced, "profile-settings", "ios")?.status).toBe("CARRIED_OVER");
+		expect(findCell(balanced, "profile-settings", "android")?.status).toBe("CARRIED_OVER");
+
+		const surgical = evaluateRcGate({
+			projectId: "mobile-app",
+			releaseTag: "v3.0.0-rc.2",
+			previousReleaseTag: "v3.0.0-rc.1",
+			catalog: mobileCatalog,
+			changedFiles: ["ios/Checkout/PayButton.swift"],
+			previousResults: prevAllPass,
+			policy: {
+				mode: "surgical",
+				maxCarryOverHops: 3,
+				globalInvalidatePaths: ["Cargo.lock"],
+				targetRoots,
+			},
+			evaluatedAt: NOW,
+		});
+		expect(findCell(surgical, "checkout-pay", "ios")?.status).toBe("STALE");
+		expect(findCell(surgical, "checkout-receipt", "ios")?.status).toBe("CARRIED_OVER");
+
+		const strict = evaluateRcGate({
+			projectId: "mobile-app",
+			releaseTag: "v3.0.0-rc.2",
+			previousReleaseTag: "v3.0.0-rc.1",
+			catalog: mobileCatalog,
+			changedFiles: ["ios/Checkout/PayButton.swift"],
+			previousResults: prevAllPass,
+			policy: { mode: "strict", maxCarryOverHops: 3, globalInvalidatePaths: [], targetRoots },
+			evaluatedAt: NOW,
+		});
+		expect(strict.summary.carriedOver).toBe(0);
+		expect(strict.summary.notRun).toBe(8);
+
+		const globalHit = evaluateRcGate({
+			projectId: "mobile-app",
+			releaseTag: "v3.0.0-rc.2",
+			previousReleaseTag: "v3.0.0-rc.1",
+			catalog: mobileCatalog,
+			changedFiles: ["Cargo.lock"],
+			previousResults: prevAllPass,
+			policy: {
+				mode: "surgical",
+				maxCarryOverHops: 3,
+				globalInvalidatePaths: ["Cargo.lock"],
+				targetRoots,
+			},
+			evaluatedAt: NOW,
+		});
+		expect(globalHit.summary.carriedOver).toBe(0);
+		expect(findCell(globalHit, "profile-settings", "android")?.status).toBe("STALE");
+		expect(findCell(globalHit, "profile-settings", "android")?.invalidationKind).toBe("global");
+
+		const newSeries = evaluateRcGate({
+			projectId: "mobile-app",
+			releaseTag: "v3.0.0-rc.1",
+			previousReleaseTag: "v2.5.0-rc.3",
+			catalog: mobileCatalog,
+			changedFiles: [],
+			previousResults: prevAllPass,
+			policy: { mode: "balanced", maxCarryOverHops: 3, globalInvalidatePaths: [], targetRoots },
+			evaluatedAt: NOW,
+		});
+		expect(newSeries.summary.carriedOver).toBe(0);
+
+		const hopExpired = evaluateRcGate({
+			projectId: "mobile-app",
+			releaseTag: "v3.0.0-rc.5",
+			previousReleaseTag: "v3.0.0-rc.4",
+			catalog: mobileCatalog.slice(3),
+			changedFiles: [],
+			previousResults: [
+				{
+					scenarioId: "profile-settings",
+					platform: "ios",
+					status: "CARRIED_OVER",
+					carriedFromRelease: "v3.0.0-rc.1",
+					carryOverHops: 3,
+				},
+			],
+			policy: { mode: "balanced", maxCarryOverHops: 3, globalInvalidatePaths: [], targetRoots },
+			evaluatedAt: NOW,
+		});
+		expect(findCell(hopExpired, "profile-settings", "ios")?.status).toBe("STALE");
+		expect(findCell(hopExpired, "profile-settings", "ios")?.invalidationKind).toBe("hop-limit");
+	});
 });
