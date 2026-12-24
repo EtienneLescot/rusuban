@@ -190,6 +190,49 @@ describe("RusubanSupervisor + RusubanGuiAgent IPC & WSS integration", () => {
 		}
 	});
 
+	it("reconnects once per lost socket, even when a refused handshake fires error without close (Node 22)", async () => {
+		const sockets: MockWebSocket[] = [];
+		const supervisor = new RusubanSupervisor({
+			coordinatorWssUrl: "wss://cloud.example.com/ws/runner",
+			runnerName: "reconnect-qa",
+			runnerToken: "tok",
+			trust: "dedicated-qa",
+			reconnectBaseMs: 1,
+			reconnectMaxMs: 5,
+			exec: async () => ({ code: 1, stdout: "", stderr: "" }),
+			webSocketFactory: () => {
+				const ws = new MockWebSocket();
+				sockets.push(ws);
+				return ws;
+			},
+		});
+		const waitForSockets = async (count: number) => {
+			for (let i = 0; i < 200 && sockets.length < count; i++) {
+				await new Promise((r) => setTimeout(r, 25));
+			}
+			assert.equal(sockets.length, count);
+		};
+
+		try {
+			await supervisor.start();
+			// Node 22: error only.
+			sockets[0]?.emit("error", {});
+			await waitForSockets(2);
+			// Node 24: error, then close.
+			sockets[1]?.emit("error", {});
+			sockets[1]?.emit("close", {});
+			await waitForSockets(3);
+			// A late close from a replaced socket must not drop the live one.
+			sockets[2]?.emit("open");
+			sockets[0]?.emit("close", {});
+			await new Promise((r) => setTimeout(r, 100));
+			assert.equal(sockets.length, 3);
+			assert.ok(sockets[2]?.sent.some((m) => m.includes("runner.hello")));
+		} finally {
+			await supervisor.stop();
+		}
+	}, 20_000);
+
 	it("ignores wire-supplied OTA publicKeyPem and allowDevAdhoc bypass flags", async () => {
 		const { publicKey: pinnedPub } = crypto.generateKeyPairSync("ed25519");
 		const { publicKey: attackerPub, privateKey: attackerPriv } =

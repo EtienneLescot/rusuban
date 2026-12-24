@@ -219,15 +219,15 @@ export class RusubanSupervisor {
 			void this.handleIncomingMessage(text);
 		});
 
-		ws.addEventListener("close", () => {
+		// Node 22 fires only "error", never "close", when the handshake is refused.
+		const onLost = () => {
+			if (this.ws !== ws) return;
+			this.ws = null;
 			this.stopHeartbeat();
-			if (this.ws === ws) this.ws = null;
 			if (!this.stopped) this.scheduleReconnect();
-		});
-
-		ws.addEventListener("error", () => {
-			// close listener handles backoff reconnect
-		});
+		};
+		ws.addEventListener("close", onLost);
+		ws.addEventListener("error", onLost);
 	}
 
 	private startHeartbeat(): void {
@@ -269,7 +269,6 @@ export class RusubanSupervisor {
 			this.reconnectTimer = null;
 			void this.connectOnce();
 		}, delay);
-		this.reconnectTimer.unref?.();
 	}
 
 	sendJson(payload: unknown): void {
