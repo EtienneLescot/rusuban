@@ -80,6 +80,12 @@ const CHECK_KIND_LABEL: Record<"control" | "action" | "assertion", string> = {
 	assertion: "Assertion",
 };
 
+const PLATFORM_SHORT_LABELS: Record<RunnerOs, string> = {
+	macos: "macOS",
+	linux: "Linux",
+	windows: "Windows",
+};
+
 function suggestNextRcTag(currentTag?: string): string {
 	if (!currentTag) return "v0.1.0-rc.1";
 	const rcMatch = /^(.*[.\-_]rc[.\-_]?)(\d+)$/i.exec(currentTag);
@@ -968,75 +974,85 @@ export function RcPromotionView({
 																</div>
 
 																{/* 3 OS Cells */}
-																{PLATFORM_ORDER.map((os) => {
-																	const cell = row.cells?.[os];
-																	if (!cell) {
-																		return (
-																			<div key={os} className="rc-os-cell">
-																				<span className="rc-cell-empty mono">— À lancer</span>
-																			</div>
-																		);
-																	}
-																	const meta = STATUS_META[cell.status];
-																	const isDimmed =
-																		statusFilter !== "ALL" && cell.status !== statusFilter;
-																	const showSha = cellHasExecutedSha(cell);
-																	const shaBad = isCellShaMismatch(cell);
-																	const showInlineSummary =
-																		cell.status === "FAIL" ||
-																		cell.status === "STALE" ||
-																		cell.status === "WAIVED";
+																<div className="rc-os-cells">
+																	{PLATFORM_ORDER.map((os) => {
+																		const cell = row.cells?.[os];
+																		if (!cell) {
+																			return (
+																				<div key={os} className="rc-os-cell">
+																					<div className="rc-cell-empty mono">
+																						<span className="rc-cell-os-label">
+																							{PLATFORM_SHORT_LABELS[os]}
+																						</span>
+																						<span>— À lancer</span>
+																					</div>
+																				</div>
+																			);
+																		}
+																		const meta = STATUS_META[cell.status];
+																		const isDimmed =
+																			statusFilter !== "ALL" && cell.status !== statusFilter;
+																		const showSha = cellHasExecutedSha(cell);
+																		const shaBad = isCellShaMismatch(cell);
+																		const showInlineSummary =
+																			cell.status === "FAIL" ||
+																			cell.status === "STALE" ||
+																			cell.status === "WAIVED";
 
-																	return (
-																		<div
-																			key={os}
-																			className="rc-os-cell"
-																			style={{ opacity: isDimmed ? 0.3 : 1 }}
-																		>
-																			<button
-																				type="button"
-																				className={`rc-cell-pill ${cell.status}`}
-																				title={`${PLATFORM_LABELS[os]} · ${cell.status} — ${cell.summary}`}
-																				onClick={() => setDrawerTarget({ row, os })}
+																		return (
+																			<div
+																				key={os}
+																				className="rc-os-cell"
+																				style={{ opacity: isDimmed ? 0.3 : 1 }}
 																			>
-																				<div className="rc-cell-pill-top">
-																					<span className="rc-cell-status mono">
-																						<span className="rc-cell-icon" aria-hidden="true">
-																							{meta.icon}
-																						</span>
-																						{meta.shortLabel}
+																				<button
+																					type="button"
+																					className={`rc-cell-pill ${cell.status}`}
+																					title={`${PLATFORM_LABELS[os]} · ${cell.status} — ${cell.summary}`}
+																					onClick={() => setDrawerTarget({ row, os })}
+																				>
+																					<span className="rc-cell-os-label mono">
+																						{PLATFORM_SHORT_LABELS[os]}
 																					</span>
-																					{showSha && (
-																						<span
-																							className={`rc-cell-sha mono ${shaBad ? "bad" : "ok"}`}
-																							title={
-																								shaBad
-																									? "SHA-256 binaire discordant !"
-																									: `SHA-256 vérifié (${cell.binarySha256.slice(0, 10)})`
-																							}
-																						>
-																							{shaBad ? "SHA✕" : "SHA✓"}
+																					<div className="rc-cell-pill-top">
+																						<span className="rc-cell-status mono">
+																							<span className="rc-cell-icon" aria-hidden="true">
+																								{meta.icon}
+																							</span>
+																							{meta.shortLabel}
 																						</span>
-																					)}
-																					{cell.status === "CARRIED_OVER" &&
-																						cell.carriedOverFrom && (
-																							<span className="rc-cell-carry mono">
-																								{cell.carriedOverFrom.replace(/^.*-/, "")}
+																						{showSha && (
+																							<span
+																								className={`rc-cell-sha mono ${shaBad ? "bad" : "ok"}`}
+																								title={
+																									shaBad
+																										? "SHA-256 binaire discordant !"
+																										: `SHA-256 vérifié (${cell.binarySha256.slice(0, 10)})`
+																								}
+																							>
+																								{shaBad ? "SHA✕" : "SHA✓"}
 																							</span>
 																						)}
-																					{cell.status === "PASS" && cell.durationSec > 0 && (
-																						<span className="rc-cell-dur mono">
-																							{cell.durationSec.toFixed(0)}s
-																						</span>
+																						{cell.status === "CARRIED_OVER" &&
+																							cell.carriedOverFrom && (
+																								<span className="rc-cell-carry mono">
+																									{cell.carriedOverFrom.replace(/^.*-/, "")}
+																								</span>
+																							)}
+																						{cell.status === "PASS" && cell.durationSec > 0 && (
+																							<span className="rc-cell-dur mono">
+																								{cell.durationSec.toFixed(0)}s
+																							</span>
+																						)}
+																					</div>
+																					{showInlineSummary && cell.summary && (
+																						<span className="rc-cell-detail">{cell.summary}</span>
 																					)}
-																				</div>
-																				{showInlineSummary && cell.summary && (
-																					<span className="rc-cell-detail">{cell.summary}</span>
-																				)}
-																			</button>
-																		</div>
-																	);
-																})}
+																				</button>
+																			</div>
+																		);
+																	})}
+																</div>
 															</div>
 
 															{/* Expandable Sub-Checks & WatchPaths Details */}
@@ -1050,10 +1066,14 @@ export function RcPromotionView({
 																			<ol className="rc-checks-list">
 																				{checks.map((ch) => (
 																					<li key={`${row.id}-${ch.id}`} className="rc-check-item">
-																						<span className={`rc-check-kind kind-${ch.kind} mono`}>
-																							{CHECK_KIND_LABEL[ch.kind]}
-																						</span>
-																						<span className="rc-check-label">{ch.label}</span>
+																						<div className="rc-check-head">
+																							<span
+																								className={`rc-check-kind kind-${ch.kind} mono`}
+																							>
+																								{CHECK_KIND_LABEL[ch.kind]}
+																							</span>
+																							<span className="rc-check-label">{ch.label}</span>
+																						</div>
 																						{ch.detail && (
 																							<span className="rc-check-detail">{ch.detail}</span>
 																						)}
@@ -1184,10 +1204,12 @@ export function RcPromotionView({
 								<ol className="rc-checks-list">
 									{(drawerTarget.row.checks ?? []).map((ch) => (
 										<li key={ch.id} className="rc-check-item">
-											<span className={`rc-check-kind kind-${ch.kind} mono`}>
-												{CHECK_KIND_LABEL[ch.kind]}
-											</span>
-											<span className="rc-check-label">{ch.label}</span>
+											<div className="rc-check-head">
+												<span className={`rc-check-kind kind-${ch.kind} mono`}>
+													{CHECK_KIND_LABEL[ch.kind]}
+												</span>
+												<span className="rc-check-label">{ch.label}</span>
+											</div>
 											{ch.detail && <span className="rc-check-detail">{ch.detail}</span>}
 										</li>
 									))}

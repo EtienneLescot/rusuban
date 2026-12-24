@@ -28,6 +28,8 @@ interface SidebarProps {
 	githubConnected: boolean;
 	demoMode: boolean;
 	onToggleDemoMode: () => void;
+	mobileOpen?: boolean;
+	onCloseMobile?: () => void;
 }
 
 const VERDICT_BADGE: Record<RcVerdict, { label: string; cls: string }> = {
@@ -57,6 +59,8 @@ export function Sidebar({
 	githubConnected,
 	demoMode,
 	onToggleDemoMode,
+	mobileOpen = false,
+	onCloseMobile,
 }: SidebarProps) {
 	const verdictBadge = VERDICT_BADGE[rcVerdict];
 
@@ -72,7 +76,10 @@ export function Sidebar({
 		});
 
 	return (
-		<aside className="sidebar" aria-label="Navigation principale Rusuban">
+		<aside
+			className={`sidebar ${mobileOpen ? "mobile-open" : ""}`}
+			aria-label="Navigation principale Rusuban"
+		>
 			<div className="brand-block">
 				<span className="seal" lang="ja" aria-hidden="true">
 					番
@@ -81,6 +88,16 @@ export function Sidebar({
 					<strong>Rusuban</strong>
 					<span>Rusuban Cloud</span>
 				</div>
+				{onCloseMobile && (
+					<button
+						type="button"
+						className="sidebar-close-btn"
+						aria-label="Fermer le menu"
+						onClick={onCloseMobile}
+					>
+						×
+					</button>
+				)}
 			</div>
 
 			<section className="hierarchy-block" aria-label="Hiérarchie Projet et Intention">
