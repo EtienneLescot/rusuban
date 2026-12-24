@@ -199,7 +199,7 @@ jobs:
         env:
           CF_CUSTOM_DOMAIN: ${{ vars.CF_CUSTOM_DOMAIN }}
         run: |
-          curl -fsSL "https://${CF_CUSTOM_DOMAIN}/health"
+          curl -fsSL "https://${CF_CUSTOM_DOMAIN}/api/v1/health"
           echo ""
 
       - name: Clean up ephemeral config

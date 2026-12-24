@@ -227,11 +227,19 @@ export function RcPromotionView({
 	}, [scenarios, priorityFilter, statusFilter, searchQuery]);
 
 	const grouped = useMemo(() => {
+		const prioRank: Record<RcPriority, number> = { P0: 0, P1: 1, P2: 2, P3: 3 };
 		const map = new Map<string, RcScenarioRow[]>();
 		for (const row of filteredScenarios) {
 			const list = map.get(row.domain) ?? [];
 			list.push(row);
 			map.set(row.domain, list);
+		}
+		for (const list of map.values()) {
+			list.sort((a, b) => {
+				const pr = (prioRank[a.priority] ?? 9) - (prioRank[b.priority] ?? 9);
+				if (pr !== 0) return pr;
+				return a.id.localeCompare(b.id, undefined, { numeric: true, sensitivity: "base" });
+			});
 		}
 		return Array.from(map.entries());
 	}, [filteredScenarios]);
@@ -756,7 +764,7 @@ export function RcPromotionView({
 								type="search"
 								className="rc-search-input"
 								aria-label="Rechercher dans la matrice"
-								placeholder="Rechercher ID, scénario, sous-check ou watchPath…"
+								placeholder="Rechercher ID, scénario ou chemin…"
 								value={searchQuery}
 								onChange={(e) => setSearchQuery(e.target.value)}
 							/>
