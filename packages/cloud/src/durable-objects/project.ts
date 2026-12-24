@@ -1670,7 +1670,7 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 				holdout: s.holdout,
 			})),
 			expectedSha256ByPlatform: normalizedExpected,
-			currentResults: bundles.map((b) => ({
+			currentResults: [...bundles].reverse().map((b) => ({
 				scenarioId: b.scenarioId,
 				platform: b.platform,
 				status: b.passed ? ("PASS" as const) : ("FAIL" as const),
