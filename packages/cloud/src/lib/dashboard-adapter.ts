@@ -404,8 +404,9 @@ export function normalizeReleasesForDashboard(campaigns: RcCampaignRecord[]): Rc
 					scenarioId: row.id,
 					platform: os,
 					status: "NOT_RUN",
-					binarySha256: expectedSha256[os],
-					sha256Verified: Boolean(expectedSha256[os]),
+					binarySha256: "",
+					sha256Verified: false,
+					sha256Mismatch: false,
 					durationSec: 0,
 					summary: `Non exécuté sur ${os}`,
 				};

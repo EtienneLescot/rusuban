@@ -263,6 +263,13 @@ export interface RcWaiver {
 	expiresAt?: string;
 }
 
+export interface RcScenarioCheck {
+	id: string;
+	label: string;
+	kind: "control" | "action" | "assertion";
+	detail?: string;
+}
+
 export interface RcMatrixCell {
 	scenarioId: string;
 	platform: RunnerOs;
@@ -273,6 +280,7 @@ export interface RcMatrixCell {
 	evidenceBundleId?: string;
 	binarySha256: string;
 	sha256Verified: boolean;
+	sha256Mismatch?: boolean;
 	durationSec: number;
 	summary: string;
 }
@@ -285,6 +293,10 @@ export interface RcScenarioRow {
 	gate: RcGateKind;
 	mode: "static" | "animated-sequence" | "measurement" | "human-only";
 	watchPaths: string[];
+	checks?: RcScenarioCheck[];
+	rubric?: string[];
+	platformExceptions?: Array<{ platform: string; reason: string; ruleId?: string }>;
+	assertions?: Record<string, string | number | boolean>;
 	cells: Record<RunnerOs, RcMatrixCell>;
 }
 

@@ -285,6 +285,13 @@ export interface NormalizedGitHubRelease {
 	expectedSha256: Partial<Record<"macos" | "windows" | "linux", string>>;
 }
 
+export interface ParsedParityCheck {
+	id: string;
+	label: string;
+	kind: "control" | "action" | "assertion";
+	detail?: string;
+}
+
 export interface ParsedParityScenario {
 	id: string;
 	domain: string;
@@ -295,6 +302,10 @@ export interface ParsedParityScenario {
 	watchPaths: string[];
 	platforms: Array<"macos" | "windows" | "linux">;
 	holdout: boolean;
+	checks?: ParsedParityCheck[];
+	rubric?: string[];
+	platformExceptions?: Array<{ platform: string; reason: string; ruleId?: string }>;
+	assertions?: Record<string, string | number | boolean>;
 }
 
 function parseAssetDigestSha256(digest: unknown): string | null {
@@ -780,9 +791,10 @@ export class GitHubHostPlugin implements ScmCiPlugin {
 	async readParityCatalog(repo: string, ref: string): Promise<ParsedParityScenario[]> {
 		const readJsonFile = async (filePath: string): Promise<Record<string, unknown> | null> => {
 			try {
+				const encoded = filePath.split("/").map(encodeURIComponent).join("/");
 				const res = await this.rest<{ content?: string }>(
 					repo,
-					`/repos/${repo}/contents/${filePath}?ref=${encodeURIComponent(ref)}`,
+					`/repos/${repo}/contents/${encoded}?ref=${encodeURIComponent(ref)}`,
 				);
 				if (!res.data.content) return null;
 				return JSON.parse(decodeBase64Utf8(res.data.content)) as Record<string, unknown>;
@@ -791,15 +803,161 @@ export class GitHubHostPlugin implements ScmCiPlugin {
 			}
 		};
 
+		const configDoc = await readJsonFile("parity.config.json");
+		const ssot = (configDoc?.ssot as Record<string, unknown> | undefined) ?? {};
+		const statesPath =
+			typeof ssot.states === "string" && ssot.states.trim()
+				? ssot.states.trim()
+				: "parity/states.json";
+		const sequencesPath =
+			typeof ssot.sequences === "string" && ssot.sequences.trim()
+				? ssot.sequences.trim()
+				: "parity/sequences.json";
+
 		const [statesDoc, sequencesDoc] = await Promise.all([
-			readJsonFile("parity/states.json"),
-			readJsonFile("parity/sequences.json"),
+			readJsonFile(statesPath),
+			readJsonFile(sequencesPath),
 		]);
+
+		const parsePlatformExceptions = (
+			raw: unknown,
+		): Array<{ platform: string; reason: string; ruleId?: string }> => {
+			if (!Array.isArray(raw)) return [];
+			const list: Array<{ platform: string; reason: string; ruleId?: string }> = [];
+			for (const entry of raw) {
+				if (!entry || typeof entry !== "object") continue;
+				const obj = entry as Record<string, unknown>;
+				const platform = String(obj.platform ?? "").trim();
+				const reason = String(obj.reason ?? "").trim();
+				if (!platform || !reason) continue;
+				const ruleId =
+					typeof obj.ruleId === "string" && obj.ruleId.trim() ? obj.ruleId.trim() : undefined;
+				list.push({ platform, reason, ...(ruleId ? { ruleId } : {}) });
+			}
+			return list;
+		};
+
+		const parseRubric = (raw: unknown): string[] => {
+			if (!Array.isArray(raw)) return [];
+			return raw.map((r) => String(r).trim()).filter(Boolean);
+		};
+
+		const parseStateChecks = (rawControls: unknown): ParsedParityCheck[] => {
+			if (!Array.isArray(rawControls)) return [];
+			const checks: ParsedParityCheck[] = [];
+			for (const ctrl of rawControls) {
+				if (!ctrl || typeof ctrl !== "object") continue;
+				const c = ctrl as Record<string, unknown>;
+				const cid = String(c.id ?? "").trim();
+				if (!cid) continue;
+				const labels = (c.labels as Record<string, unknown> | undefined) ?? {};
+				const label =
+					(typeof labels.fr === "string" && labels.fr.trim()) ||
+					(typeof labels.en === "string" && labels.en.trim()) ||
+					Object.values(labels).find(
+						(v): v is string => typeof v === "string" && Boolean(v.trim()),
+					) ||
+					cid;
+				const detailParts: string[] = [];
+				if (typeof c.cardinality === "number") detailParts.push(`×${c.cardinality}`);
+				if (Array.isArray(c.range) && c.range.length === 2) {
+					detailParts.push(
+						`[${c.range[0]}..${c.range[1]}${typeof c.unit === "string" ? ` ${c.unit}` : ""}]`,
+					);
+				}
+				checks.push({
+					id: cid,
+					label: label.trim(),
+					kind: "control",
+					...(detailParts.length > 0 ? { detail: detailParts.join(" · ") } : {}),
+				});
+			}
+			return checks;
+		};
+
+		const parseSequenceChecks = (
+			rawActions: unknown,
+			rawAssertions: unknown,
+		): ParsedParityCheck[] => {
+			const checks: ParsedParityCheck[] = [];
+			if (Array.isArray(rawActions)) {
+				rawActions.forEach((act, idx) => {
+					if (!act || typeof act !== "object") return;
+					const a = act as Record<string, unknown>;
+					const aid =
+						(typeof a.id === "string" && a.id.trim()) ||
+						(typeof a.name === "string" && a.name.trim()) ||
+						`step-${idx + 1}`;
+					const typeStr = typeof a.type === "string" ? a.type.trim() : "";
+					const targetStr = typeof a.target === "string" ? a.target.trim() : "";
+					const descStr =
+						(typeof a.description === "string" && a.description.trim()) ||
+						(typeof a.label === "string" && a.label.trim()) ||
+						[typeStr, targetStr].filter(Boolean).join(" → ") ||
+						aid;
+					const expectStr =
+						typeof a.expect === "string" && a.expect.trim() ? a.expect.trim() : undefined;
+					checks.push({
+						id: aid,
+						label: descStr,
+						kind: "action",
+						...(expectStr ? { detail: expectStr } : {}),
+					});
+				});
+			}
+			if (rawAssertions && typeof rawAssertions === "object") {
+				const asrt = rawAssertions as Record<string, unknown>;
+				if (typeof asrt.minDurationSec === "number" || typeof asrt.maxDurationSec === "number") {
+					checks.push({
+						id: "assert.duration",
+						label: `Durée ${asrt.minDurationSec ?? 0}s–${asrt.maxDurationSec ?? "∞"}s`,
+						kind: "assertion",
+					});
+				}
+				if (typeof asrt.maxFrozenFrameRun === "number") {
+					checks.push({
+						id: "assert.frozen",
+						label: `Frozen frames ≤ ${asrt.maxFrozenFrameRun}`,
+						kind: "assertion",
+					});
+				}
+				if (asrt.requireMonotonicTimecode === true) {
+					checks.push({
+						id: "assert.monotonic",
+						label: "Timecode strictement monotone",
+						kind: "assertion",
+					});
+				}
+				if (asrt.requireAudioTrack === true) {
+					checks.push({
+						id: "assert.audio",
+						label: "Piste audio présente (ffprobe)",
+						kind: "assertion",
+					});
+				}
+				if (typeof asrt.maxPreviewExportDelta === "number") {
+					checks.push({
+						id: "assert.delta",
+						label: `Écart preview/export ≤ ${asrt.maxPreviewExportDelta}`,
+						kind: "assertion",
+					});
+				}
+			}
+			return checks;
+		};
 
 		const out: ParsedParityScenario[] = [];
 		const seen = new Set<string>();
 
 		const rawStates = Array.isArray(statesDoc?.states) ? statesDoc.states : [];
+		const surfaceCounts = new Map<string, number>();
+		for (const item of rawStates) {
+			if (!item || typeof item !== "object") continue;
+			const s = item as Record<string, unknown>;
+			const surf = String(s.title ?? s.surface ?? "").trim();
+			if (surf) surfaceCounts.set(surf, (surfaceCounts.get(surf) ?? 0) + 1);
+		}
+
 		for (const item of rawStates) {
 			if (!item || typeof item !== "object") continue;
 			const s = item as Record<string, unknown>;
@@ -808,10 +966,18 @@ export class GitHubHostPlugin implements ScmCiPlugin {
 			seen.add(id);
 			const priority = normalizePriority(s.priority);
 			const pre = (s.preconditions as Record<string, unknown> | undefined) ?? {};
+			const checks = parseStateChecks(s.requiredControls);
+			const rubric = parseRubric(s.rubric);
+			const platformExceptions = parsePlatformExceptions(s.platformExceptions);
+			const baseTitle = String(s.title ?? s.surface ?? id).trim() || id;
+			const title =
+				(surfaceCounts.get(baseTitle) ?? 0) > 1
+					? `${baseTitle} — ${checks[0]?.label ?? id}`
+					: baseTitle;
 			out.push({
 				id,
 				domain: String(s.group ?? s.domain ?? "general").trim() || "general",
-				title: String(s.title ?? s.surface ?? id).trim() || id,
+				title,
 				priority,
 				gate: normalizeGate(s.gate, priority),
 				mode: "static",
@@ -820,6 +986,9 @@ export class GitHubHostPlugin implements ScmCiPlugin {
 					: [],
 				platforms: normalizePlatforms(s.platforms ?? pre.platforms),
 				holdout: false,
+				...(checks.length > 0 ? { checks } : {}),
+				...(rubric.length > 0 ? { rubric } : {}),
+				...(platformExceptions.length > 0 ? { platformExceptions } : {}),
 			});
 		}
 
@@ -832,6 +1001,23 @@ export class GitHubHostPlugin implements ScmCiPlugin {
 			seen.add(id);
 			const priority = normalizePriority(s.priority);
 			const pre = (s.preconditions as Record<string, unknown> | undefined) ?? {};
+			const rawAssertions =
+				s.assertions && typeof s.assertions === "object"
+					? (s.assertions as Record<string, unknown>)
+					: undefined;
+			const assertions: Record<string, string | number | boolean> | undefined = rawAssertions
+				? Object.fromEntries(
+						Object.entries(rawAssertions).filter(
+							(kv): kv is [string, string | number | boolean] =>
+								typeof kv[1] === "string" ||
+								typeof kv[1] === "number" ||
+								typeof kv[1] === "boolean",
+						),
+					)
+				: undefined;
+			const checks = parseSequenceChecks(s.actions, rawAssertions);
+			const rubric = parseRubric(s.rubric);
+			const platformExceptions = parsePlatformExceptions(s.platformExceptions);
 			out.push({
 				id,
 				domain: String(s.group ?? s.domain ?? "sequence").trim() || "sequence",
@@ -844,6 +1030,10 @@ export class GitHubHostPlugin implements ScmCiPlugin {
 					: [],
 				platforms: normalizePlatforms(s.platforms ?? pre.platforms),
 				holdout: false,
+				...(checks.length > 0 ? { checks } : {}),
+				...(rubric.length > 0 ? { rubric } : {}),
+				...(platformExceptions.length > 0 ? { platformExceptions } : {}),
+				...(assertions ? { assertions } : {}),
 			});
 		}
 

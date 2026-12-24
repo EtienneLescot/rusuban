@@ -51,6 +51,7 @@ export async function registerProject(
 		repo: string;
 		defaultBranch?: string;
 		workflowMode?: WorkflowMode;
+		parityRef?: string;
 	},
 ): Promise<ProjectSummaryDto> {
 	const id = normalizeProjectSlug(input.id);
@@ -64,7 +65,14 @@ export async function registerProject(
 		input.workflowMode === "continuous" ? "continuous" : "release-train";
 	const now = new Date().toISOString();
 
-	await env.PROJECT_DO.getByName(id).initProject({ id, name, repo, defaultBranch, workflowMode });
+	await env.PROJECT_DO.getByName(id).initProject({
+		id,
+		name,
+		repo,
+		defaultBranch,
+		workflowMode,
+		...(input.parityRef !== undefined ? { parityRef: input.parityRef } : {}),
+	});
 
 	try {
 		await env.DB.prepare(
