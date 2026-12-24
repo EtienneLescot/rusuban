@@ -395,7 +395,21 @@ export function evaluateRcGate(rawInput: EvaluateRcGateInput): RcGateVerdict {
 
 	const currentMap = new Map<string, RcObservedResult>();
 	for (const result of input.currentResults) {
-		currentMap.set(cellKey(result.scenarioId, result.platform), result);
+		const key = cellKey(result.scenarioId, result.platform);
+		const existing = currentMap.get(key);
+		if (!existing) {
+			currentMap.set(key, result);
+			continue;
+		}
+		const existingTs = existing.executedAt ? Date.parse(existing.executedAt) : Number.NaN;
+		const incomingTs = result.executedAt ? Date.parse(result.executedAt) : Number.NaN;
+		if (!Number.isNaN(existingTs) && !Number.isNaN(incomingTs)) {
+			if (incomingTs >= existingTs) {
+				currentMap.set(key, result);
+			}
+		} else if (!Number.isNaN(incomingTs) || Number.isNaN(existingTs)) {
+			currentMap.set(key, result);
+		}
 	}
 
 	const prevMap = new Map<string, RcPreviousCell>();

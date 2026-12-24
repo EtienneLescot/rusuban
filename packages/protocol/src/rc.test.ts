@@ -447,4 +447,60 @@ describe("RC Gate Evaluation & Smart Carry-Over", () => {
 		expect(findCell(hopExpired, "profile-settings", "ios")?.status).toBe("STALE");
 		expect(findCell(hopExpired, "profile-settings", "ios")?.invalidationKind).toBe("hop-limit");
 	});
+
+	it("keeps the newest executedAt result even when currentResults are sorted newest-first (DESC)", () => {
+		const verdict = evaluateRcGate({
+			projectId: "sample-app",
+			releaseTag: "v3.0.0-rc.1",
+			catalog: [CATALOG[0]],
+			expectedSha256ByPlatform: { macos: SHA_MAC, windows: SHA_WIN },
+			currentResults: [
+				{
+					scenarioId: "smoke-launch",
+					platform: "macos",
+					status: "PASS",
+					binarySha256: SHA_MAC,
+					bundleId: "bundle-new-pass",
+					executedAt: "2026-12-24T19:17:10.000Z",
+				},
+				{
+					scenarioId: "smoke-launch",
+					platform: "macos",
+					status: "FAIL",
+					binarySha256: SHA_MAC,
+					bundleId: "bundle-old-fail",
+					executedAt: "2026-12-24T19:15:58.000Z",
+				},
+				{
+					scenarioId: "smoke-launch",
+					platform: "windows",
+					status: "FAIL",
+					binarySha256: SHA_WIN,
+					bundleId: "bundle-win-old-fail",
+					executedAt: "2026-12-24T19:15:58.000Z",
+				},
+				{
+					scenarioId: "smoke-launch",
+					platform: "windows",
+					status: "PASS",
+					binarySha256: SHA_WIN,
+					bundleId: "bundle-win-new-pass",
+					executedAt: "2026-12-24T19:17:10.000Z",
+				},
+			],
+			evaluatedAt: NOW,
+		});
+
+		expect(verdict.verdict).toBe("PROMOTE_READY");
+		const macCell = verdict.matrix.find(
+			(c) => c.scenarioId === "smoke-launch" && c.platform === "macos",
+		);
+		const winCell = verdict.matrix.find(
+			(c) => c.scenarioId === "smoke-launch" && c.platform === "windows",
+		);
+		expect(macCell?.status).toBe("PASS");
+		expect(macCell?.bundleId).toBe("bundle-new-pass");
+		expect(winCell?.status).toBe("PASS");
+		expect(winCell?.bundleId).toBe("bundle-win-new-pass");
+	});
 });
