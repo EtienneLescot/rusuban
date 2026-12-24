@@ -1,5 +1,11 @@
 import { type CallToolResult, McpServer, ResourceTemplate } from "@modelcontextprotocol/server";
-import { ItemJudgmentSchema } from "@rusuban/protocol";
+import {
+	ACP_HARNESSES,
+	acpHarnessCapability,
+	ItemJudgmentSchema,
+	normalizeAcpHarness,
+	resolveEffectiveAcpSelection,
+} from "@rusuban/protocol";
 import { createMcpHandler } from "agents/mcp/server";
 import { z } from "zod";
 import { resolveUploadSigningSecret, signUploadToken } from "../lib/crypto.js";
@@ -32,6 +38,40 @@ function errorContent(message: string): CallToolResult {
 		content: [{ type: "text", text: JSON.stringify({ error: message }) }],
 		isError: true,
 	};
+}
+
+async function recordAuditLog(
+	env: CloudEnv,
+	entry: {
+		projectId?: string;
+		actor: string;
+		actorRole: string;
+		action: string;
+		targetType: string;
+		targetId: string;
+		payload?: Record<string, unknown>;
+	},
+): Promise<void> {
+	try {
+		await env.DB.prepare(
+			`INSERT INTO audit_log (id, project_id, actor, actor_role, action, target_type, target_id, payload_json, created_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		)
+			.bind(
+				`aud_${crypto.randomUUID().slice(0, 12)}`,
+				entry.projectId ?? null,
+				entry.actor,
+				entry.actorRole,
+				entry.action,
+				entry.targetType,
+				entry.targetId,
+				JSON.stringify(entry.payload ?? {}),
+				new Date().toISOString(),
+			)
+			.run();
+	} catch {
+		// Audit logging is best-effort when D1 migrations are not initialized in isolated unit tests
+	}
 }
 
 function parseProjectResourceId(projectIdParam: string | string[] | undefined): string {
@@ -123,6 +163,58 @@ export function createRusubanMcpServer(env: CloudEnv, principal: AuthPrincipal):
 							uri: uri.href,
 							mimeType: "application/json",
 							text: JSON.stringify({ project: meta ?? { id: projectId }, features, cards }),
+						},
+					],
+				};
+			},
+		);
+	}
+
+	if (isMcpResourceAllowed(role, "rusuban://projects/{id}/acp")) {
+		server.registerResource(
+			"project-acp",
+			new ResourceTemplate("rusuban://projects/{id}/acp", { list: undefined }),
+			{
+				title: "Project ACP Provider Configuration",
+				description:
+					"Project ACP harness defaults (codex, claude, antigravity/agy, opencode), per-intention overrides, and live runner availability.",
+				mimeType: "application/json",
+			},
+			async (uri, vars) => {
+				assertMcpResourceAccess(role, uri.href);
+				const projectId = parseProjectResourceId(vars.id);
+				assertProjectScope(principal, projectId);
+				const [config, runners] = await Promise.all([
+					env.PROJECT_DO.getByName(projectId).getAcpConfig(),
+					env.FLEET_COORDINATOR.getByName("global").listRunners(),
+				]);
+				const fleetAvailability = Object.fromEntries(
+					ACP_HARNESSES.map((h) => {
+						const cap = acpHarnessCapability(h);
+						const matching = runners.filter((r) => r.capabilities.includes(cap));
+						return [
+							h,
+							{
+								capability: cap,
+								onlineRunners: matching
+									.filter((r) => r.status !== "offline")
+									.map((r) => ({ id: r.id, name: r.name, os: r.os, status: r.status })),
+								allRunners: matching.map((r) => ({
+									id: r.id,
+									name: r.name,
+									os: r.os,
+									status: r.status,
+								})),
+							},
+						];
+					}),
+				);
+				return {
+					contents: [
+						{
+							uri: uri.href,
+							mimeType: "application/json",
+							text: JSON.stringify({ projectId, config, fleetAvailability }),
 						},
 					],
 				};
@@ -692,15 +784,205 @@ export function createRusubanMcpServer(env: CloudEnv, principal: AuthPrincipal):
 		},
 	);
 
+	const acpHarnessInputSchema = z.enum(["codex", "claude", "antigravity", "agy", "opencode"]);
+
+	const buildFleetAcpAvailability = (
+		runners: Array<{
+			id: string;
+			name: string;
+			os: string;
+			status: string;
+			capabilities: string[];
+		}>,
+	) =>
+		Object.fromEntries(
+			ACP_HARNESSES.map((h) => {
+				const cap = acpHarnessCapability(h);
+				const matching = runners.filter((r) => r.capabilities.includes(cap));
+				return [
+					h,
+					{
+						capability: cap,
+						onlineCount: matching.filter((r) => r.status !== "offline").length,
+						onlineRunners: matching
+							.filter((r) => r.status !== "offline")
+							.map((r) => ({ id: r.id, name: r.name, os: r.os, status: r.status })),
+						allRunners: matching.map((r) => ({
+							id: r.id,
+							name: r.name,
+							os: r.os,
+							status: r.status,
+						})),
+					},
+				];
+			}),
+		);
+
+	registerScopedTool(
+		"acp_config_get",
+		"Get project ACP provider configuration (codex / claude / antigravity (agy) / opencode), per-intention overrides, live runner availability, and effective harness resolution.",
+		z.object({
+			projectId: z.string().min(1),
+			featureRef: z.string().min(1).optional(),
+			role: z.enum(["discovery", "dev", "qa-critic", "release"]).default("dev"),
+			runnerId: z.string().min(1).optional(),
+		}),
+		async ({ projectId, featureRef, role: targetRole, runnerId }) => {
+			assertProjectScope(principal, projectId);
+			const [config, runners] = await Promise.all([
+				env.PROJECT_DO.getByName(projectId).getAcpConfig(),
+				env.FLEET_COORDINATOR.getByName("global").listRunners(),
+			]);
+			const runner = runnerId ? runners.find((r) => r.id === runnerId) : undefined;
+			const resolved = resolveEffectiveAcpSelection({
+				config,
+				featureRef,
+				role: targetRole,
+				runnerCapabilities: runner?.capabilities,
+			});
+			return jsonContent({
+				projectId,
+				config,
+				resolved,
+				fleetAvailability: buildFleetAcpAvailability(runners),
+			});
+		},
+	);
+
+	registerScopedTool(
+		"acp_config_set",
+		"Configure ACP provider defaults for a project (owner) or switch harness/model on the fly for a specific intention (featureRef). Supports codex, claude, antigravity (alias: agy), and opencode.",
+		z.object({
+			projectId: z.string().min(1),
+			featureRef: z
+				.string()
+				.min(1)
+				.optional()
+				.describe("If set, applies an on-the-fly override for this specific intention/PR/issue."),
+			harness: acpHarnessInputSchema
+				.nullable()
+				.optional()
+				.describe("Harness override for featureRef (pass null to inherit project default)."),
+			model: z
+				.string()
+				.nullable()
+				.optional()
+				.describe("Optional model override for featureRef (pass null to inherit)."),
+			clear: z
+				.boolean()
+				.optional()
+				.describe("When featureRef is set, clears its override so it inherits project defaults."),
+			defaultHarness: acpHarnessInputSchema
+				.optional()
+				.describe("Project-wide default ACP harness (owner only)."),
+			defaultModel: z
+				.string()
+				.nullable()
+				.optional()
+				.describe("Project-wide default model (owner only; pass null to clear)."),
+			roleHarnesses: z
+				.object({
+					discovery: acpHarnessInputSchema.nullable().optional(),
+					dev: acpHarnessInputSchema.nullable().optional(),
+					"qa-critic": acpHarnessInputSchema.nullable().optional(),
+					release: acpHarnessInputSchema.nullable().optional(),
+				})
+				.optional()
+				.describe("Optional per-role default harness overrides (owner only)."),
+			roleModels: z
+				.object({
+					discovery: z.string().nullable().optional(),
+					dev: z.string().nullable().optional(),
+					"qa-critic": z.string().nullable().optional(),
+					release: z.string().nullable().optional(),
+				})
+				.optional()
+				.describe("Optional per-role model overrides (owner only)."),
+			fallbackOrder: z
+				.array(acpHarnessInputSchema)
+				.min(1)
+				.optional()
+				.describe("Fallback priority order when an implicit harness is unavailable on a runner."),
+		}),
+		async ({
+			projectId,
+			featureRef,
+			harness,
+			model,
+			clear,
+			defaultHarness,
+			defaultModel,
+			roleHarnesses,
+			roleModels,
+			fallbackOrder,
+		}) => {
+			assertProjectScope(principal, projectId);
+			const wantsProjectDefaults =
+				defaultHarness !== undefined ||
+				defaultModel !== undefined ||
+				roleHarnesses !== undefined ||
+				roleModels !== undefined ||
+				fallbackOrder !== undefined;
+			if (wantsProjectDefaults && principal.role !== "owner") {
+				throw new McpAccessDeniedError(
+					`Role "${principal.role}" cannot modify project-wide ACP defaults (owner required). Pass featureRef to set a per-intention override.`,
+				);
+			}
+			const stub = env.PROJECT_DO.getByName(projectId);
+			let config = await stub.getAcpConfig();
+			if (wantsProjectDefaults) {
+				config = await stub.setAcpConfig({
+					defaultHarness,
+					defaultModel,
+					roleHarnesses,
+					roleModels,
+					fallbackOrder,
+				});
+			}
+			if (featureRef) {
+				config = await stub.setFeatureAcpOverride(featureRef, {
+					harness,
+					model,
+					clear,
+					updatedBy: principal.actor,
+				});
+			}
+			await recordAuditLog(env, {
+				projectId,
+				actor: principal.actor,
+				actorRole: principal.role,
+				action: featureRef ? "acp.feature_override" : "acp.config_update",
+				targetType: featureRef ? "feature" : "project",
+				targetId: featureRef ?? projectId,
+				payload: {
+					defaultHarness: config.defaultHarness,
+					featureRef,
+					harness: harness ?? null,
+					model: model ?? null,
+					clear: Boolean(clear),
+				},
+			});
+			const runners = await env.FLEET_COORDINATOR.getByName("global").listRunners();
+			const resolved = resolveEffectiveAcpSelection({ config, featureRef, role: "dev" });
+			return jsonContent({
+				ok: true,
+				projectId,
+				config,
+				resolved,
+				fleetAvailability: buildFleetAcpAvailability(runners),
+			});
+		},
+	);
+
 	registerScopedTool(
 		"acp_run_start",
-		"Start an ACP (codex / claude / opencode) run on a connected runner and stream events via RunDO.",
+		"Start an ACP (codex / claude / antigravity (agy) / opencode) run on a connected runner and stream events via RunDO. Omit harness/model to inherit the intention or project ACP configuration.",
 		z.object({
 			projectId: z.string().min(1),
 			runnerId: z.string().min(1),
 			leaseId: z.string().min(1),
 			featureRef: z.string().min(1),
-			harness: z.enum(["codex", "claude", "opencode"]).default("claude"),
+			harness: acpHarnessInputSchema.optional(),
 			role: z.enum(["discovery", "dev", "qa-critic", "release"]).default("dev"),
 			repoUrl: z.string().min(1),
 			branch: z.string().min(1),
@@ -713,13 +995,13 @@ export function createRusubanMcpServer(env: CloudEnv, principal: AuthPrincipal):
 			runnerId,
 			leaseId,
 			featureRef,
-			harness,
+			harness: explicitHarness,
 			role: acpRole,
 			repoUrl,
 			branch,
 			prompt,
 			worktreeRef,
-			model,
+			model: explicitModel,
 		}) => {
 			assertProjectScope(principal, projectId);
 			if (principal.role !== "owner" && acpRole !== principal.role) {
@@ -730,6 +1012,37 @@ export function createRusubanMcpServer(env: CloudEnv, principal: AuthPrincipal):
 			if (!env.MCP_AUTH_SECRET) {
 				throw new Error("MCP_AUTH_SECRET is required to mint scoped ACP session tokens");
 			}
+			const [acpConfig, allRunners] = await Promise.all([
+				env.PROJECT_DO.getByName(projectId).getAcpConfig(),
+				env.FLEET_COORDINATOR.getByName("global").listRunners(),
+			]);
+			const targetRunner = allRunners.find((r) => r.id === runnerId);
+			const selection = resolveEffectiveAcpSelection({
+				config: acpConfig,
+				featureRef,
+				role: acpRole,
+				explicitHarness,
+				explicitModel,
+				runnerCapabilities:
+					targetRunner && targetRunner.capabilities.length > 0
+						? targetRunner.capabilities
+						: undefined,
+			});
+			if (selection.runnerSupportsHarness === false && targetRunner) {
+				const capableRunners = allRunners
+					.filter(
+						(r) => r.status !== "offline" && r.capabilities.includes(selection.requiredCapability),
+					)
+					.map((r) => `${r.name} (${r.id})`);
+				const runnerAcpCaps = targetRunner.capabilities.filter((c) => c.startsWith("acp-"));
+				throw new Error(
+					`Runner "${targetRunner.name}" (${runnerId}) does not advertise "${selection.requiredCapability}" (available on runner: ${runnerAcpCaps.join(", ") || "none"}). Online runners supporting "${selection.harness}": ${capableRunners.join(", ") || "none"}.`,
+				);
+			}
+			const normalizedExplicit = explicitHarness ? normalizeAcpHarness(explicitHarness) : null;
+			const harness = normalizedExplicit ?? selection.harness;
+			const resolvedModel = selection.model;
+
 			const runId = `run_acp_${crypto.randomUUID().slice(0, 8)}`;
 			const mcpToken = await signMcpToken(env.MCP_AUTH_SECRET, {
 				sub: `acp:${runId}`,
@@ -744,7 +1057,7 @@ export function createRusubanMcpServer(env: CloudEnv, principal: AuthPrincipal):
 				featureRef,
 				runnerId,
 				engine: "acp",
-				title: `ACP (${harness}): ${featureRef}`,
+				title: `ACP (${harness}${resolvedModel ? ` · ${resolvedModel}` : ""}): ${featureRef}`,
 				status: "running",
 			});
 			const rpc = await env.FLEET_COORDINATOR.getByName("global").dispatchRpc({
@@ -762,10 +1075,18 @@ export function createRusubanMcpServer(env: CloudEnv, principal: AuthPrincipal):
 					branch,
 					prompt,
 					...(worktreeRef ? { worktreeRef } : {}),
-					...(model ? { model } : {}),
+					...(resolvedModel ? { model: resolvedModel } : {}),
 				}),
 			});
-			return jsonContent({ runId, wsPath: `/ws/runs/${runId}`, rpc });
+			return jsonContent({
+				runId,
+				wsPath: `/ws/runs/${runId}`,
+				harness,
+				...(resolvedModel ? { model: resolvedModel } : {}),
+				harnessSource: selection.harnessSource,
+				fallbackUsed: selection.fallbackUsed,
+				rpc,
+			});
 		},
 	);
 

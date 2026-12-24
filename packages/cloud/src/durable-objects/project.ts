@@ -1,10 +1,12 @@
 import { DurableObject } from "cloudflare:workers";
 import type {
+	AcpHarness,
 	ItemJudgment,
 	NormalizedPr,
 	NormalizedRepoSnapshot,
 	RepoRulesBundle,
 } from "@rusuban/protocol";
+import { ACP_HARNESSES, ACP_ROLE_KEYS, normalizeAcpHarness } from "@rusuban/protocol";
 import {
 	evaluatePrGates,
 	externalItemKey,
@@ -126,6 +128,22 @@ export interface ProjectRcPolicy {
 	globalInvalidatePaths: string[];
 	targets: string[];
 	targetRoots: Record<string, string[]>;
+}
+
+export interface FeatureAcpOverrideRecord {
+	harness?: AcpHarness;
+	model?: string;
+	updatedBy?: string;
+	updatedAt?: string;
+}
+
+export interface ProjectAcpConfigRecord {
+	defaultHarness: AcpHarness;
+	defaultModel?: string;
+	roleHarnesses: Record<string, AcpHarness>;
+	roleModels: Record<string, string>;
+	fallbackOrder: AcpHarness[];
+	featureOverrides: Record<string, FeatureAcpOverrideRecord>;
 }
 
 export interface RcScenarioCheck {
@@ -350,6 +368,13 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 					judged_at TEXT NOT NULL,
 					judged_by TEXT NOT NULL
 				);
+				CREATE TABLE IF NOT EXISTS feature_acp_overrides (
+					feature_ref TEXT PRIMARY KEY,
+					harness TEXT,
+					model TEXT,
+					updated_by TEXT NOT NULL DEFAULT '',
+					updated_at TEXT NOT NULL
+				);
 			`);
 			try {
 				this.ctx.storage.sql.exec(
@@ -368,6 +393,13 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 			try {
 				this.ctx.storage.sql.exec(
 					"ALTER TABLE project_meta ADD COLUMN rc_policy_json TEXT NOT NULL DEFAULT '{}'",
+				);
+			} catch {
+				// Column already exists on upgraded DO instances
+			}
+			try {
+				this.ctx.storage.sql.exec(
+					"ALTER TABLE project_meta ADD COLUMN acp_config_json TEXT NOT NULL DEFAULT '{}'",
 				);
 			} catch {
 				// Column already exists on upgraded DO instances
@@ -521,6 +553,251 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 			this.evaluateRcCampaign(c.tag);
 		}
 		return next;
+	}
+
+	getAcpConfig(): ProjectAcpConfigRecord {
+		const row = this.ctx.storage.sql
+			.exec<{ acp_config_json?: string }>("SELECT acp_config_json FROM project_meta LIMIT 1")
+			.toArray()[0];
+		let parsed: {
+			defaultHarness?: string;
+			defaultModel?: string;
+			roleHarnesses?: Record<string, string>;
+			roleModels?: Record<string, string>;
+			fallbackOrder?: string[];
+		} = {};
+		try {
+			parsed = JSON.parse(row?.acp_config_json || "{}") as typeof parsed;
+		} catch {
+			parsed = {};
+		}
+
+		const defaultHarness = normalizeAcpHarness(parsed.defaultHarness) ?? "claude";
+		const defaultModel = parsed.defaultModel?.trim() || undefined;
+		const validRoles = new Set<string>(ACP_ROLE_KEYS);
+
+		const roleHarnesses: Record<string, AcpHarness> = {};
+		if (parsed.roleHarnesses && typeof parsed.roleHarnesses === "object") {
+			for (const [roleKey, rawHarness] of Object.entries(parsed.roleHarnesses)) {
+				if (!validRoles.has(roleKey)) continue;
+				const norm = normalizeAcpHarness(rawHarness);
+				if (norm) roleHarnesses[roleKey] = norm;
+			}
+		}
+
+		const roleModels: Record<string, string> = {};
+		if (parsed.roleModels && typeof parsed.roleModels === "object") {
+			for (const [roleKey, rawModel] of Object.entries(parsed.roleModels)) {
+				if (!validRoles.has(roleKey)) continue;
+				const clean = String(rawModel ?? "").trim();
+				if (clean) roleModels[roleKey] = clean;
+			}
+		}
+
+		const fallbackOrder: AcpHarness[] = [];
+		const rawOrder = Array.isArray(parsed.fallbackOrder)
+			? parsed.fallbackOrder
+			: ["claude", "codex", "antigravity", "opencode"];
+		for (const entry of rawOrder) {
+			const norm = normalizeAcpHarness(entry);
+			if (norm && !fallbackOrder.includes(norm)) {
+				fallbackOrder.push(norm);
+			}
+		}
+		for (const h of ACP_HARNESSES) {
+			if (!fallbackOrder.includes(h)) fallbackOrder.push(h);
+		}
+
+		const overrideRows = this.ctx.storage.sql
+			.exec<{
+				feature_ref: string;
+				harness: string | null;
+				model: string | null;
+				updated_by: string;
+				updated_at: string;
+			}>(
+				"SELECT feature_ref, harness, model, updated_by, updated_at FROM feature_acp_overrides ORDER BY updated_at DESC",
+			)
+			.toArray();
+		const featureOverrides: Record<string, FeatureAcpOverrideRecord> = {};
+		for (const ov of overrideRows) {
+			const harness = normalizeAcpHarness(ov.harness ?? undefined) ?? undefined;
+			const model = ov.model?.trim() || undefined;
+			if (!harness && !model) continue;
+			featureOverrides[ov.feature_ref] = {
+				...(harness ? { harness } : {}),
+				...(model ? { model } : {}),
+				...(ov.updated_by ? { updatedBy: ov.updated_by } : {}),
+				...(ov.updated_at ? { updatedAt: ov.updated_at } : {}),
+			};
+		}
+
+		return {
+			defaultHarness,
+			...(defaultModel ? { defaultModel } : {}),
+			roleHarnesses,
+			roleModels,
+			fallbackOrder,
+			featureOverrides,
+		};
+	}
+
+	setAcpConfig(patch: {
+		defaultHarness?: string;
+		defaultModel?: string | null;
+		roleHarnesses?: Record<string, string | null>;
+		roleModels?: Record<string, string | null>;
+		fallbackOrder?: string[];
+	}): ProjectAcpConfigRecord {
+		const current = this.getAcpConfig();
+		const validRoles = new Set<string>(ACP_ROLE_KEYS);
+
+		const defaultHarness =
+			patch.defaultHarness !== undefined
+				? (normalizeAcpHarness(patch.defaultHarness) ?? current.defaultHarness)
+				: current.defaultHarness;
+		const defaultModel =
+			patch.defaultModel === null
+				? undefined
+				: patch.defaultModel !== undefined
+					? patch.defaultModel.trim() || undefined
+					: current.defaultModel;
+
+		const roleHarnesses: Record<string, AcpHarness> = { ...current.roleHarnesses };
+		if (patch.roleHarnesses) {
+			for (const [roleKey, rawHarness] of Object.entries(patch.roleHarnesses)) {
+				if (!validRoles.has(roleKey)) continue;
+				if (rawHarness === null || rawHarness === "") {
+					delete roleHarnesses[roleKey];
+				} else {
+					const norm = normalizeAcpHarness(rawHarness);
+					if (norm) roleHarnesses[roleKey] = norm;
+				}
+			}
+		}
+
+		const roleModels: Record<string, string> = { ...current.roleModels };
+		if (patch.roleModels) {
+			for (const [roleKey, rawModel] of Object.entries(patch.roleModels)) {
+				if (!validRoles.has(roleKey)) continue;
+				if (rawModel === null || rawModel.trim() === "") {
+					delete roleModels[roleKey];
+				} else {
+					roleModels[roleKey] = rawModel.trim();
+				}
+			}
+		}
+
+		const fallbackOrder: AcpHarness[] = [];
+		const sourceOrder =
+			patch.fallbackOrder && patch.fallbackOrder.length > 0
+				? patch.fallbackOrder
+				: current.fallbackOrder;
+		for (const item of sourceOrder) {
+			const norm = normalizeAcpHarness(item);
+			if (norm && !fallbackOrder.includes(norm)) {
+				fallbackOrder.push(norm);
+			}
+		}
+		for (const h of ACP_HARNESSES) {
+			if (!fallbackOrder.includes(h)) fallbackOrder.push(h);
+		}
+
+		const persisted = {
+			defaultHarness,
+			...(defaultModel ? { defaultModel } : {}),
+			roleHarnesses,
+			roleModels,
+			fallbackOrder,
+		};
+		const now = new Date().toISOString();
+		const existingMeta = this.getProjectMeta();
+		if (existingMeta) {
+			this.ctx.storage.sql.exec(
+				"UPDATE project_meta SET acp_config_json = ?, updated_at = ?",
+				JSON.stringify(persisted),
+				now,
+			);
+		} else {
+			this.ctx.storage.sql.exec(
+				`INSERT INTO project_meta (id, name, repo, default_branch, acp_config_json, updated_at)
+				 VALUES (?, ?, '', 'main', ?, ?)`,
+				"default",
+				"default",
+				JSON.stringify(persisted),
+				now,
+			);
+		}
+		return this.getAcpConfig();
+	}
+
+	setFeatureAcpOverride(
+		featureRef: string,
+		override: {
+			harness?: string | null;
+			model?: string | null;
+			clear?: boolean;
+			updatedBy?: string;
+		},
+	): ProjectAcpConfigRecord {
+		const ref = featureRef.trim();
+		if (!ref) {
+			throw new Error("featureRef must not be empty");
+		}
+		if (override.clear) {
+			this.ctx.storage.sql.exec("DELETE FROM feature_acp_overrides WHERE feature_ref = ?", ref);
+			return this.getAcpConfig();
+		}
+
+		const existing = this.ctx.storage.sql
+			.exec<{ harness: string | null; model: string | null }>(
+				"SELECT harness, model FROM feature_acp_overrides WHERE feature_ref = ? LIMIT 1",
+				ref,
+			)
+			.toArray()[0];
+
+		let nextHarness: AcpHarness | null =
+			normalizeAcpHarness(existing?.harness ?? undefined) ?? null;
+		if (override.harness === null || override.harness === "") {
+			nextHarness = null;
+		} else if (override.harness !== undefined) {
+			const norm = normalizeAcpHarness(override.harness);
+			if (!norm) {
+				throw new Error(
+					`Unsupported ACP harness "${override.harness}". Expected one of: codex, claude, antigravity (agy), opencode.`,
+				);
+			}
+			nextHarness = norm;
+		}
+
+		let nextModel: string | null = existing?.model?.trim() || null;
+		if (override.model === null || override.model === "") {
+			nextModel = null;
+		} else if (override.model !== undefined) {
+			nextModel = override.model.trim() || null;
+		}
+
+		if (!nextHarness && !nextModel) {
+			this.ctx.storage.sql.exec("DELETE FROM feature_acp_overrides WHERE feature_ref = ?", ref);
+			return this.getAcpConfig();
+		}
+
+		const now = new Date().toISOString();
+		this.ctx.storage.sql.exec(
+			`INSERT INTO feature_acp_overrides (feature_ref, harness, model, updated_by, updated_at)
+			 VALUES (?, ?, ?, ?, ?)
+			 ON CONFLICT(feature_ref) DO UPDATE SET
+			   harness = excluded.harness,
+			   model = excluded.model,
+			   updated_by = excluded.updated_by,
+			   updated_at = excluded.updated_at`,
+			ref,
+			nextHarness,
+			nextModel,
+			override.updatedBy ?? "",
+			now,
+		);
+		return this.getAcpConfig();
 	}
 
 	getProjectMeta(): {

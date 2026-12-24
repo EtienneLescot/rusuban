@@ -3,7 +3,12 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "vitest";
-import { AcpLauncher, evaluatePermissionPolicy, prepareIsolatedWorktree } from "./acp-launcher.js";
+import {
+	AcpLauncher,
+	evaluatePermissionPolicy,
+	prepareIsolatedWorktree,
+	resolveAcpCommand,
+} from "./acp-launcher.js";
 
 describe("AcpLauncher with real stdio JSON-RPC ACP adapter", () => {
 	it("injects role-scoped MCP config, streams updates, and enforces FR-091 permissions", async () => {
@@ -154,5 +159,13 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
 			() => prepareIsolatedWorktree("/tmp/repo", "run/../../escape"),
 			/Invalid runId/,
 		);
+	});
+
+	it("resolves antigravity (agy), claude, codex, and opencode ACP commands cleanly", () => {
+		assert.deepEqual(resolveAcpCommand("antigravity"), ["agy", "acp"]);
+		assert.deepEqual(resolveAcpCommand("agy"), ["agy", "acp"]);
+		assert.deepEqual(resolveAcpCommand("opencode"), ["opencode", "acp"]);
+		assert.ok(resolveAcpCommand("codex").length >= 1);
+		assert.ok(resolveAcpCommand("claude").length >= 1);
 	});
 });

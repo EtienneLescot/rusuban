@@ -163,6 +163,7 @@ describe("Remote MCP Server (/mcp) & OpenAPI 3.1 Schema", () => {
 			"feature_advance_phase",
 			"decision_create_card",
 			"decision_list",
+			"acp_config_get",
 		]);
 
 		// 2. Dev cannot see qa_run_e2e_critical or rc_evaluate_gate, and cannot read holdout resource
@@ -214,7 +215,7 @@ describe("Remote MCP Server (/mcp) & OpenAPI 3.1 Schema", () => {
 		const ownerTools = (
 			(ownerToolsRes.body.result as { tools: Array<{ name: string }> })?.tools ?? []
 		).map((t) => t.name);
-		expect(ownerTools.length).toBe(28);
+		expect(ownerTools.length).toBe(30);
 		expect(ownerTools).toContain("project_register");
 		expect(ownerTools).toContain("project_sync_source");
 		expect(ownerTools).toContain("maintainer_todo");
@@ -293,5 +294,94 @@ describe("Remote MCP Server (/mcp) & OpenAPI 3.1 Schema", () => {
 			(acpEscalateRes.body.result as { content: Array<{ text: string }> })?.content?.[0]?.text ??
 				"",
 		).toContain("elevated role");
+
+		// 8. MCP-first ACP provider configuration (codex / claude / antigravity (agy))
+		expect(ownerTools).toContain("acp_config_get");
+		expect(ownerTools).toContain("acp_config_set");
+
+		// Owner sets project default to antigravity via "agy" alias and role default to codex
+		const setProjectAcp = await mcpRpc(ownerToken, "tools/call", {
+			name: "acp_config_set",
+			arguments: {
+				projectId: "demo-mcp-test",
+				defaultHarness: "agy",
+				defaultModel: "gemini-4-neon",
+				roleHarnesses: { "qa-critic": "codex" },
+			},
+		});
+		const setProjectAcpParsed = JSON.parse(
+			(setProjectAcp.body.result as { content: Array<{ text: string }> })?.content?.[0]?.text ??
+				"{}",
+		) as {
+			ok: boolean;
+			config: {
+				defaultHarness: string;
+				defaultModel?: string;
+				roleHarnesses: Record<string, string>;
+			};
+		};
+		expect(setProjectAcpParsed.ok).toBe(true);
+		expect(setProjectAcpParsed.config.defaultHarness).toBe("antigravity");
+		expect(setProjectAcpParsed.config.defaultModel).toBe("gemini-4-neon");
+		expect(setProjectAcpParsed.config.roleHarnesses["qa-critic"]).toBe("codex");
+
+		// Dev role CANNOT change project-wide ACP defaults
+		const devProjectAcpDenied = await mcpRpc(devToken, "tools/call", {
+			name: "acp_config_set",
+			arguments: {
+				projectId: "demo-mcp-test",
+				defaultHarness: "codex",
+			},
+		});
+		expect((devProjectAcpDenied.body.result as { isError?: boolean })?.isError).toBe(true);
+
+		// Dev role CAN switch harness on the fly for a specific intention (#7 -> codex)
+		const devIntentAcp = await mcpRpc(devToken, "tools/call", {
+			name: "acp_config_set",
+			arguments: {
+				projectId: "demo-mcp-test",
+				featureRef: "#7",
+				harness: "codex",
+				model: "gpt-5-codex",
+			},
+		});
+		const devIntentParsed = JSON.parse(
+			(devIntentAcp.body.result as { content: Array<{ text: string }> })?.content?.[0]?.text ??
+				"{}",
+		) as {
+			ok: boolean;
+			resolved: { harness: string; harnessSource: string; model?: string };
+		};
+		expect(devIntentParsed.ok).toBe(true);
+		expect(devIntentParsed.resolved.harness).toBe("codex");
+		expect(devIntentParsed.resolved.harnessSource).toBe("feature-override");
+		expect(devIntentParsed.resolved.model).toBe("gpt-5-codex");
+
+		// acp_config_get reflects both project default (for #99) and override (for #7)
+		const getAcpRes = await mcpRpc(devToken, "tools/call", {
+			name: "acp_config_get",
+			arguments: {
+				projectId: "demo-mcp-test",
+				featureRef: "#99",
+				role: "dev",
+			},
+		});
+		const getAcpParsed = JSON.parse(
+			(getAcpRes.body.result as { content: Array<{ text: string }> })?.content?.[0]?.text ?? "{}",
+		) as {
+			resolved: { harness: string; harnessSource: string };
+			fleetAvailability: Record<string, { capability: string }>;
+		};
+		expect(getAcpParsed.resolved.harness).toBe("antigravity");
+		expect(getAcpParsed.resolved.harnessSource).toBe("project-default");
+		expect(getAcpParsed.fleetAvailability.antigravity?.capability).toBe("acp-antigravity");
+		expect(getAcpParsed.fleetAvailability.codex?.capability).toBe("acp-codex");
+		expect(getAcpParsed.fleetAvailability.claude?.capability).toBe("acp-claude");
+
+		// MCP resource rusuban://projects/{id}/acp returns live config + availability
+		const acpResource = await mcpRpc(devToken, "resources/read", {
+			uri: "rusuban://projects/demo-mcp-test/acp",
+		});
+		expect(acpResource.body.error).toBeUndefined();
 	});
 });

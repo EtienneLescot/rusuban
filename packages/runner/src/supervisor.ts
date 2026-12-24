@@ -94,6 +94,7 @@ function capabilitiesToTags(caps: RunnerCapabilities): string[] {
 	if (caps.tools.tart.available) tags.push("tart");
 	if (caps.tools.codex.available) tags.push("acp-codex");
 	if (caps.tools.claude.available) tags.push("acp-claude");
+	if (caps.tools.antigravity.available) tags.push("acp-antigravity");
 	if (caps.tools.opencode.available) tags.push("acp-opencode");
 	if (caps.tools.cloudflared.available) tags.push("cloudflared");
 	return tags;
@@ -413,6 +414,7 @@ export class RusubanSupervisor {
 					role: (params.role as AcpStartParams["role"]) ?? "dev",
 					mcpUrl: String(params.mcpUrl ?? ""),
 					mcpBearerToken: String(params.mcpToken ?? params.mcpBearerToken ?? ""),
+					model: typeof params.model === "string" ? params.model : undefined,
 				};
 				return this.acpLauncher.run(acpParams, {
 					exec: this.exec,

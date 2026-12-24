@@ -22,6 +22,7 @@ export const KnownRunnerCapabilitySchema = z.enum([
 	"refract",
 	"acp-codex",
 	"acp-claude",
+	"acp-antigravity",
 	"acp-opencode",
 	"tart",
 	"gpu",

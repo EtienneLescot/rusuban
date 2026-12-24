@@ -4,6 +4,7 @@ import type {
 	DecisionCardRecord,
 	EvidenceBundleRecord,
 	FeatureRecord,
+	ProjectAcpConfigRecord,
 	ProjectRcPolicy,
 	RcCampaignRecord,
 	RcScenarioCell,
@@ -445,6 +446,7 @@ export function buildLiveDashboardOverview(input: {
 	rawBundles: EvidenceBundleRecord[];
 	activeReleaseTag: string;
 	rcPolicy?: ProjectRcPolicy;
+	acpConfig?: ProjectAcpConfigRecord;
 	maintainer?: {
 		workflowMode: WorkflowMode;
 		mergeSwitch: { armed: boolean; updatedBy: string; updatedAt: string };
@@ -559,6 +561,12 @@ export function buildLiveDashboardOverview(input: {
 			}
 		: undefined;
 
+	const acpOverrides = input.acpConfig?.featureOverrides ?? {};
+	const withAcpOverride = <T extends { ref: string }>(item: T) => {
+		const ov = acpOverrides[item.ref];
+		return ov ? { ...item, acpOverride: ov } : item;
+	};
+
 	return {
 		mode: "live" as const,
 		project: {
@@ -566,7 +574,7 @@ export function buildLiveDashboardOverview(input: {
 			workflowMode: input.maintainer?.workflowMode ?? input.project.workflowMode ?? "release-train",
 		},
 		projects: input.projects,
-		features: [...manualFeatures, ...externalFeatures, ...mergedTrainFeatures],
+		features: [...manualFeatures, ...externalFeatures, ...mergedTrainFeatures].map(withAcpOverride),
 		cards: input.cards.map((c) => ({
 			...c,
 			options: Array.isArray(c.options) ? c.options : [],
@@ -578,6 +586,7 @@ export function buildLiveDashboardOverview(input: {
 		releases,
 		activeReleaseTag: input.activeReleaseTag,
 		...(input.rcPolicy ? { rcPolicy: input.rcPolicy } : {}),
+		...(input.acpConfig ? { acpConfig: input.acpConfig } : {}),
 		...(maintainerSummary ? { maintainer: maintainerSummary } : {}),
 		fetchedAt: nowIso,
 	};

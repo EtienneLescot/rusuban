@@ -48,6 +48,25 @@ export interface DeterministicGate {
 	checkedAt: string;
 }
 
+export type AcpHarness = "codex" | "claude" | "antigravity" | "opencode";
+export type AcpRoleKey = "discovery" | "dev" | "qa-critic" | "release";
+
+export interface FeatureAcpOverride {
+	harness?: AcpHarness;
+	model?: string;
+	updatedBy?: string;
+	updatedAt?: string;
+}
+
+export interface ProjectAcpConfig {
+	defaultHarness: AcpHarness;
+	defaultModel?: string;
+	roleHarnesses: Record<string, AcpHarness>;
+	roleModels: Record<string, string>;
+	fallbackOrder: AcpHarness[];
+	featureOverrides: Record<string, FeatureAcpOverride>;
+}
+
 export interface FeaturePipelineItem {
 	id: string;
 	ref: string;
@@ -60,6 +79,7 @@ export interface FeaturePipelineItem {
 	rcTag?: string;
 	updatedAt: string;
 	origin?: IntentOrigin;
+	acpOverride?: FeatureAcpOverride;
 	mergeEligible?: boolean;
 	humanMergeEligible?: boolean;
 	gates: DeterministicGate[];
@@ -466,6 +486,7 @@ export interface DashboardOverview {
 	releases: RcReleaseCampaign[];
 	activeReleaseTag: string;
 	rcPolicy?: ProjectRcPolicy;
+	acpConfig?: ProjectAcpConfig;
 	maintainer?: MaintainerOverview;
 	fetchedAt: string;
 }

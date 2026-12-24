@@ -70,11 +70,19 @@ export function resolveAcpCommand(
 			return ["codex-acp"];
 		}
 	}
+	if (harness === "antigravity" || harness === "agy") {
+		return ["agy", "acp"];
+	}
 	if (harness === "opencode") {
 		return ["opencode", "acp"];
 	}
 	if (harness === "claude" || harness === "claude-acp") {
-		return ["claude-code-acp"];
+		try {
+			const resolved = require.resolve("@agentclientprotocol/claude-agent-acp");
+			return [process.execPath, resolved];
+		} catch {
+			return ["claude-agent-acp"];
+		}
 	}
 	throw new Error(`Unsupported ACP harness: ${String(harness)}`);
 }
@@ -128,11 +136,14 @@ export function connectAcp(options: ConnectAcpOptions): AcpClient {
 	const [exe, ...args] = options.command;
 	if (!exe) throw new Error("ACP command must not be empty.");
 
+	const needsWinShell =
+		process.platform === "win32" && !exe.toLowerCase().endsWith(".exe") && exe !== process.execPath;
 	const child: ChildProcess = spawn(exe, args, {
 		cwd: options.cwd,
 		env: options.env ?? sanitizeAcpEnv(),
 		stdio: ["pipe", "pipe", "pipe"],
 		windowsHide: true,
+		shell: needsWinShell,
 	});
 
 	const pending = new Map<
@@ -395,6 +406,30 @@ export class AcpLauncher {
 					},
 				],
 			});
+
+			if (params.model?.trim()) {
+				try {
+					await client.request("session/set_model", {
+						sessionId: session.sessionId,
+						modelId: params.model.trim(),
+					});
+					deps.onEvent?.({
+						runId: params.runId,
+						type: "session/model",
+						payload: { model: params.model.trim(), applied: true },
+					});
+				} catch (err) {
+					deps.onEvent?.({
+						runId: params.runId,
+						type: "session/model",
+						payload: {
+							model: params.model.trim(),
+							applied: false,
+							warning: err instanceof Error ? err.message : String(err),
+						},
+					});
+				}
+			}
 
 			const promptRes = await client.request<{ stopReason?: string }>(
 				"session/prompt",
