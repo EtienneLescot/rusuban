@@ -98,7 +98,7 @@ jobs:
                 directory: "../web/dist",
                 binding: "ASSETS",
                 not_found_handling: "single-page-application",
-                run_worker_first: ["/api/*", "/mcp", "/mcp/*", "/bootstrap/*", "/health", "/openapi.json"],
+                run_worker_first: ["/api/*", "/mcp", "/mcp/*", "/ws/*", "/bootstrap/*", "/health", "/openapi.json"],
               },
               durable_objects: {
                 bindings: [
