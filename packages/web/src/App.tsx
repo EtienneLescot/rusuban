@@ -96,6 +96,7 @@ export function App() {
 	const [projMode, setProjMode] = useState<WorkflowMode>("release-train");
 	const [savingProject, setSavingProject] = useState(false);
 	const [syncingGitHub, setSyncingGitHub] = useState(false);
+	const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
 	// New Intention modal state
 	const [newIntentOpen, setNewIntentOpen] = useState(false);
@@ -137,6 +138,7 @@ export function App() {
 
 	const navigate = useCallback(
 		(patch: Partial<DashboardRouteState>, mode: "push" | "replace" = "push") => {
+			setMobileNavOpen(false);
 			setRoute((prev) => {
 				const next: DashboardRouteState = {
 					...prev,
@@ -594,6 +596,15 @@ export function App() {
 
 	return (
 		<div className="app-shell">
+			{mobileNavOpen && (
+				<button
+					type="button"
+					className="mobile-nav-backdrop"
+					aria-label="Fermer le menu de navigation"
+					onClick={() => setMobileNavOpen(false)}
+				/>
+			)}
+
 			<Sidebar
 				activePillar={route.pillar}
 				qualitySubTab={route.qualitySubTab}
@@ -612,11 +623,17 @@ export function App() {
 						seekSec: null,
 					})
 				}
-				onOpenNewProject={() => setNewProjectOpen(true)}
+				onOpenNewProject={() => {
+					setMobileNavOpen(false);
+					setNewProjectOpen(true);
+				}}
 				features={overview.features}
 				selectedIntentRef={route.intentRef}
 				onSelectIntent={(ref) => navigate({ intentRef: ref, seekSec: null })}
-				onOpenNewIntent={() => setNewIntentOpen(true)}
+				onOpenNewIntent={() => {
+					setMobileNavOpen(false);
+					setNewIntentOpen(true);
+				}}
 				pendingCardsCount={pendingCardsCount}
 				onlineRunnersCount={onlineRunnersCount}
 				totalRunnersCount={overview.runners.length}
@@ -629,54 +646,67 @@ export function App() {
 				}
 				demoMode={overview.mode === "demo"}
 				onToggleDemoMode={() => navigate({ demo: !route.demo })}
+				mobileOpen={mobileNavOpen}
+				onCloseMobile={() => setMobileNavOpen(false)}
 			/>
 
 			<div className="workspace">
 				<header className="topbar">
 					<div className="topbar-left">
-						<nav className="breadcrumb-strip" aria-label="Fil d'Ariane">
+						<div className="topbar-head-row">
 							<button
 								type="button"
-								className="crumb-btn"
-								onClick={() => navigate({ pillar: "workflow", intentRef: undefined })}
+								className="mobile-menu-btn"
+								aria-label="Ouvrir le menu de navigation"
+								aria-expanded={mobileNavOpen}
+								onClick={() => setMobileNavOpen((prev) => !prev)}
 							>
-								{overview.project.name}
+								☰
 							</button>
-							<span className="crumb-sep" aria-hidden="true">
-								/
-							</span>
-							{route.intentRef ? (
-								<>
-									<button
-										type="button"
-										className="crumb-btn active"
-										onClick={() => navigate({ pillar: "workflow", intentRef: route.intentRef })}
-									>
-										{route.intentRef}
-										{activeIntent ? ` · ${activeIntent.title}` : ""}
-									</button>
-									<button
-										type="button"
-										className="crumb-clear"
-										title="Revenir à toutes les intentions"
-										aria-label="Effacer le filtre d'intention"
-										onClick={() => navigate({ intentRef: undefined })}
-									>
-										×
-									</button>
-								</>
-							) : (
-								<span className="crumb-muted">Toutes les intentions</span>
-							)}
-							<span className="crumb-sep" aria-hidden="true">
-								/
-							</span>
-							<span className="crumb-current">
-								{route.pillar === "quality"
-									? `${headerInfo.title} · ${QUALITY_SUBTAB_LABELS[route.qualitySubTab]}`
-									: headerInfo.title}
-							</span>
-						</nav>
+							<nav className="breadcrumb-strip" aria-label="Fil d'Ariane">
+								<button
+									type="button"
+									className="crumb-btn"
+									onClick={() => navigate({ pillar: "workflow", intentRef: undefined })}
+								>
+									{overview.project.name}
+								</button>
+								<span className="crumb-sep" aria-hidden="true">
+									/
+								</span>
+								{route.intentRef ? (
+									<>
+										<button
+											type="button"
+											className="crumb-btn active"
+											onClick={() => navigate({ pillar: "workflow", intentRef: route.intentRef })}
+										>
+											{route.intentRef}
+											{activeIntent ? ` · ${activeIntent.title}` : ""}
+										</button>
+										<button
+											type="button"
+											className="crumb-clear"
+											title="Revenir à toutes les intentions"
+											aria-label="Effacer le filtre d'intention"
+											onClick={() => navigate({ intentRef: undefined })}
+										>
+											×
+										</button>
+									</>
+								) : (
+									<span className="crumb-muted">Toutes les intentions</span>
+								)}
+								<span className="crumb-sep" aria-hidden="true">
+									/
+								</span>
+								<span className="crumb-current">
+									{route.pillar === "quality"
+										? `${headerInfo.title} · ${QUALITY_SUBTAB_LABELS[route.qualitySubTab]}`
+										: headerInfo.title}
+								</span>
+							</nav>
+						</div>
 						<div className="topbar-title">
 							<h1>{headerInfo.title}</h1>
 							<span>{headerInfo.subtitle}</span>
