@@ -17,6 +17,7 @@ import {
 	setMergeSwitchApi,
 	syncProjectSourceApi,
 	unregisterProjectApi,
+	updateRcPolicyApi,
 } from "./api/client";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { PluginsRulesView } from "./components/PluginsRulesView";
@@ -32,6 +33,7 @@ import type {
 	DashboardOverview,
 	EnrollTokenResponse,
 	PillarId,
+	ProjectRcPolicy,
 	QualitySubTab,
 	Tier,
 	WorkflowMode,
@@ -361,6 +363,7 @@ export function App() {
 					const updatedScenarios = rel.scenarios.map((row) => {
 						if (row.id !== payload.scenarioId) return row;
 						const cell = row.cells[payload.platform];
+						if (!cell) return row;
 						return {
 							...row,
 							cells: {
@@ -504,6 +507,38 @@ export function App() {
 		} catch (err) {
 			const msg = err instanceof Error ? err.message : "Erreur";
 			showToast(`Impossible de modifier le mode : ${msg}`, "error");
+		}
+	}
+
+	async function handleUpdateRcPolicy(patch: Partial<ProjectRcPolicy>) {
+		try {
+			const updated = await updateRcPolicyApi(overview.project.id, patch, overview.mode === "demo");
+			setOverview((prev) => ({
+				...prev,
+				rcPolicy: {
+					...(prev.rcPolicy ?? {
+						mode: "balanced",
+						maxCarryOverHops: 3,
+						globalInvalidatePaths: [],
+						targets: [],
+						targetRoots: {},
+					}),
+					...updated,
+				},
+			}));
+			const modeLabel =
+				updated.mode === "strict"
+					? "Strict (100 %)"
+					: updated.mode === "surgical"
+						? "Chirurgical"
+						: "Équilibré";
+			showToast(`Politique de transfert RC mise à jour : ${modeLabel}.`);
+			if (overview.mode !== "demo") {
+				await loadOverview(overview.project.id, route.demo);
+			}
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : "Erreur";
+			showToast(`Impossible de mettre à jour la politique RC : ${msg}`, "error");
 		}
 	}
 
@@ -820,10 +855,12 @@ export function App() {
 								projectRepo={overview.project.repo}
 								releases={overview.releases}
 								activeReleaseTag={activeReleaseTag}
+								rcPolicy={overview.rcPolicy}
 								onSelectRelease={(tag) => {
 									setOverview((prev) => ({ ...prev, activeReleaseTag: tag }));
 									navigate({ pillar: "rc", releaseTag: tag });
 								}}
+								onUpdateRcPolicy={handleUpdateRcPolicy}
 								evidenceBundles={overview.evidenceBundles}
 								onGrantWaiver={handleGrantWaiver}
 								onCutRc={handleCutRc}
@@ -836,10 +873,12 @@ export function App() {
 								project={overview.project}
 								projects={overview.projects}
 								maintainer={overview.maintainer}
+								rcPolicy={overview.rcPolicy}
 								demoMode={overview.mode === "demo"}
 								onSyncNow={handleSyncGitHub}
 								onToggleMergeSwitch={handleToggleMergeSwitch}
 								onChangeWorkflowMode={handleChangeWorkflowMode}
+								onUpdateRcPolicy={handleUpdateRcPolicy}
 								onImportJudgments={handleImportJudgments}
 								onActivateRepo={handleActivateCatalogRepo}
 								onUnregisterProject={handleUnregisterProject}

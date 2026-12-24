@@ -1,14 +1,17 @@
+import type { CSSProperties } from "react";
 import { useMemo, useState } from "react";
 import type { CutRcPayload, GrantWaiverPayload } from "../api/client";
-import { PLATFORM_LABELS, PLATFORM_ORDER } from "../data/demoFixtures";
+import { PLATFORM_ORDER } from "../data/demoFixtures";
 import type {
 	CutRcResponse,
 	EvidenceBundle,
+	ProjectRcPolicy,
 	RcCellStatus,
 	RcMatrixCell,
 	RcPriority,
 	RcReleaseCampaign,
 	RcScenarioRow,
+	RcTransferMode,
 	RcVerdict,
 	RunnerOs,
 } from "../types/factory";
@@ -17,7 +20,9 @@ interface RcPromotionViewProps {
 	projectRepo: string;
 	releases: RcReleaseCampaign[];
 	activeReleaseTag: string;
+	rcPolicy?: ProjectRcPolicy;
 	onSelectRelease: (tag: string) => void;
+	onUpdateRcPolicy?: (patch: Partial<ProjectRcPolicy>) => Promise<void>;
 	evidenceBundles: EvidenceBundle[];
 	onGrantWaiver: (tag: string, payload: GrantWaiverPayload) => Promise<void>;
 	onCutRc: (payload: CutRcPayload) => Promise<CutRcResponse>;
@@ -80,10 +85,51 @@ const CHECK_KIND_LABEL: Record<"control" | "action" | "assertion", string> = {
 	assertion: "Assertion",
 };
 
-const PLATFORM_SHORT_LABELS: Record<RunnerOs, string> = {
+const TARGET_DISPLAY_LABELS: Record<string, string> = {
 	macos: "macOS",
 	linux: "Linux",
 	windows: "Windows",
+	ios: "iOS",
+	android: "Android",
+	web: "Web",
+	chromium: "Chromium",
+	webkit: "WebKit",
+	firefox: "Firefox",
+	api: "API",
+	cli: "CLI",
+};
+
+function formatTargetLabel(target: string): string {
+	const key = target.trim().toLowerCase();
+	return TARGET_DISPLAY_LABELS[key] ?? target.replace(/^./, (c) => c.toUpperCase());
+}
+
+const POLICY_MODE_LABELS: Record<RcTransferMode, { label: string; short: string; tip: string }> = {
+	strict: {
+		label: "Strict (100 %)",
+		short: "Strict",
+		tip: "Aucun report : tout est revérifié sur chaque RC et toutes les cibles.",
+	},
+	balanced: {
+		label: "Équilibré",
+		short: "Équilibré",
+		tip: "RC1 = 100 %. Dès RC2 : rejoue smoke-core, échecs, scénarios touchés + tout leur domaine (isolé par cible).",
+	},
+	surgical: {
+		label: "Chirurgical",
+		short: "Chirurgical",
+		tip: "RC1 = 100 %. Dès RC2 : rejoue smoke-core, échecs et uniquement les watchPaths exacts (isolé par cible).",
+	},
+};
+
+const INVALIDATION_LABELS: Record<string, string> = {
+	global: "Chemin critique global",
+	"watch-path": "WatchPath modifié",
+	"domain-blast": "Propagation domaine",
+	"hop-limit": "Limite de reports atteinte",
+	"policy-strict": "Mode Strict (100 %)",
+	"smoke-core": "Smoke-core (toujours frais)",
+	"new-series": "Nouvelle série RC1",
 };
 
 function suggestNextRcTag(currentTag?: string): string {
@@ -136,7 +182,9 @@ export function RcPromotionView({
 	projectRepo,
 	releases,
 	activeReleaseTag,
+	rcPolicy,
 	onSelectRelease,
+	onUpdateRcPolicy,
 	evidenceBundles,
 	onGrantWaiver,
 	onCutRc,
@@ -147,11 +195,12 @@ export function RcPromotionView({
 	const [searchQuery, setSearchQuery] = useState("");
 	const [collapsedDomains, setCollapsedDomains] = useState<Record<string, boolean>>({});
 	const [expandedRows, setExpandedRows] = useState<Record<string, boolean>>({});
-	const [copiedShaOs, setCopiedShaOs] = useState<RunnerOs | null>(null);
+	const [copiedShaTarget, setCopiedShaTarget] = useState<string | null>(null);
+	const [switchingPolicy, setSwitchingPolicy] = useState(false);
 
 	const [drawerTarget, setDrawerTarget] = useState<{
 		row: RcScenarioRow;
-		os: RunnerOs;
+		target: string;
 	} | null>(null);
 	const [waiverModalOpen, setWaiverModalOpen] = useState(false);
 	const [waiverReason, setWaiverReason] = useState("");
@@ -163,6 +212,7 @@ export function RcPromotionView({
 	const [cutBump, setCutBump] = useState<"patch" | "minor" | "major">("patch");
 	const [cutCommitSha, setCutCommitSha] = useState("");
 	const [cutPrevTag, setCutPrevTag] = useState("");
+	const [cutTransferMode, setCutTransferMode] = useState<"" | RcTransferMode>("");
 	const [cutDispatch, setCutDispatch] = useState(true);
 	const [cuttingRc, setCuttingRc] = useState(false);
 	const [cutResult, setCutResult] = useState<CutRcResponse | null>(null);
@@ -174,6 +224,27 @@ export function RcPromotionView({
 		: "";
 
 	const scenarios = campaign?.scenarios ?? [];
+	const activeTargets = useMemo<string[]>(() => {
+		if (campaign?.targets && campaign.targets.length > 0) return campaign.targets;
+		if (rcPolicy?.targets && rcPolicy.targets.length > 0) return rcPolicy.targets;
+		const seen = new Set<string>();
+		for (const row of scenarios) {
+			for (const key of Object.keys(row.cells ?? {})) seen.add(key);
+		}
+		return seen.size > 0 ? Array.from(seen) : [...PLATFORM_ORDER];
+	}, [campaign?.targets, rcPolicy?.targets, scenarios]);
+
+	const activePolicyMode: RcTransferMode = campaign?.policyMode ?? rcPolicy?.mode ?? "balanced";
+
+	async function handleQuickPolicyMode(mode: RcTransferMode) {
+		if (!onUpdateRcPolicy || mode === activePolicyMode) return;
+		setSwitchingPolicy(true);
+		try {
+			await onUpdateRcPolicy({ mode });
+		} finally {
+			setSwitchingPolicy(false);
+		}
+	}
 
 	const cellStats = useMemo(() => {
 		const counts: Record<RcCellStatus, number> = {
@@ -192,8 +263,8 @@ export function RcPromotionView({
 		for (const row of scenarios) {
 			priorityCounts[row.priority] = (priorityCounts[row.priority] ?? 0) + 1;
 			totalChecks += row.checks?.length ?? 0;
-			for (const os of PLATFORM_ORDER) {
-				const st = row.cells?.[os]?.status ?? "NOT_RUN";
+			for (const target of activeTargets) {
+				const st = row.cells?.[target]?.status ?? "NOT_RUN";
 				counts[st] = (counts[st] ?? 0) + 1;
 				if (st !== "SKIP_ENV") totalCells += 1;
 			}
@@ -201,7 +272,7 @@ export function RcPromotionView({
 		const greenCells = counts.PASS + counts.CARRIED_OVER + counts.WAIVED;
 		const pct = totalCells > 0 ? Math.round((greenCells / totalCells) * 100) : 0;
 		return { counts, totalCells, greenCells, pct, totalChecks, priorityCounts };
-	}, [scenarios]);
+	}, [scenarios, activeTargets]);
 
 	const filteredScenarios = useMemo(() => {
 		const q = searchQuery.trim().toLowerCase();
@@ -210,7 +281,7 @@ export function RcPromotionView({
 				return false;
 			}
 			if (statusFilter !== "ALL") {
-				const hasStatus = PLATFORM_ORDER.some((os) => row.cells?.[os]?.status === statusFilter);
+				const hasStatus = activeTargets.some((t) => row.cells?.[t]?.status === statusFilter);
 				if (!hasStatus) return false;
 			}
 			if (q) {
@@ -230,7 +301,7 @@ export function RcPromotionView({
 			}
 			return true;
 		});
-	}, [scenarios, priorityFilter, statusFilter, searchQuery]);
+	}, [scenarios, activeTargets, priorityFilter, statusFilter, searchQuery]);
 
 	const grouped = useMemo(() => {
 		const prioRank: Record<RcPriority, number> = { P0: 0, P1: 1, P2: 2, P3: 3 };
@@ -271,17 +342,18 @@ export function RcPromotionView({
 		setExpandedRows((prev) => ({ ...prev, [rowId]: !prev[rowId] }));
 	}
 
-	function copySha(os: RunnerOs, sha: string) {
+	function copySha(target: string, sha: string) {
 		if (!sha || typeof navigator === "undefined" || !navigator.clipboard) return;
 		navigator.clipboard.writeText(sha).catch(() => {});
-		setCopiedShaOs(os);
-		setTimeout(() => setCopiedShaOs((cur) => (cur === os ? null : cur)), 1500);
+		setCopiedShaTarget(target);
+		setTimeout(() => setCopiedShaTarget((cur) => (cur === target ? null : cur)), 1500);
 	}
 
 	function openCutModal() {
 		setCutTag(suggestNextRcTag(campaign?.tag));
 		setCutPrevTag(campaign?.tag ?? "");
 		setCutCommitSha("");
+		setCutTransferMode("");
 		setCutResult(null);
 		setCutModalOpen(true);
 	}
@@ -296,6 +368,7 @@ export function RcPromotionView({
 				bump: cutBump,
 				commitSha: cutCommitSha.trim() || undefined,
 				prevTag: cutPrevTag.trim() || undefined,
+				transferMode: cutTransferMode || undefined,
 				dispatchWorkflow: cutDispatch,
 			});
 			setCutResult(res);
@@ -378,6 +451,22 @@ export function RcPromotionView({
 						</div>
 					</div>
 
+					<div className="field">
+						<label htmlFor="cut-rc-policy">Politique de transfert pour cette RC</label>
+						<select
+							id="cut-rc-policy"
+							value={cutTransferMode}
+							onChange={(e) => setCutTransferMode(e.target.value as "" | RcTransferMode)}
+						>
+							<option value="">
+								Défaut du projet ({POLICY_MODE_LABELS[rcPolicy?.mode ?? "balanced"].label})
+							</option>
+							<option value="strict">Strict (100 % — tout revérifier)</option>
+							<option value="balanced">Équilibré (watchPaths + domaine, isolé par cible)</option>
+							<option value="surgical">Chirurgical (watchPaths exacts uniquement)</option>
+						</select>
+					</div>
+
 					<label style={{ display: "inline-flex", alignItems: "center", gap: 8, fontSize: 12.5 }}>
 						<input
 							type="checkbox"
@@ -451,11 +540,11 @@ export function RcPromotionView({
 
 	const verdictMeta = VERDICT_META[campaign.verdict];
 	const blockerGroups = summarizeBlockers(campaign.blockingReasons ?? []);
-	const hasAnyExpectedSha = PLATFORM_ORDER.some((os) => Boolean(campaign.expectedSha256?.[os]));
+	const hasAnyExpectedSha = activeTargets.some((t) => Boolean(campaign.expectedSha256?.[t]));
 
 	const activeDrawerCell: RcMatrixCell | null = drawerTarget
-		? (scenarios.find((s) => s.id === drawerTarget.row.id)?.cells?.[drawerTarget.os] ??
-			drawerTarget.row.cells?.[drawerTarget.os] ??
+		? (scenarios.find((s) => s.id === drawerTarget.row.id)?.cells?.[drawerTarget.target] ??
+			drawerTarget.row.cells?.[drawerTarget.target] ??
 			null)
 		: null;
 
@@ -467,7 +556,9 @@ export function RcPromotionView({
 			) ?? null)
 		: null;
 	const activePlatformEvidence =
-		activeBundle && drawerTarget ? (activeBundle.platforms?.[drawerTarget.os] ?? null) : null;
+		activeBundle && drawerTarget
+			? (activeBundle.platforms?.[drawerTarget.target as RunnerOs] ?? null)
+			: null;
 
 	const activeShaMismatch = isCellShaMismatch(activeDrawerCell);
 	const canGrantWaiver =
@@ -486,7 +577,7 @@ export function RcPromotionView({
 			const expiresAt = trimmedDate ? `${trimmedDate}T23:59:59Z` : undefined;
 			await onGrantWaiver(campaign.tag, {
 				scenarioId: drawerTarget.row.id,
-				platform: drawerTarget.os,
+				platform: drawerTarget.target,
 				reason: waiverReason.trim(),
 				expiresAt,
 			});
@@ -505,8 +596,10 @@ export function RcPromotionView({
 	const pctStale = (cellStats.counts.STALE / totalDenom) * 100;
 	const pctFail = (cellStats.counts.FAIL / totalDenom) * 100;
 
+	const gridStyle = { "--rc-target-count": activeTargets.length } as CSSProperties;
+
 	return (
-		<div className="rc-view">
+		<div className="rc-view" style={gridStyle}>
 			{/* Top Release Bar */}
 			<div className="rc-top-bar">
 				<div className="rc-release-picker-group">
@@ -533,9 +626,36 @@ export function RcPromotionView({
 							commit {campaign.commitSha.slice(0, 10)}
 						</span>
 					)}
+					{(campaign.changedFilesCount ?? 0) > 0 && (
+						<span className="tag mono">{campaign.changedFilesCount} fichiers modifiés</span>
+					)}
 				</div>
 
 				<div className="rc-top-actions">
+					{onUpdateRcPolicy ? (
+						<fieldset
+							className="rc-policy-inline fieldset-reset"
+							aria-label="Curseur de transfert des validations"
+						>
+							{(["strict", "balanced", "surgical"] as const).map((m) => (
+								<button
+									key={m}
+									type="button"
+									className="chip"
+									disabled={switchingPolicy}
+									aria-pressed={activePolicyMode === m}
+									title={POLICY_MODE_LABELS[m].tip}
+									onClick={() => void handleQuickPolicyMode(m)}
+								>
+									{POLICY_MODE_LABELS[m].short}
+								</button>
+							))}
+						</fieldset>
+					) : (
+						<span className="tag blue mono" title={POLICY_MODE_LABELS[activePolicyMode].tip}>
+							Transfert : {POLICY_MODE_LABELS[activePolicyMode].short}
+						</span>
+					)}
 					{campaign.githubIssueNumber > 0 && campaign.githubIssueUrl ? (
 						<a
 							className="btn btn-sm"
@@ -647,30 +767,45 @@ export function RcPromotionView({
 					</div>
 				</div>
 
-				{/* 3-OS Expected Binary Identity Strip */}
+				{/* Expected Artifact Identity Strip (platform-agnostic) */}
 				{hasAnyExpectedSha && (
 					<div className="rc-sha-strip">
-						<span className="rc-sha-strip-label">Empreintes binaires attendues (SHA-256) :</span>
+						<span className="rc-sha-strip-label">Empreintes attendues (SHA-256) :</span>
 						<div className="rc-sha-pills">
-							{PLATFORM_ORDER.map((os) => {
-								const sha = campaign.expectedSha256?.[os] ?? "";
+							{activeTargets.map((target) => {
+								const sha = campaign.expectedSha256?.[target] ?? "";
+								const label = formatTargetLabel(target);
 								return (
 									<button
-										key={os}
+										key={target}
 										type="button"
 										className={`rc-sha-pill mono ${sha ? "has-sha" : "no-sha"}`}
-										title={sha || `Aucun artefact ${PLATFORM_LABELS[os]} détecté`}
-										onClick={() => copySha(os, sha)}
+										title={sha || `Aucun artefact ${label} détecté`}
+										onClick={() => copySha(target, sha)}
 										disabled={!sha}
 									>
-										<span className="rc-sha-os">{PLATFORM_LABELS[os]}</span>
+										<span className="rc-sha-os">{label}</span>
 										<span>
-											{copiedShaOs === os ? "Copié ✓" : sha ? `${sha.slice(0, 12)}…` : "En attente"}
+											{copiedShaTarget === target
+												? "Copié ✓"
+												: sha
+													? `${sha.slice(0, 12)}…`
+													: "En attente"}
 										</span>
 									</button>
 								);
 							})}
 						</div>
+					</div>
+				)}
+
+				{(campaign.globalInvalidatedBy ?? []).length > 0 && (
+					<div className="rc-global-inval-banner mono">
+						<span className="tag amber">Invalidation globale (100 %)</span>
+						<span>
+							Chemin(s) critique(s) modifié(s) :{" "}
+							{(campaign.globalInvalidatedBy ?? []).slice(0, 4).join(", ")}
+						</span>
 					</div>
 				)}
 
@@ -845,9 +980,9 @@ export function RcPromotionView({
 							<div className="rc-grid-header" aria-hidden="true">
 								<div>Scénario &amp; sous-checks</div>
 								<div>Priorité / Gate</div>
-								{PLATFORM_ORDER.map((os) => (
-									<div key={os} className="rc-grid-os-head">
-										{PLATFORM_LABELS[os]}
+								{activeTargets.map((target) => (
+									<div key={target} className="rc-grid-os-head">
+										{formatTargetLabel(target)}
 									</div>
 								))}
 							</div>
@@ -860,8 +995,8 @@ export function RcPromotionView({
 								let domChecks = 0;
 								for (const row of rows) {
 									domChecks += row.checks?.length ?? 0;
-									for (const os of PLATFORM_ORDER) {
-										const st = row.cells?.[os]?.status ?? "NOT_RUN";
+									for (const target of activeTargets) {
+										const st = row.cells?.[target]?.status ?? "NOT_RUN";
 										if (st === "SKIP_ENV") continue;
 										domTotal += 1;
 										if (st === "PASS" || st === "CARRIED_OVER" || st === "WAIVED") {
@@ -973,17 +1108,16 @@ export function RcPromotionView({
 																	<span className="rc-gate-label mono">{row.gate}</span>
 																</div>
 
-																{/* 3 OS Cells */}
+																{/* Dynamic Target Cells */}
 																<div className="rc-os-cells">
-																	{PLATFORM_ORDER.map((os) => {
-																		const cell = row.cells?.[os];
+																	{activeTargets.map((target) => {
+																		const cell = row.cells?.[target];
+																		const targetLabel = formatTargetLabel(target);
 																		if (!cell) {
 																			return (
-																				<div key={os} className="rc-os-cell">
+																				<div key={target} className="rc-os-cell">
 																					<div className="rc-cell-empty mono">
-																						<span className="rc-cell-os-label">
-																							{PLATFORM_SHORT_LABELS[os]}
-																						</span>
+																						<span className="rc-cell-os-label">{targetLabel}</span>
 																						<span>— À lancer</span>
 																					</div>
 																				</div>
@@ -1001,18 +1135,18 @@ export function RcPromotionView({
 
 																		return (
 																			<div
-																				key={os}
+																				key={target}
 																				className="rc-os-cell"
 																				style={{ opacity: isDimmed ? 0.3 : 1 }}
 																			>
 																				<button
 																					type="button"
 																					className={`rc-cell-pill ${cell.status}`}
-																					title={`${PLATFORM_LABELS[os]} · ${cell.status} — ${cell.summary}`}
-																					onClick={() => setDrawerTarget({ row, os })}
+																					title={`${targetLabel} · ${cell.status} — ${cell.summary}`}
+																					onClick={() => setDrawerTarget({ row, target })}
 																				>
 																					<span className="rc-cell-os-label mono">
-																						{PLATFORM_SHORT_LABELS[os]}
+																						{targetLabel}
 																					</span>
 																					<div className="rc-cell-pill-top">
 																						<span className="rc-cell-status mono">
@@ -1026,7 +1160,7 @@ export function RcPromotionView({
 																								className={`rc-cell-sha mono ${shaBad ? "bad" : "ok"}`}
 																								title={
 																									shaBad
-																										? "SHA-256 binaire discordant !"
+																										? "SHA-256 artefact discordant !"
 																										: `SHA-256 vérifié (${cell.binarySha256.slice(0, 10)})`
 																								}
 																							>
@@ -1037,6 +1171,10 @@ export function RcPromotionView({
 																							cell.carriedOverFrom && (
 																								<span className="rc-cell-carry mono">
 																									{cell.carriedOverFrom.replace(/^.*-/, "")}
+																									{typeof cell.carryOverHops === "number" &&
+																									cell.carryOverHops > 0
+																										? ` · ×${cell.carryOverHops}`
+																										: ""}
 																								</span>
 																							)}
 																						{cell.status === "PASS" && cell.durationSec > 0 && (
@@ -1137,7 +1275,7 @@ export function RcPromotionView({
 					className="drawer-overlay"
 					role="dialog"
 					aria-modal="true"
-					aria-label={`Preuve ${drawerTarget.row.id} sur ${PLATFORM_LABELS[drawerTarget.os]}`}
+					aria-label={`Preuve ${drawerTarget.row.id} sur ${formatTargetLabel(drawerTarget.target)}`}
 				>
 					<button
 						type="button"
@@ -1149,7 +1287,7 @@ export function RcPromotionView({
 						<div className="modal-head">
 							<div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
 								<span className="tag vermilion mono">{drawerTarget.row.priority}</span>
-								<span className="tag blue">{PLATFORM_LABELS[drawerTarget.os]}</span>
+								<span className="tag blue">{formatTargetLabel(drawerTarget.target)}</span>
 								<span className="tag mono">{drawerTarget.row.id}</span>
 							</div>
 							<button type="button" className="btn btn-sm" onClick={() => setDrawerTarget(null)}>
@@ -1166,6 +1304,12 @@ export function RcPromotionView({
 								{activeDrawerCell.status}
 							</span>
 							<span className="tag mono">gate: {drawerTarget.row.gate}</span>
+							{activeDrawerCell.invalidationKind && (
+								<span className="tag amber mono">
+									{INVALIDATION_LABELS[activeDrawerCell.invalidationKind] ??
+										activeDrawerCell.invalidationKind}
+								</span>
+							)}
 							{cellHasExecutedSha(activeDrawerCell) ? (
 								<span
 									className={`tag ${activeShaMismatch ? "red" : "green"} mono`}
@@ -1181,10 +1325,10 @@ export function RcPromotionView({
 
 						<p style={{ margin: 0, color: "var(--text-2)" }}>{activeDrawerCell.summary}</p>
 
-						{campaign.expectedSha256?.[drawerTarget.os] && (
+						{campaign.expectedSha256?.[drawerTarget.target] && (
 							<div className="rc-drawer-meta mono">
-								<span>SHA-256 attendu ({PLATFORM_LABELS[drawerTarget.os]}) :</span>
-								<code>{campaign.expectedSha256[drawerTarget.os]}</code>
+								<span>SHA-256 attendu ({formatTargetLabel(drawerTarget.target)}) :</span>
+								<code>{campaign.expectedSha256[drawerTarget.target]}</code>
 							</div>
 						)}
 
@@ -1227,7 +1371,7 @@ export function RcPromotionView({
 										preload="metadata"
 										style={{ width: "100%", borderRadius: 10, background: "#000" }}
 									>
-										<track kind="captions" label={PLATFORM_LABELS[drawerTarget.os]} />
+										<track kind="captions" label={formatTargetLabel(drawerTarget.target)} />
 									</video>
 								)}
 
@@ -1336,7 +1480,7 @@ export function RcPromotionView({
 
 						<p style={{ margin: 0, color: "var(--text-3)", fontSize: 12.5 }}>
 							Scénario <strong className="mono">{drawerTarget.row.id}</strong> sur{" "}
-							<strong>{PLATFORM_LABELS[drawerTarget.os]}</strong> pour{" "}
+							<strong>{formatTargetLabel(drawerTarget.target)}</strong> pour{" "}
 							<strong className="mono">{campaign.tag}</strong>. Action humaine enregistrée via{" "}
 							<code className="mono">POST /api/v1/projects/.../waivers</code>.
 						</p>

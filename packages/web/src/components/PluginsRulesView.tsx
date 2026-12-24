@@ -5,7 +5,9 @@ import type {
 	GitHubCatalogResponse,
 	GitHubPluginStatus,
 	MaintainerOverview,
+	ProjectRcPolicy,
 	ProjectSummary,
+	RcTransferMode,
 	WorkflowMode,
 } from "../types/factory";
 
@@ -13,10 +15,12 @@ interface PluginsRulesViewProps {
 	project: ProjectSummary;
 	projects: ProjectSummary[];
 	maintainer?: MaintainerOverview;
+	rcPolicy?: ProjectRcPolicy;
 	demoMode: boolean;
 	onSyncNow: () => Promise<void>;
 	onToggleMergeSwitch: (armed: boolean) => Promise<void>;
 	onChangeWorkflowMode: (mode: WorkflowMode) => Promise<void>;
+	onUpdateRcPolicy?: (patch: Partial<ProjectRcPolicy>) => Promise<void>;
 	onImportJudgments: (items: Record<string, unknown>) => Promise<void>;
 	onActivateRepo: (repo: {
 		id: string;
@@ -42,14 +46,45 @@ function suggestProjectSlug(repo: GitHubCatalogRepo, existingProjects: ProjectSu
 		.replace(/^-+|-+$/g, "");
 }
 
+const TRANSFER_MODE_OPTIONS: Array<{
+	id: RcTransferMode;
+	label: string;
+	badge: string;
+	summary: string;
+}> = [
+	{
+		id: "strict",
+		label: "Strict (100 %)",
+		badge: "0 report",
+		summary:
+			"Tout est revérifié sur chaque RC et sur toutes les cibles. Idéal pour la RC finale avant une majeure.",
+	},
+	{
+		id: "balanced",
+		label: "Équilibré",
+		badge: "Recommandé",
+		summary:
+			"RC1 = 100 %. Dès RC2 : rejoue smoke-core, anciens échecs, scénarios touchés + tout leur domaine (isolé par cible).",
+	},
+	{
+		id: "surgical",
+		label: "Chirurgical",
+		badge: "Rapide",
+		summary:
+			"RC1 = 100 %. Dès RC2 : rejoue smoke-core, anciens échecs et uniquement les watchPaths exacts touchés (isolé par cible).",
+	},
+];
+
 export function PluginsRulesView({
 	project,
 	projects,
 	maintainer,
+	rcPolicy,
 	demoMode,
 	onSyncNow,
 	onToggleMergeSwitch,
 	onChangeWorkflowMode,
+	onUpdateRcPolicy,
 	onImportJudgments,
 	onActivateRepo,
 	onUnregisterProject,
@@ -67,6 +102,40 @@ export function PluginsRulesView({
 	const [selectedRuleName, setSelectedRuleName] = useState<string>("");
 	const [togglingSwitch, setTogglingSwitch] = useState(false);
 	const [savingMode, setSavingMode] = useState(false);
+	const [savingPolicy, setSavingPolicy] = useState(false);
+	const [policyModeDraft, setPolicyModeDraft] = useState<RcTransferMode>(
+		rcPolicy?.mode ?? "balanced",
+	);
+	const [policyHopsDraft, setPolicyHopsDraft] = useState<number>(rcPolicy?.maxCarryOverHops ?? 3);
+	const [policyGlobalsDraft, setPolicyGlobalsDraft] = useState<string>(
+		(rcPolicy?.globalInvalidatePaths ?? []).join("\n"),
+	);
+
+	useEffect(() => {
+		setPolicyModeDraft(rcPolicy?.mode ?? "balanced");
+		setPolicyHopsDraft(rcPolicy?.maxCarryOverHops ?? 3);
+		setPolicyGlobalsDraft((rcPolicy?.globalInvalidatePaths ?? []).join("\n"));
+	}, [rcPolicy]);
+
+	async function handleSaveRcPolicy(nextMode?: RcTransferMode) {
+		if (!onUpdateRcPolicy) return;
+		const modeToSave = nextMode ?? policyModeDraft;
+		if (nextMode) setPolicyModeDraft(nextMode);
+		setSavingPolicy(true);
+		try {
+			const globals = policyGlobalsDraft
+				.split(/\r?\n/)
+				.map((l) => l.trim())
+				.filter(Boolean);
+			await onUpdateRcPolicy({
+				mode: modeToSave,
+				maxCarryOverHops: Math.min(20, Math.max(0, Number(policyHopsDraft) || 0)),
+				globalInvalidatePaths: globals,
+			});
+		} finally {
+			setSavingPolicy(false);
+		}
+	}
 
 	const loadGitHubInfo = useCallback(async () => {
 		setLoadingCatalog(true);
@@ -729,6 +798,132 @@ export function PluginsRulesView({
 						</div>
 					)}
 				</article>
+			</section>
+
+			{/* 3b. Curseur de transfert des validations RC (100 % agnostique) */}
+			<section className="card-panel" aria-label="Politique de transfert des validations RC">
+				<div
+					style={{
+						display: "flex",
+						flexWrap: "wrap",
+						alignItems: "center",
+						justifyContent: "space-between",
+						gap: 10,
+						marginBottom: 12,
+					}}
+				>
+					<div>
+						<h3 style={{ margin: 0, fontSize: 15.5, color: "var(--text-hi)" }}>
+							Transfert des validations RC (Smart Carry-Over)
+						</h3>
+						<span style={{ fontSize: 12, color: "var(--text-3)" }}>
+							En RC1, 100 % des scénarios sont toujours vérifiés. Choisis le niveau de transfert dès
+							RC2+ pour <strong style={{ color: "var(--text-1)" }}>{project.name}</strong> (web,
+							mobile, desktop, API ou CLI).
+						</span>
+					</div>
+					<span className="tag blue mono">
+						Mode actif :{" "}
+						{policyModeDraft === "strict"
+							? "Strict"
+							: policyModeDraft === "surgical"
+								? "Chirurgical"
+								: "Équilibré"}
+					</span>
+				</div>
+
+				<fieldset className="rc-policy-grid fieldset-reset" aria-label="Curseur de transfert RC">
+					{TRANSFER_MODE_OPTIONS.map((opt) => {
+						const active = policyModeDraft === opt.id;
+						return (
+							<button
+								key={opt.id}
+								type="button"
+								aria-pressed={active}
+								disabled={savingPolicy}
+								className={`rc-policy-card ${active ? "active" : ""}`}
+								onClick={() => void handleSaveRcPolicy(opt.id)}
+							>
+								<div className="rc-policy-card-head">
+									<strong>{opt.label}</strong>
+									<span className={`tag ${active ? "vermilion" : ""}`}>{opt.badge}</span>
+								</div>
+								<p>{opt.summary}</p>
+							</button>
+						);
+					})}
+				</fieldset>
+
+				<div className="rc-policy-advanced">
+					<div className="field">
+						<label htmlFor="rc-policy-hops">Limite de reports consécutifs (RC max)</label>
+						<input
+							id="rc-policy-hops"
+							type="number"
+							min={0}
+							max={20}
+							value={policyHopsDraft}
+							onChange={(e) => setPolicyHopsDraft(Number(e.target.value))}
+						/>
+						<span style={{ fontSize: 11, color: "var(--text-3)" }}>
+							Au-delà de cette limite, une validation reportée repasse en STALE pour garantir un
+							re-test frais.
+						</span>
+					</div>
+
+					<div className="field">
+						<label htmlFor="rc-policy-globals">
+							Chemins critiques globaux (1 motif par ligne → ré-invalide 100 %)
+						</label>
+						<textarea
+							id="rc-policy-globals"
+							rows={3}
+							className="mono"
+							placeholder={"Cargo.lock\npackage-lock.json\nDockerfile"}
+							value={policyGlobalsDraft}
+							onChange={(e) => setPolicyGlobalsDraft(e.target.value)}
+						/>
+					</div>
+				</div>
+
+				<div
+					style={{
+						display: "flex",
+						flexWrap: "wrap",
+						alignItems: "center",
+						justifyContent: "space-between",
+						gap: 10,
+						marginTop: 12,
+					}}
+				>
+					<div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
+						<span style={{ fontSize: 11.5, color: "var(--text-3)" }}>
+							Cibles &amp; isolation (<code className="mono">parity.config.json</code>) :
+						</span>
+						{(rcPolicy?.targets ?? []).length > 0 ? (
+							(rcPolicy?.targets ?? []).map((t) => {
+								const roots = rcPolicy?.targetRoots?.[t] ?? [];
+								return (
+									<span key={t} className="tag mono" title={roots.join(", ")}>
+										{t}
+										{roots.length > 0 ? ` → ${roots[0]}` : ""}
+									</span>
+								);
+							})
+						) : (
+							<span className="tag mono">détection auto au prochain sync</span>
+						)}
+					</div>
+
+					<button
+						type="button"
+						className="btn btn-primary btn-sm"
+						disabled={savingPolicy}
+						onClick={() => void handleSaveRcPolicy()}
+					>
+						{savingPolicy ? "Enregistrement..." : "Enregistrer la politique RC"}
+					</button>
+				</div>
 			</section>
 
 			{/* 4. Règles .rusuban/ chargées depuis la branche par défaut */}

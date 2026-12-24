@@ -1,5 +1,9 @@
-import type { FeatureRecord, RcCampaignRecord } from "../durable-objects/project.js";
-import type { CloudEnv, RunnerOs, SdlcPhase, Tier, WorkflowMode } from "../types/env.js";
+import type {
+	FeatureRecord,
+	RcCampaignRecord,
+	RcTransferMode,
+} from "../durable-objects/project.js";
+import type { CloudEnv, SdlcPhase, Tier, WorkflowMode } from "../types/env.js";
 import type { ProjectSummaryDto } from "./dashboard-adapter.js";
 import { createGitHubPluginFromEnv } from "./github-runtime.js";
 
@@ -225,8 +229,9 @@ export async function cutProjectRc(
 		commitSha?: string;
 		prevTag?: string;
 		changedFiles?: string[];
-		expectedSha256?: Partial<Record<RunnerOs, string>>;
+		expectedSha256?: Record<string, string>;
 		bump?: "patch" | "minor" | "major";
+		transferMode?: RcTransferMode;
 		dispatchWorkflow?: boolean;
 	},
 ): Promise<CutRcResult> {
@@ -242,6 +247,7 @@ export async function cutProjectRc(
 		expectedSha256: input.expectedSha256 ?? {},
 		changedFiles: input.changedFiles ?? [],
 		prevTag: input.prevTag?.trim() || undefined,
+		policyMode: input.transferMode,
 	});
 
 	await ensureProjectInD1(env, input.projectId);

@@ -244,6 +244,7 @@ export interface EvidenceBundle {
 export type RcVerdict = "PROMOTE_READY" | "BLOCKED_CUT_NEXT_RC" | "NEEDS_OWNER_DECISION";
 export type RcPriority = "P0" | "P1" | "P2" | "P3";
 export type RcGateKind = "smoke-core" | "release-blocker" | "core" | "advisory";
+export type RcTransferMode = "strict" | "balanced" | "surgical";
 export type RcCellStatus =
 	| "PASS"
 	| "FAIL"
@@ -253,10 +254,18 @@ export type RcCellStatus =
 	| "WAIVED"
 	| "NOT_RUN";
 
+export interface ProjectRcPolicy {
+	mode: RcTransferMode;
+	maxCarryOverHops: number;
+	globalInvalidatePaths: string[];
+	targets: string[];
+	targetRoots: Record<string, string[]>;
+}
+
 export interface RcWaiver {
 	id: string;
 	scenarioId: string;
-	platform: RunnerOs;
+	platform: string;
 	reason: string;
 	grantedBy: string;
 	grantedAt: string;
@@ -272,10 +281,12 @@ export interface RcScenarioCheck {
 
 export interface RcMatrixCell {
 	scenarioId: string;
-	platform: RunnerOs;
+	platform: string;
 	status: RcCellStatus;
 	carriedOverFrom?: string;
+	carryOverHops?: number;
 	staleReason?: string;
+	invalidationKind?: string;
 	waiver?: RcWaiver;
 	evidenceBundleId?: string;
 	binarySha256: string;
@@ -297,7 +308,7 @@ export interface RcScenarioRow {
 	rubric?: string[];
 	platformExceptions?: Array<{ platform: string; reason: string; ruleId?: string }>;
 	assertions?: Record<string, string | number | boolean>;
-	cells: Record<RunnerOs, RcMatrixCell>;
+	cells: Record<string, RcMatrixCell>;
 }
 
 export interface RcReleaseCampaign {
@@ -309,7 +320,11 @@ export interface RcReleaseCampaign {
 	githubIssueNumber: number;
 	githubIssueUrl: string;
 	createdAt: string;
-	expectedSha256: Record<RunnerOs, string>;
+	expectedSha256: Record<string, string>;
+	targets?: string[];
+	policyMode?: RcTransferMode;
+	changedFilesCount?: number;
+	globalInvalidatedBy?: string[];
 	counts: {
 		p0Passed: number;
 		p0Total: number;
@@ -450,6 +465,7 @@ export interface DashboardOverview {
 	evidenceBundles: EvidenceBundle[];
 	releases: RcReleaseCampaign[];
 	activeReleaseTag: string;
+	rcPolicy?: ProjectRcPolicy;
 	maintainer?: MaintainerOverview;
 	fetchedAt: string;
 }
