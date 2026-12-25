@@ -237,6 +237,8 @@ export interface HoldoutScenarioRecord {
  * Holdout scenario registry, evidence bundles, waivers, and RC campaign evaluation via `@rusuban/protocol`.
  */
 export class ProjectDO extends DurableObject<CloudEnv> {
+	private lastWebhookSyncMs = 0;
+
 	constructor(ctx: DurableObjectState, env: CloudEnv) {
 		super(ctx, env);
 		this.ctx.blockConcurrencyWhile(async () => {
@@ -375,6 +377,16 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 					updated_by TEXT NOT NULL DEFAULT '',
 					updated_at TEXT NOT NULL
 				);
+				CREATE INDEX IF NOT EXISTS idx_evidence_bundles_release_tag
+					ON evidence_bundles(release_tag, created_at DESC);
+				CREATE INDEX IF NOT EXISTS idx_evidence_bundles_created_at
+					ON evidence_bundles(created_at DESC);
+				CREATE INDEX IF NOT EXISTS idx_cards_status_created_at
+					ON cards(status, created_at DESC);
+				CREATE INDEX IF NOT EXISTS idx_cards_feature_ref_status
+					ON cards(feature_ref, status);
+				CREATE INDEX IF NOT EXISTS idx_waivers_release_tag
+					ON waivers(release_tag);
 			`);
 			try {
 				this.ctx.storage.sql.exec(
@@ -458,6 +470,19 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 		);
 	}
 
+	/**
+	 * In-memory webhook sync coalescing gate (zero SQLite reads/writes).
+	 * Prevents bursts of GitHub webhooks from triggering dozens of redundant full repo syncs.
+	 */
+	claimWebhookSyncSlot(minIntervalMs = 30_000): boolean {
+		const now = Date.now();
+		if (now - this.lastWebhookSyncMs < minIntervalMs) {
+			return false;
+		}
+		this.lastWebhookSyncMs = now;
+		return true;
+	}
+
 	setParityRef(parityRef: string): void {
 		const now = new Date().toISOString();
 		this.ctx.storage.sql.exec(
@@ -536,6 +561,9 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 					: current.targets,
 			targetRoots: patch.targetRoots !== undefined ? patch.targetRoots : current.targetRoots,
 		};
+		if (JSON.stringify(next) === JSON.stringify(current)) {
+			return current;
+		}
 		const now = new Date().toISOString();
 		const existingMeta = this.getProjectMeta();
 		if (existingMeta) {
@@ -917,9 +945,95 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 
 	listFeatures(): FeatureRecord[] {
 		const rows = this.ctx.storage.sql
-			.exec<{ id: string }>("SELECT id FROM features ORDER BY updated_at DESC")
+			.exec<{
+				id: string;
+				ref: string;
+				title: string;
+				tier: Tier;
+				phase: SdlcPhase;
+				owner_agent: string;
+				branch: string;
+				summary: string;
+				ci_green: number;
+				qa_critical_passed: number;
+				rc_tag: string | null;
+				created_at: string;
+				updated_at: string;
+			}>("SELECT * FROM features ORDER BY updated_at DESC")
 			.toArray();
-		return rows.map((r) => this.getFeature(r.id)).filter((f): f is FeatureRecord => f !== null);
+		if (rows.length === 0) return [];
+
+		const meta = this.getProjectMeta();
+		const projectId = meta?.id ?? "default";
+		const workflowMode = meta?.workflowMode ?? "continuous";
+
+		const approvedByRef = new Map<string, Set<string>>();
+		const pendingByRef = new Map<string, string[]>();
+		for (const c of this.ctx.storage.sql
+			.exec<{ id: string; feature_ref: string; kind: string; status: string }>(
+				"SELECT id, feature_ref, kind, status FROM cards WHERE status IN ('approved', 'pending')",
+			)
+			.toArray()) {
+			if (c.status === "approved") {
+				let set = approvedByRef.get(c.feature_ref);
+				if (!set) {
+					set = new Set<string>();
+					approvedByRef.set(c.feature_ref, set);
+				}
+				set.add(c.kind);
+			} else if (c.status === "pending") {
+				let list = pendingByRef.get(c.feature_ref);
+				if (!list) {
+					list = [];
+					pendingByRef.set(c.feature_ref, list);
+				}
+				list.push(c.id);
+			}
+		}
+
+		const rcVerdicts = new Map<string, RcVerdict>();
+		if (rows.some((r) => Boolean(r.rc_tag))) {
+			for (const rc of this.ctx.storage.sql
+				.exec<{ tag: string; verdict: RcVerdict }>("SELECT tag, verdict FROM rc_campaigns")
+				.toArray()) {
+				rcVerdicts.set(rc.tag, rc.verdict);
+			}
+		}
+
+		return rows.map((row) => {
+			const approvedKinds = approvedByRef.get(row.ref);
+			const gateEval = evaluateFeatureGateForDo({
+				featureId: row.id,
+				projectId,
+				title: row.title,
+				tier: row.tier,
+				phase: row.phase,
+				workflowMode,
+				hasApprovedBriefCard: Boolean(approvedKinds?.has("brief")),
+				hasApprovedMockupCard: Boolean(approvedKinds?.has("mockup")),
+				hasApprovedSpecCard: Boolean(approvedKinds?.has("spec")),
+				openCardIds: pendingByRef.get(row.ref) ?? [],
+				ciGreen: row.ci_green === 1,
+				qaCriticalPassed: row.qa_critical_passed === 1,
+				rcVerdict: row.rc_tag ? rcVerdicts.get(row.rc_tag) : undefined,
+			});
+			return {
+				id: row.id,
+				ref: row.ref,
+				title: row.title,
+				tier: row.tier,
+				phase: row.phase,
+				ownerAgent: row.owner_agent,
+				branch: row.branch,
+				summary: row.summary,
+				ciGreen: row.ci_green === 1,
+				qaCriticalPassed: row.qa_critical_passed === 1,
+				rcTag: row.rc_tag ?? undefined,
+				gates: gateEval.checks,
+				createdAt: row.created_at,
+				updatedAt: row.updated_at,
+			};
+		});
 	}
 
 	private evaluateFeatureGateInternal(row: {
@@ -1098,6 +1212,42 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 		return created;
 	}
 
+	private mapCardRow(r: {
+		id: string;
+		feature_ref: string;
+		kind: DecisionCardRecord["kind"];
+		title: string;
+		context: string;
+		author_agent: string;
+		status: DecisionCardRecord["status"];
+		options_json: string;
+		preview_meta: string | null;
+		answer_decision: "approve" | "reject" | "custom" | null;
+		answer_option_id: string | null;
+		answer_note: string | null;
+		answered_by: string | null;
+		answered_at: string | null;
+		created_at: string;
+	}): DecisionCardRecord {
+		return {
+			id: r.id,
+			kind: r.kind,
+			featureRef: r.feature_ref,
+			title: r.title,
+			context: r.context,
+			authorAgent: r.author_agent,
+			createdAt: r.created_at,
+			status: r.status,
+			options: JSON.parse(r.options_json) as DecisionCardOption[],
+			previewMeta: r.preview_meta ?? undefined,
+			answerDecision: r.answer_decision ?? undefined,
+			answerOptionId: r.answer_option_id ?? undefined,
+			answerNote: r.answer_note ?? undefined,
+			answeredBy: r.answered_by ?? undefined,
+			answeredAt: r.answered_at ?? undefined,
+		};
+	}
+
 	getCard(cardId: string): DecisionCardRecord | null {
 		const r = this.ctx.storage.sql
 			.exec<{
@@ -1118,38 +1268,35 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 				created_at: string;
 			}>("SELECT * FROM cards WHERE id = ?", cardId)
 			.toArray()[0];
-		if (!r) return null;
-		return {
-			id: r.id,
-			kind: r.kind,
-			featureRef: r.feature_ref,
-			title: r.title,
-			context: r.context,
-			authorAgent: r.author_agent,
-			createdAt: r.created_at,
-			status: r.status,
-			options: JSON.parse(r.options_json) as DecisionCardOption[],
-			previewMeta: r.preview_meta ?? undefined,
-			answerDecision: r.answer_decision ?? undefined,
-			answerOptionId: r.answer_option_id ?? undefined,
-			answerNote: r.answer_note ?? undefined,
-			answeredBy: r.answered_by ?? undefined,
-			answeredAt: r.answered_at ?? undefined,
-		};
+		return r ? this.mapCardRow(r) : null;
 	}
 
 	listCards(status?: "pending" | "approved" | "rejected"): DecisionCardRecord[] {
+		type CardSqlRow = {
+			id: string;
+			feature_ref: string;
+			kind: DecisionCardRecord["kind"];
+			title: string;
+			context: string;
+			author_agent: string;
+			status: DecisionCardRecord["status"];
+			options_json: string;
+			preview_meta: string | null;
+			answer_decision: "approve" | "reject" | "custom" | null;
+			answer_option_id: string | null;
+			answer_note: string | null;
+			answered_by: string | null;
+			answered_at: string | null;
+			created_at: string;
+		};
 		const rows = status
 			? this.ctx.storage.sql
-					.exec<{ id: string }>(
-						"SELECT id FROM cards WHERE status = ? ORDER BY created_at DESC",
-						status,
-					)
+					.exec<CardSqlRow>("SELECT * FROM cards WHERE status = ? ORDER BY created_at DESC", status)
 					.toArray()
 			: this.ctx.storage.sql
-					.exec<{ id: string }>("SELECT id FROM cards ORDER BY created_at DESC")
+					.exec<CardSqlRow>("SELECT * FROM cards ORDER BY created_at DESC")
 					.toArray();
-		return rows.map((r) => this.getCard(r.id)).filter((c): c is DecisionCardRecord => c !== null);
+		return rows.map((r) => this.mapCardRow(r));
 	}
 
 	/**
@@ -1247,23 +1394,59 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 		}>,
 		options?: { replaceNonHoldout?: boolean },
 	): { count: number; pruned: number } {
+		const existingRows = this.ctx.storage.sql
+			.exec<{
+				id: string;
+				domain: string;
+				title: string;
+				priority: string;
+				gate: string;
+				mode: string;
+				watch_paths_json: string;
+				platforms_json: string;
+				holdout: number;
+				spec_json: string;
+			}>(
+				"SELECT id, domain, title, priority, gate, mode, watch_paths_json, platforms_json, holdout, spec_json FROM holdout_scenarios",
+			)
+			.toArray();
+		const existingById = new Map(existingRows.map((row) => [row.id, row]));
+
+		let changed = 0;
 		for (const s of scenarios) {
+			const watchPathsJson = JSON.stringify(s.watchPaths);
+			const platformsJson = JSON.stringify(s.platforms);
+			const holdoutInt = s.holdout === false ? 0 : 1;
+			const specJson = JSON.stringify(s.spec ?? {});
+			const prev = existingById.get(s.id);
+			if (
+				prev &&
+				prev.domain === s.domain &&
+				prev.title === s.title &&
+				prev.priority === s.priority &&
+				prev.gate === s.gate &&
+				prev.mode === s.mode &&
+				prev.watch_paths_json === watchPathsJson &&
+				prev.platforms_json === platformsJson &&
+				prev.holdout === holdoutInt &&
+				prev.spec_json === specJson
+			) {
+				continue;
+			}
 			this.upsertHoldoutScenario(s);
+			changed += 1;
 		}
 		let pruned = 0;
 		if (options?.replaceNonHoldout && scenarios.length > 0) {
 			const incomingIds = new Set(scenarios.map((s) => s.id));
-			const existing = this.ctx.storage.sql
-				.exec<{ id: string }>("SELECT id FROM holdout_scenarios WHERE holdout = 0")
-				.toArray();
-			for (const row of existing) {
-				if (!incomingIds.has(row.id)) {
+			for (const row of existingRows) {
+				if (row.holdout === 0 && !incomingIds.has(row.id)) {
 					this.ctx.storage.sql.exec("DELETE FROM holdout_scenarios WHERE id = ?", row.id);
 					pruned += 1;
 				}
 			}
 		}
-		if (scenarios.length > 0) {
+		if (changed > 0 || pruned > 0) {
 			const campaigns = this.ctx.storage.sql
 				.exec<{ tag: string }>("SELECT tag FROM rc_campaigns ORDER BY created_at ASC")
 				.toArray();
@@ -1353,6 +1536,50 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 		return bundle;
 	}
 
+	private mapEvidenceBundleRow(r: {
+		id: string;
+		project_id: string;
+		scenario_id: string;
+		title: string;
+		feature_ref: string;
+		release_tag: string;
+		platform: RunnerOs;
+		runner_name: string;
+		engine: EvidenceBundleRecord["engine"];
+		binary_sha256: string;
+		expected_sha256: string;
+		sha256_verified: number;
+		passed: number;
+		duration_sec: number;
+		artifacts_json: string;
+		mechanical_checks_json: string;
+		critical_review_json: string | null;
+		created_at: string;
+	}): EvidenceBundleRecord {
+		return {
+			id: r.id,
+			projectId: r.project_id,
+			scenarioId: r.scenario_id,
+			title: r.title,
+			featureRef: r.feature_ref,
+			releaseTag: r.release_tag,
+			platform: r.platform,
+			runnerName: r.runner_name,
+			engine: r.engine,
+			binarySha256: r.binary_sha256,
+			expectedSha256: r.expected_sha256,
+			sha256Verified: r.sha256_verified === 1,
+			passed: r.passed === 1,
+			durationSec: r.duration_sec,
+			artifacts: JSON.parse(r.artifacts_json) as EvidenceBundleRecord["artifacts"],
+			mechanicalChecks: JSON.parse(r.mechanical_checks_json) as Record<string, unknown>,
+			criticalReview: r.critical_review_json
+				? (JSON.parse(r.critical_review_json) as EvidenceBundleRecord["criticalReview"])
+				: undefined,
+			createdAt: r.created_at,
+		};
+	}
+
 	getEvidenceBundle(bundleId: string, role?: McpRole): EvidenceBundleRecord | null {
 		const r = this.ctx.storage.sql
 			.exec<{
@@ -1378,29 +1605,7 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 			.toArray()[0];
 		if (!r) return null;
 
-		const bundle: EvidenceBundleRecord = {
-			id: r.id,
-			projectId: r.project_id,
-			scenarioId: r.scenario_id,
-			title: r.title,
-			featureRef: r.feature_ref,
-			releaseTag: r.release_tag,
-			platform: r.platform,
-			runnerName: r.runner_name,
-			engine: r.engine,
-			binarySha256: r.binary_sha256,
-			expectedSha256: r.expected_sha256,
-			sha256Verified: r.sha256_verified === 1,
-			passed: r.passed === 1,
-			durationSec: r.duration_sec,
-			artifacts: JSON.parse(r.artifacts_json) as EvidenceBundleRecord["artifacts"],
-			mechanicalChecks: JSON.parse(r.mechanical_checks_json) as Record<string, unknown>,
-			criticalReview: r.critical_review_json
-				? (JSON.parse(r.critical_review_json) as EvidenceBundleRecord["criticalReview"])
-				: undefined,
-			createdAt: r.created_at,
-		};
-
+		const bundle = this.mapEvidenceBundleRow(r);
 		if (!role) return bundle;
 		const holdoutIds = new Set(
 			this.listHoldoutScenarios(false)
@@ -1411,19 +1616,37 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 	}
 
 	listEvidenceBundles(releaseTag?: string): EvidenceBundleRecord[] {
+		type EvidenceSqlRow = {
+			id: string;
+			project_id: string;
+			scenario_id: string;
+			title: string;
+			feature_ref: string;
+			release_tag: string;
+			platform: RunnerOs;
+			runner_name: string;
+			engine: EvidenceBundleRecord["engine"];
+			binary_sha256: string;
+			expected_sha256: string;
+			sha256_verified: number;
+			passed: number;
+			duration_sec: number;
+			artifacts_json: string;
+			mechanical_checks_json: string;
+			critical_review_json: string | null;
+			created_at: string;
+		};
 		const rows = releaseTag
 			? this.ctx.storage.sql
-					.exec<{ id: string }>(
-						"SELECT id FROM evidence_bundles WHERE release_tag = ? ORDER BY created_at DESC",
+					.exec<EvidenceSqlRow>(
+						"SELECT * FROM evidence_bundles WHERE release_tag = ? ORDER BY created_at DESC",
 						releaseTag,
 					)
 					.toArray()
 			: this.ctx.storage.sql
-					.exec<{ id: string }>("SELECT id FROM evidence_bundles ORDER BY created_at DESC")
+					.exec<EvidenceSqlRow>("SELECT * FROM evidence_bundles ORDER BY created_at DESC")
 					.toArray();
-		return rows
-			.map((r) => this.getEvidenceBundle(r.id))
-			.filter((b): b is EvidenceBundleRecord => b !== null);
+		return rows.map((r) => this.mapEvidenceBundleRow(r));
 	}
 
 	/**
@@ -1514,11 +1737,53 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 		githubIssueUrl?: string;
 		policyMode?: RcTransferMode;
 	}): RcCampaignRecord {
-		const now = new Date().toISOString();
 		const cleanedSha: Record<string, string> = {};
 		for (const [k, v] of Object.entries(input.expectedSha256 ?? {})) {
 			if (typeof v === "string" && v.trim()) cleanedSha[k.trim().toLowerCase()] = v.trim();
 		}
+		const expectedShaJson = JSON.stringify(cleanedSha);
+		const changedFilesJson = JSON.stringify(input.changedFiles ?? []);
+		const incomingPrevTag = input.prevTag ?? null;
+		const incomingPolicyMode = input.policyMode ?? "";
+		const incomingIssueNum = input.githubIssueNumber ?? 0;
+		const incomingIssueUrl = input.githubIssueUrl ?? "";
+
+		const existing = this.ctx.storage.sql
+			.exec<{
+				commit_sha: string;
+				expected_sha256_json: string;
+				changed_files_json: string;
+				prev_tag: string | null;
+				policy_mode: string;
+				github_issue_number: number;
+				github_issue_url: string;
+			}>(
+				"SELECT commit_sha, expected_sha256_json, changed_files_json, prev_tag, policy_mode, github_issue_number, github_issue_url FROM rc_campaigns WHERE tag = ?",
+				input.tag,
+			)
+			.toArray()[0];
+
+		if (existing) {
+			const effectivePrevTag = incomingPrevTag ?? existing.prev_tag;
+			const effectivePolicyMode = incomingPolicyMode || existing.policy_mode;
+			const effectiveIssueNum =
+				incomingIssueNum > 0 ? incomingIssueNum : existing.github_issue_number;
+			const effectiveIssueUrl = incomingIssueUrl || existing.github_issue_url;
+			if (
+				existing.commit_sha === input.commitSha &&
+				existing.expected_sha256_json === expectedShaJson &&
+				existing.changed_files_json === changedFilesJson &&
+				existing.prev_tag === effectivePrevTag &&
+				existing.policy_mode === effectivePolicyMode &&
+				existing.github_issue_number === effectiveIssueNum &&
+				existing.github_issue_url === effectiveIssueUrl
+			) {
+				const cached = this.getRcCampaign(input.tag);
+				if (cached) return cached;
+			}
+		}
+
+		const now = new Date().toISOString();
 		this.ctx.storage.sql.exec(
 			`INSERT INTO rc_campaigns (tag, project_id, commit_sha, verdict, github_issue_number, github_issue_url, expected_sha256_json, changed_files_json, prev_tag, policy_mode, created_at, updated_at)
 			 VALUES (?, ?, ?, 'NEEDS_OWNER_DECISION', ?, ?, ?, ?, ?, ?, ?, ?)
@@ -1534,12 +1799,12 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 			input.tag,
 			input.projectId,
 			input.commitSha,
-			input.githubIssueNumber ?? 0,
-			input.githubIssueUrl ?? "",
-			JSON.stringify(cleanedSha),
-			JSON.stringify(input.changedFiles ?? []),
-			input.prevTag ?? null,
-			input.policyMode ?? "",
+			incomingIssueNum,
+			incomingIssueUrl,
+			expectedShaJson,
+			changedFilesJson,
+			incomingPrevTag,
+			incomingPolicyMode,
 			now,
 			now,
 		);
@@ -1757,28 +2022,26 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 		};
 	}
 
-	getRcCampaign(tag: string): RcCampaignRecord | null {
-		const r = this.ctx.storage.sql
-			.exec<{
-				tag: string;
-				project_id: string;
-				commit_sha: string;
-				verdict: RcVerdict;
-				blocking_reasons_json: string;
-				github_issue_number: number;
-				github_issue_url: string;
-				expected_sha256_json: string;
-				changed_files_json?: string;
-				policy_mode?: string;
-				targets_json?: string;
-				global_invalidated_json?: string;
-				counts_json: string;
-				matrix_json: string;
-				created_at: string;
-			}>("SELECT * FROM rc_campaigns WHERE tag = ?", tag)
-			.toArray()[0];
-		if (!r) return null;
-		const projectPolicy = this.getRcPolicy();
+	private mapRcCampaignRow(
+		r: {
+			tag: string;
+			project_id: string;
+			commit_sha: string;
+			verdict: RcVerdict;
+			blocking_reasons_json: string;
+			github_issue_number: number;
+			github_issue_url: string;
+			expected_sha256_json: string;
+			changed_files_json?: string;
+			policy_mode?: string;
+			targets_json?: string;
+			global_invalidated_json?: string;
+			counts_json: string;
+			matrix_json: string;
+			created_at: string;
+		},
+		projectPolicy: ProjectRcPolicy,
+	): RcCampaignRecord {
 		const policyMode: RcTransferMode =
 			r.policy_mode === "strict" || r.policy_mode === "balanced" || r.policy_mode === "surgical"
 				? r.policy_mode
@@ -1811,13 +2074,53 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 		};
 	}
 
+	getRcCampaign(tag: string): RcCampaignRecord | null {
+		const r = this.ctx.storage.sql
+			.exec<{
+				tag: string;
+				project_id: string;
+				commit_sha: string;
+				verdict: RcVerdict;
+				blocking_reasons_json: string;
+				github_issue_number: number;
+				github_issue_url: string;
+				expected_sha256_json: string;
+				changed_files_json?: string;
+				policy_mode?: string;
+				targets_json?: string;
+				global_invalidated_json?: string;
+				counts_json: string;
+				matrix_json: string;
+				created_at: string;
+			}>("SELECT * FROM rc_campaigns WHERE tag = ?", tag)
+			.toArray()[0];
+		if (!r) return null;
+		return this.mapRcCampaignRow(r, this.getRcPolicy());
+	}
+
 	listRcCampaigns(): RcCampaignRecord[] {
 		const rows = this.ctx.storage.sql
-			.exec<{ tag: string }>("SELECT tag FROM rc_campaigns ORDER BY created_at DESC")
+			.exec<{
+				tag: string;
+				project_id: string;
+				commit_sha: string;
+				verdict: RcVerdict;
+				blocking_reasons_json: string;
+				github_issue_number: number;
+				github_issue_url: string;
+				expected_sha256_json: string;
+				changed_files_json?: string;
+				policy_mode?: string;
+				targets_json?: string;
+				global_invalidated_json?: string;
+				counts_json: string;
+				matrix_json: string;
+				created_at: string;
+			}>("SELECT * FROM rc_campaigns ORDER BY created_at DESC")
 			.toArray();
-		return rows
-			.map((r) => this.getRcCampaign(r.tag))
-			.filter((c): c is RcCampaignRecord => c !== null);
+		if (rows.length === 0) return [];
+		const projectPolicy = this.getRcPolicy();
+		return rows.map((r) => this.mapRcCampaignRow(r, projectPolicy));
 	}
 
 	// ── Open-Source Maintainer Engine (Merge Switch, .rusuban/ Rules, Judgments, PR/Issue Sync) ──
@@ -1872,6 +2175,10 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 			}
 		}
 		return out;
+	}
+
+	getRepoRules(repo?: string): RepoRulesBundle | null {
+		return this.loadRepoRules(repo);
 	}
 
 	private loadRepoRules(repo?: string): RepoRulesBundle | null {
@@ -1998,17 +2305,55 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 		);
 	}
 
-	private resolveCloudEvidenceStateForPr(pr: NormalizedPr): "ok" | "fail" | null {
-		const bundles = this.listEvidenceBundles();
+	private loadPrEvidenceIndex(): Map<string, "ok" | "fail"> {
+		const index = new Map<string, "ok" | "fail">();
+		const rows = this.ctx.storage.sql
+			.exec<{ feature_ref: string; binary_sha256: string; passed: number }>(
+				"SELECT feature_ref, binary_sha256, passed FROM evidence_bundles WHERE artifacts_json != '[]'",
+			)
+			.toArray();
+		const record = (key: string, passed: boolean) => {
+			if (!key) return;
+			const prev = index.get(key);
+			if (!passed) {
+				index.set(key, "fail");
+			} else if (prev !== "fail") {
+				index.set(key, "ok");
+			}
+		};
+		for (const row of rows) {
+			const passed = row.passed === 1;
+			record(row.feature_ref, passed);
+			record(row.binary_sha256, passed);
+		}
+		return index;
+	}
+
+	private resolveCloudEvidenceStateForPr(
+		pr: NormalizedPr,
+		preloadedIndex?: Map<string, "ok" | "fail">,
+	): "ok" | "fail" | null {
 		const prKey = externalItemKey(pr.repo, pr.n);
 		const prRef = `#${pr.n}`;
-		const matching = bundles.filter(
-			(b) =>
-				(b.featureRef === prRef || b.featureRef === prKey || b.binarySha256 === pr.head) &&
-				b.artifacts.length > 0,
-		);
+		if (preloadedIndex) {
+			const states = [
+				preloadedIndex.get(prRef),
+				preloadedIndex.get(prKey),
+				pr.head ? preloadedIndex.get(pr.head) : undefined,
+			].filter((s): s is "ok" | "fail" => s !== undefined);
+			if (states.length === 0) return null;
+			return states.includes("fail") ? "fail" : "ok";
+		}
+		const matching = this.ctx.storage.sql
+			.exec<{ passed: number }>(
+				"SELECT passed FROM evidence_bundles WHERE artifacts_json != '[]' AND (feature_ref = ? OR feature_ref = ? OR binary_sha256 = ?)",
+				prRef,
+				prKey,
+				pr.head ?? "",
+			)
+			.toArray();
 		if (matching.length === 0) return null;
-		if (matching.some((b) => !b.passed)) return "fail";
+		if (matching.some((b) => b.passed !== 1)) return "fail";
 		return "ok";
 	}
 
@@ -2026,28 +2371,43 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 		} | null;
 	} {
 		const now = new Date().toISOString();
-		this.ctx.storage.sql.exec(
-			`INSERT INTO repo_rules (repo, ref, tree_sha, observe_only, files_json, locks_json, errors_json, loaded_at, checked_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-			 ON CONFLICT(repo) DO UPDATE SET
-			   ref = excluded.ref,
-			   tree_sha = excluded.tree_sha,
-			   observe_only = excluded.observe_only,
-			   files_json = excluded.files_json,
-			   locks_json = excluded.locks_json,
-			   errors_json = excluded.errors_json,
-			   loaded_at = excluded.loaded_at,
-			   checked_at = excluded.checked_at`,
-			input.rules.repo,
-			input.rules.ref,
-			input.rules.treeSha,
-			input.rules.observeOnly ? 1 : 0,
-			JSON.stringify(input.rules.files),
-			input.rules.locks ? JSON.stringify(input.rules.locks) : null,
-			JSON.stringify(input.rules.errors),
-			input.rules.loadedAt,
-			input.rules.checkedAt,
-		);
+		const existingRules = this.loadRepoRules(input.rules.repo);
+		const nextFilesJson = JSON.stringify(input.rules.files);
+		const nextLocksJson = input.rules.locks ? JSON.stringify(input.rules.locks) : null;
+		const nextErrorsJson = JSON.stringify(input.rules.errors);
+		const rulesUnchanged =
+			existingRules !== null &&
+			existingRules.ref === input.rules.ref &&
+			existingRules.treeSha === input.rules.treeSha &&
+			existingRules.observeOnly === input.rules.observeOnly &&
+			JSON.stringify(existingRules.files) === nextFilesJson &&
+			(existingRules.locks ? JSON.stringify(existingRules.locks) : null) === nextLocksJson &&
+			JSON.stringify(existingRules.errors) === nextErrorsJson;
+
+		if (!rulesUnchanged) {
+			this.ctx.storage.sql.exec(
+				`INSERT INTO repo_rules (repo, ref, tree_sha, observe_only, files_json, locks_json, errors_json, loaded_at, checked_at)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+				 ON CONFLICT(repo) DO UPDATE SET
+				   ref = excluded.ref,
+				   tree_sha = excluded.tree_sha,
+				   observe_only = excluded.observe_only,
+				   files_json = excluded.files_json,
+				   locks_json = excluded.locks_json,
+				   errors_json = excluded.errors_json,
+				   loaded_at = excluded.loaded_at,
+				   checked_at = excluded.checked_at`,
+				input.rules.repo,
+				input.rules.ref,
+				input.rules.treeSha,
+				input.rules.observeOnly ? 1 : 0,
+				nextFilesJson,
+				nextLocksJson,
+				nextErrorsJson,
+				input.rules.loadedAt,
+				input.rules.checkedAt,
+			);
+		}
 		this.ctx.storage.sql.exec(
 			`INSERT INTO repo_snapshots (repo, snapshot_json, synced_at)
 			 VALUES (?, ?, ?)
@@ -2250,13 +2610,14 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 		}
 
 		const { snapshot, syncedAt } = snapEntry;
+		const prEvidenceIndex = this.loadPrEvidenceIndex();
 		const triaged = triageExternalSnapshot({
 			snapshot,
 			judgments,
 			rules,
 			armed: mergeSwitch.armed,
 			policy: { workflowMode },
-			resolveCloudEvidence: (pr) => this.resolveCloudEvidenceStateForPr(pr),
+			resolveCloudEvidence: (pr) => this.resolveCloudEvidenceStateForPr(pr, prEvidenceIndex),
 		});
 
 		const mergedRecently = snapshot.merged.slice(0, 20).map((m) => ({

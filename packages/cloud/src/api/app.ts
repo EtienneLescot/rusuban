@@ -1715,17 +1715,27 @@ export function createApiApp(options: ApiAppOptions = {}): OpenAPIHono<{
 			}
 
 			if (parsedEvent.shouldSyncRepo && matchedProjectId && plugin.auth.mode !== "unconfigured") {
-				c.executionCtx.waitUntil(
-					syncProjectWithGitHub(c.env, matchedProjectId, plugin).catch((err) => {
-						console.error(
-							JSON.stringify({
-								message: "webhook repo sync failed",
-								projectId: matchedProjectId,
-								error: err instanceof Error ? err.message : String(err),
-							}),
-						);
-					}),
-				);
+				const bypassCooldown =
+					event === "release" &&
+					(parsedEvent.action === "published" ||
+						parsedEvent.action === "released" ||
+						parsedEvent.action === "prereleased");
+				const shouldRunSync =
+					bypassCooldown ||
+					(await c.env.PROJECT_DO.getByName(matchedProjectId).claimWebhookSyncSlot(30_000));
+				if (shouldRunSync) {
+					c.executionCtx.waitUntil(
+						syncProjectWithGitHub(c.env, matchedProjectId, plugin).catch((err) => {
+							console.error(
+								JSON.stringify({
+									message: "webhook repo sync failed",
+									projectId: matchedProjectId,
+									error: err instanceof Error ? err.message : String(err),
+								}),
+							);
+						}),
+					);
+				}
 			}
 
 			await recordAuditLog(c.env, {

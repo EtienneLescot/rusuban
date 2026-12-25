@@ -388,6 +388,99 @@ function normalizePlatforms(raw: unknown, fallbackTargets: string[]): string[] {
 	return fallbackTargets.length > 0 ? [...fallbackTargets] : ["macos", "windows", "linux"];
 }
 
+function extractRcVersionPairs(prevTag: string, nextTag: string): Array<[string, string]> {
+	const prev = prevTag.trim();
+	const next = nextTag.trim();
+	if (!prev || !next || prev === next) return [];
+	const rcRegex = /(\d+\.\d+\.\d+)(?:[.\-_]rc[.\-_]?(\d+))/i;
+	const pm = rcRegex.exec(prev);
+	const nm = rcRegex.exec(next);
+	if (!pm || !nm) return [];
+	const prevXyz = pm[1];
+	const nextXyz = nm[1];
+	const prevRc = pm[2];
+	const nextRc = nm[2];
+	if (!prevXyz || !nextXyz || !prevRc || !nextRc || prevXyz !== nextXyz || prevRc === nextRc) {
+		return [];
+	}
+	const rawPairs: Array<[string, string]> = [
+		[prev, next],
+		[`${prevXyz}-rc.${prevRc}`, `${nextXyz}-rc.${nextRc}`],
+		[`${prevXyz}.rc.${prevRc}`, `${nextXyz}.rc.${nextRc}`],
+		[`${prevXyz}-rc${prevRc}`, `${nextXyz}-rc${nextRc}`],
+		[`${prevXyz}.rc${prevRc}`, `${nextXyz}.rc${nextRc}`],
+	];
+	const dedup = new Map<string, string>();
+	for (const [a, b] of rawPairs) {
+		if (a !== b && !dedup.has(a)) dedup.set(a, b);
+	}
+	return [...dedup.entries()].sort((a, b) => b[0].length - a[0].length);
+}
+
+/**
+ * Returns true iff a GitHub unified diff patch consists SOLELY of 1-for-1 release-version
+ * bumps from `prevTag` to `nextTag` within the same `X.Y.Z` RC series (e.g. `3.0.0-rc.7` -> `3.0.0-rc.8`).
+ * Any dependency bump, code edit, added/removed line, or truncated/missing patch returns false.
+ */
+export function isPureVersionBumpPatch(
+	patch: string | undefined,
+	prevTag: string | undefined,
+	nextTag: string | undefined,
+): boolean {
+	if (!patch?.trim() || !prevTag || !nextTag) return false;
+	const pairs = extractRcVersionPairs(prevTag, nextTag);
+	if (pairs.length === 0) return false;
+
+	const applyPairs = (line: string): string => {
+		let out = line;
+		for (const [from, to] of pairs) {
+			if (out.includes(from)) {
+				out = out.split(from).join(to);
+			}
+		}
+		return out;
+	};
+
+	const lines = patch.split(/\r?\n/);
+	let removed: string[] = [];
+	let added: string[] = [];
+	let totalPairs = 0;
+
+	const flushBlock = (): boolean => {
+		if (removed.length === 0 && added.length === 0) return true;
+		if (removed.length !== added.length) return false;
+		for (let i = 0; i < removed.length; i += 1) {
+			const oldLine = removed[i] ?? "";
+			const newLine = added[i] ?? "";
+			const transformed = applyPairs(oldLine);
+			if (transformed === oldLine || transformed !== newLine) {
+				return false;
+			}
+			totalPairs += 1;
+		}
+		removed = [];
+		added = [];
+		return true;
+	};
+
+	for (const line of lines) {
+		if (line.startsWith("@@") || line.startsWith(" ") || line.startsWith("\\")) {
+			if (!flushBlock()) return false;
+			continue;
+		}
+		if (line.startsWith("-") && !line.startsWith("---")) {
+			if (added.length > 0 && !flushBlock()) return false;
+			removed.push(line.slice(1));
+			continue;
+		}
+		if (line.startsWith("+") && !line.startsWith("+++")) {
+			added.push(line.slice(1));
+		}
+	}
+	if (!flushBlock()) return false;
+	return totalPairs > 0;
+}
+
 export class GitHubHostPlugin implements ScmCiPlugin {
 	readonly provider = "github" as const;
 	readonly capabilities = ["intent-source", "scm-ci"] as const;
@@ -787,14 +880,34 @@ export class GitHubHostPlugin implements ScmCiPlugin {
 			});
 	}
 
-	async compareCommitsChangedFiles(repo: string, base: string, head: string): Promise<string[]> {
+	async compareCommitsChangedFiles(
+		repo: string,
+		base: string,
+		head: string,
+		options?: { prevTag?: string; nextTag?: string },
+	): Promise<string[]> {
 		if (!base.trim() || !head.trim() || base.trim() === head.trim()) return [];
 		try {
-			const res = await this.rest<{ files?: Array<{ filename?: string }> }>(
+			const res = await this.rest<{
+				files?: Array<{ filename?: string; status?: string; patch?: string }>;
+			}>(
 				repo,
 				`/repos/${repo}/compare/${encodeURIComponent(base.trim())}...${encodeURIComponent(head.trim())}`,
 			);
-			return (res.data.files ?? []).map((f) => String(f.filename ?? "").trim()).filter(Boolean);
+			return (res.data.files ?? [])
+				.filter((f) => {
+					if (
+						options?.prevTag &&
+						options?.nextTag &&
+						f.status === "modified" &&
+						isPureVersionBumpPatch(f.patch, options.prevTag, options.nextTag)
+					) {
+						return false;
+					}
+					return true;
+				})
+				.map((f) => String(f.filename ?? "").trim())
+				.filter(Boolean);
 		} catch {
 			return [];
 		}
@@ -1182,6 +1295,17 @@ export class GitHubHostPlugin implements ScmCiPlugin {
 				| { head_branch?: string; head_sha?: string; conclusion?: string }
 				| undefined;
 			const cr = payload.check_run as { head_sha?: string; conclusion?: string } | undefined;
+			const ciConclusion =
+				wr?.conclusion ??
+				cs?.conclusion ??
+				cr?.conclusion ??
+				(typeof payload.state === "string" ? payload.state : null);
+			const isTerminalCiEvent =
+				eventType === "status"
+					? payload.state !== "pending"
+					: action
+						? action === "completed"
+						: Boolean(ciConclusion);
 			return {
 				provider: "github",
 				eventType,
@@ -1195,12 +1319,8 @@ export class GitHubHostPlugin implements ScmCiPlugin {
 					cs?.head_sha ??
 					cr?.head_sha ??
 					(typeof payload.sha === "string" ? payload.sha : null),
-				ciConclusion:
-					wr?.conclusion ??
-					cs?.conclusion ??
-					cr?.conclusion ??
-					(typeof payload.state === "string" ? payload.state : null),
-				shouldSyncRepo: Boolean(repo),
+				ciConclusion,
+				shouldSyncRepo: Boolean(repo && isTerminalCiEvent),
 			};
 		}
 
@@ -1223,6 +1343,13 @@ export class GitHubHostPlugin implements ScmCiPlugin {
 
 		if (eventType === "release") {
 			const rel = payload.release as { tag_name?: string; target_commitish?: string } | undefined;
+			const shouldSyncRelease =
+				!action ||
+				action === "published" ||
+				action === "released" ||
+				action === "prereleased" ||
+				action === "edited" ||
+				action === "deleted";
 			return {
 				provider: "github",
 				eventType,
@@ -1233,7 +1360,7 @@ export class GitHubHostPlugin implements ScmCiPlugin {
 				headBranch: rel?.tag_name ?? null,
 				headSha: rel?.target_commitish ?? null,
 				ciConclusion: null,
-				shouldSyncRepo: Boolean(repo),
+				shouldSyncRepo: Boolean(repo && shouldSyncRelease),
 			};
 		}
 

@@ -1,6 +1,10 @@
 import { generateKeyPairSync } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
-import { extractPlatformSha256FromAssets, GitHubHostPlugin } from "./client.js";
+import {
+	extractPlatformSha256FromAssets,
+	GitHubHostPlugin,
+	isPureVersionBumpPatch,
+} from "./client.js";
 import { createGitHubAppJwt } from "./jwt.js";
 import { buildGitHubAppManifest } from "./manifest.js";
 
@@ -313,5 +317,121 @@ describe("@rusuban/plugin-github", () => {
 			"assertion",
 			"assertion",
 		]);
+	});
+
+	it("filters pure same-series RC version-bump patches while keeping dependency and code diffs", async () => {
+		const prevTag = "0.0.0-native.3.0.0.rc.7";
+		const nextTag = "0.0.0-native.3.0.0.rc.8";
+
+		const pureCargoToml = `@@ -1,4 +1,4 @@
+ [workspace.package]
+-version = "3.0.0-rc.7"
++version = "3.0.0-rc.8"
+ edition = "2024"`;
+		expect(isPureVersionBumpPatch(pureCargoToml, prevTag, nextTag)).toBe(true);
+
+		const pureWorkflow = `@@ -10,4 +10,4 @@
+ inputs:
+   tag:
+-    default: "0.0.0-native.3.0.0.rc.7"
++    default: "0.0.0-native.3.0.0.rc.8"`;
+		expect(isPureVersionBumpPatch(pureWorkflow, prevTag, nextTag)).toBe(true);
+
+		const depBumpCargoLock = `@@ -40,4 +40,4 @@
+ name = "tokio"
+-version = "1.40.0"
++version = "1.41.0"`;
+		expect(isPureVersionBumpPatch(depBumpCargoLock, prevTag, nextTag)).toBe(false);
+
+		const mixedCodeEdit = `@@ -1,5 +1,6 @@
+-version = "3.0.0-rc.7"
++version = "3.0.0-rc.8"
++extra = true`;
+		expect(isPureVersionBumpPatch(mixedCodeEdit, prevTag, nextTag)).toBe(false);
+
+		// Cross-series transitions are never ignored
+		expect(
+			isPureVersionBumpPatch(
+				`@@ -1 +1 @@\n-version = "2.5.0-rc.4"\n+version = "3.0.0-rc.1"`,
+				"v2.5.0-rc.4",
+				"v3.0.0-rc.1",
+			),
+		).toBe(false);
+
+		const plugin = new GitHubHostPlugin({
+			token: "ghp_test_token",
+			fetchImpl: async () =>
+				new Response(
+					JSON.stringify({
+						files: [
+							{ filename: "crates/Cargo.toml", status: "modified", patch: pureCargoToml },
+							{
+								filename: ".github/workflows/release-native.yml",
+								status: "modified",
+								patch: pureWorkflow,
+							},
+							{ filename: "crates/Cargo.lock", status: "modified", patch: depBumpCargoLock },
+							{ filename: "native/macos/Sources/Hud.swift", status: "modified", patch: undefined },
+						],
+					}),
+					{ status: 200 },
+				),
+		});
+
+		const changed = await plugin.compareCommitsChangedFiles(
+			"getopenscreen/openscreen",
+			"abc111",
+			"def222",
+			{ prevTag, nextTag },
+		);
+		expect(changed).toEqual(["crates/Cargo.lock", "native/macos/Sources/Hud.swift"]);
+	});
+
+	it("ignores non-terminal CI webhooks and draft releases when computing shouldSyncRepo", () => {
+		const plugin = new GitHubHostPlugin({ token: "ghp_test_token" });
+		const repo = { full_name: "getopenscreen/openscreen" };
+
+		expect(
+			plugin.parseWebhookEvent("check_run", {
+				action: "in_progress",
+				repository: repo,
+				check_run: { head_sha: "abc", conclusion: null },
+			}).shouldSyncRepo,
+		).toBe(false);
+		expect(
+			plugin.parseWebhookEvent("workflow_run", {
+				action: "queued",
+				repository: repo,
+				workflow_run: { head_branch: "main", head_sha: "abc", conclusion: null },
+			}).shouldSyncRepo,
+		).toBe(false);
+		expect(
+			plugin.parseWebhookEvent("workflow_run", {
+				action: "completed",
+				repository: repo,
+				workflow_run: { head_branch: "main", head_sha: "abc", conclusion: "success" },
+			}).shouldSyncRepo,
+		).toBe(true);
+		expect(
+			plugin.parseWebhookEvent("status", {
+				repository: repo,
+				sha: "abc",
+				state: "pending",
+			}).shouldSyncRepo,
+		).toBe(false);
+		expect(
+			plugin.parseWebhookEvent("release", {
+				action: "created",
+				repository: repo,
+				release: { tag_name: "v3.0.0-rc.8" },
+			}).shouldSyncRepo,
+		).toBe(false);
+		expect(
+			plugin.parseWebhookEvent("release", {
+				action: "published",
+				repository: repo,
+				release: { tag_name: "v3.0.0-rc.8" },
+			}).shouldSyncRepo,
+		).toBe(true);
 	});
 });
