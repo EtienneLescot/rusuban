@@ -118,10 +118,10 @@ export async function syncProjectWithGitHub(
 		};
 	}
 
-	const prevState = await stub.getMaintainerState();
+	const prevRules = await stub.getRepoRules(repo);
 	const snapshot = await plugin.fetchRepoSnapshot(repo);
 	const branch = snapshot.defaultBranch || defaultBranch;
-	const rules = await plugin.readRulesFromDefaultBranch(repo, branch, prevState.rules);
+	const rules = await plugin.readRulesFromDefaultBranch(repo, branch, prevRules);
 
 	const synced = await stub.syncRepoState({
 		repo,
@@ -210,6 +210,7 @@ export async function syncProjectWithGitHub(
 						repo,
 						prevRel.targetCommitish || prevRel.tag,
 						rel.targetCommitish || rel.tag,
+						{ prevTag: prevRel.tag, nextTag: rel.tag },
 					)
 				: [];
 			await stub.startRcCampaign({

@@ -557,4 +557,102 @@ describe("Durable Objects: FleetCoordinatorDO, ProjectDO, RunDO", () => {
 		expect(text).toContain("event: acp.step");
 		expect(text).toContain("event: run.completed");
 	});
+
+	it("coalesces webhook sync bursts in memory and keeps ProjectDO batch sync idempotent", async () => {
+		const proj = cloudEnv.PROJECT_DO.getByName("proj-idempotent-1");
+		await proj.initProject({
+			id: "proj-idempotent-1",
+			name: "Idempotent Project",
+			repo: "org/idempotent",
+		});
+
+		// In-memory webhook sync cooldown prevents burst storms without SQLite I/O
+		expect(await proj.claimWebhookSyncSlot(30_000)).toBe(true);
+		expect(await proj.claimWebhookSyncSlot(30_000)).toBe(false);
+		expect(await proj.claimWebhookSyncSlot(0)).toBe(true);
+
+		const policy1 = await proj.setRcPolicy({
+			mode: "balanced",
+			targets: ["macos", "windows"],
+			targetRoots: { macos: ["native/macos"], windows: ["native/win"] },
+		});
+		const policy2 = await proj.setRcPolicy({
+			mode: "balanced",
+			targets: ["macos", "windows"],
+			targetRoots: { macos: ["native/macos"], windows: ["native/win"] },
+		});
+		expect(policy2).toEqual(policy1);
+
+		const scenarios = [
+			{
+				id: "SC-1",
+				domain: "Core",
+				title: "Core smoke",
+				priority: "P0" as const,
+				gate: "smoke-core" as const,
+				mode: "static" as const,
+				watchPaths: ["crates/**"],
+				platforms: ["macos", "windows"],
+				holdout: false,
+			},
+		];
+		expect(await proj.upsertHoldoutScenariosBatch(scenarios, { replaceNonHoldout: true })).toEqual({
+			count: 1,
+			pruned: 0,
+		});
+		// Second identical batch is a no-op write and preserves catalog cleanly
+		expect(await proj.upsertHoldoutScenariosBatch(scenarios, { replaceNonHoldout: true })).toEqual({
+			count: 1,
+			pruned: 0,
+		});
+
+		await proj.submitEvidenceBundle({
+			id: "ev-pr-7",
+			projectId: "proj-idempotent-1",
+			scenarioId: "SC-1",
+			title: "PR 7 proof",
+			featureRef: "#7",
+			releaseTag: "v1.0.0-rc.1",
+			platform: "macos",
+			runnerName: "mac-1",
+			engine: "refract",
+			binarySha256: SHA_A,
+			expectedSha256: SHA_A,
+			passed: true,
+			durationSec: 2,
+			artifacts: [
+				{
+					name: "proof.png",
+					kind: "screenshot",
+					r2Key: "evidence/proj-idempotent-1/ev-pr-7/proof.png",
+					sizeBytes: 1234,
+					sha256: SHA_A,
+				},
+			],
+			mechanicalChecks: {},
+		});
+
+		const bundles = await proj.listEvidenceBundles("v1.0.0-rc.1");
+		expect(bundles).toHaveLength(1);
+		expect(bundles[0]?.id).toBe("ev-pr-7");
+
+		const rcA = await proj.startRcCampaign({
+			projectId: "proj-idempotent-1",
+			tag: "v1.0.0-rc.1",
+			commitSha: "1111111",
+			expectedSha256: { macos: SHA_A, windows: SHA_A },
+			changedFiles: [],
+		});
+		const rcB = await proj.startRcCampaign({
+			projectId: "proj-idempotent-1",
+			tag: "v1.0.0-rc.1",
+			commitSha: "1111111",
+			expectedSha256: { macos: SHA_A, windows: SHA_A },
+			changedFiles: [],
+		});
+		expect(rcB.tag).toBe(rcA.tag);
+		expect(rcB.counts).toEqual(rcA.counts);
+		expect(await proj.listRcCampaigns()).toHaveLength(1);
+		expect(await proj.getRepoRules("org/idempotent")).toBeNull();
+	});
 });
