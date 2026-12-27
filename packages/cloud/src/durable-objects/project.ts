@@ -18,6 +18,22 @@ import {
 	triageExternalSnapshot,
 } from "@rusuban/triage";
 import {
+	type CreateNotificationChannelInput,
+	CreateNotificationChannelSchema,
+	dispatchNotificationToChannel,
+	MAX_NOTIFICATION_DELIVERIES_PER_PROJECT,
+	type NotificationChannelKind,
+	type NotificationChannelRecord,
+	type NotificationDeliveryRecord,
+	type NotificationEvent,
+	type NotificationEventType,
+	type PublicNotificationChannel,
+	toPublicNotificationChannel,
+	type UpdateNotificationChannelInput,
+	UpdateNotificationChannelSchema,
+	validateNotificationWebhookUrl,
+} from "../lib/notifications.js";
+import {
 	evaluateFeatureGateForDo,
 	evaluateRcGate,
 	filterCatalogForRole,
@@ -377,6 +393,29 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 					updated_by TEXT NOT NULL DEFAULT '',
 					updated_at TEXT NOT NULL
 				);
+				CREATE TABLE IF NOT EXISTS notification_channels (
+					id TEXT PRIMARY KEY,
+					name TEXT NOT NULL,
+					kind TEXT NOT NULL,
+					url TEXT NOT NULL,
+					secret_header TEXT,
+					events_json TEXT NOT NULL DEFAULT '[]',
+					enabled INTEGER NOT NULL DEFAULT 1,
+					created_at TEXT NOT NULL,
+					updated_at TEXT NOT NULL
+				);
+				CREATE TABLE IF NOT EXISTS notification_deliveries (
+					id TEXT PRIMARY KEY,
+					channel_id TEXT NOT NULL,
+					channel_name TEXT NOT NULL,
+					channel_kind TEXT NOT NULL,
+					event_type TEXT NOT NULL,
+					title TEXT NOT NULL,
+					status TEXT NOT NULL,
+					http_status INTEGER,
+					error TEXT,
+					delivered_at TEXT NOT NULL
+				);
 				CREATE INDEX IF NOT EXISTS idx_evidence_bundles_release_tag
 					ON evidence_bundles(release_tag, created_at DESC);
 				CREATE INDEX IF NOT EXISTS idx_evidence_bundles_created_at
@@ -387,6 +426,8 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 					ON cards(feature_ref, status);
 				CREATE INDEX IF NOT EXISTS idx_waivers_release_tag
 					ON waivers(release_tag);
+				CREATE INDEX IF NOT EXISTS idx_notification_deliveries_delivered_at
+					ON notification_deliveries(delivered_at DESC);
 			`);
 			try {
 				this.ctx.storage.sql.exec(
@@ -537,7 +578,7 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 		};
 	}
 
-	setRcPolicy(patch: Partial<ProjectRcPolicy>): ProjectRcPolicy {
+	async setRcPolicy(patch: Partial<ProjectRcPolicy>): Promise<ProjectRcPolicy> {
 		const current = this.getRcPolicy();
 		const next: ProjectRcPolicy = {
 			mode:
@@ -578,7 +619,7 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 			.exec<{ tag: string }>("SELECT tag FROM rc_campaigns ORDER BY created_at ASC")
 			.toArray();
 		for (const c of campaigns) {
-			this.evaluateRcCampaign(c.tag);
+			await this.evaluateRcCampaign(c.tag);
 		}
 		return next;
 	}
@@ -1182,7 +1223,7 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 		return this.getFeature(feat.id);
 	}
 
-	createDecisionCard(input: {
+	async createDecisionCard(input: {
 		id?: string;
 		kind: DecisionCardRecord["kind"];
 		featureRef: string;
@@ -1191,7 +1232,7 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 		authorAgent: string;
 		options: DecisionCardOption[];
 		previewMeta?: string;
-	}): DecisionCardRecord {
+	}): Promise<DecisionCardRecord> {
 		const id = input.id ?? `card_${crypto.randomUUID().slice(0, 10)}`;
 		const now = new Date().toISOString();
 		this.ctx.storage.sql.exec(
@@ -1209,6 +1250,26 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 		);
 		const created = this.getCard(id);
 		if (!created) throw new Error(`Card ${id} missing after insert`);
+
+		try {
+			const projectId = this.resolveProjectId();
+			const domain = this.env.RUSUBAN_DOMAIN || "localhost";
+			await this.dispatchProjectNotification({
+				eventType: "decision.required",
+				title: `Decision required: ${created.title}`,
+				summary: `[${created.kind}] ${created.featureRef} by ${created.authorAgent} — ${created.context.slice(0, 240)}`,
+				url: `https://${domain}/?project=${encodeURIComponent(projectId)}&card=${encodeURIComponent(created.id)}`,
+				payload: {
+					cardId: created.id,
+					kind: created.kind,
+					featureRef: created.featureRef,
+					authorAgent: created.authorAgent,
+				},
+			});
+		} catch {
+			// Best-effort outbound notification
+		}
+
 		return created;
 	}
 
@@ -1379,7 +1440,7 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 		);
 	}
 
-	upsertHoldoutScenariosBatch(
+	async upsertHoldoutScenariosBatch(
 		scenarios: Array<{
 			id: string;
 			domain: string;
@@ -1393,7 +1454,7 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 			spec?: Record<string, unknown>;
 		}>,
 		options?: { replaceNonHoldout?: boolean },
-	): { count: number; pruned: number } {
+	): Promise<{ count: number; pruned: number }> {
 		const existingRows = this.ctx.storage.sql
 			.exec<{
 				id: string;
@@ -1451,7 +1512,7 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 				.exec<{ tag: string }>("SELECT tag FROM rc_campaigns ORDER BY created_at ASC")
 				.toArray();
 			for (const c of campaigns) {
-				this.evaluateRcCampaign(c.tag);
+				await this.evaluateRcCampaign(c.tag);
 			}
 		}
 		return { count: scenarios.length, pruned };
@@ -1491,9 +1552,9 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 		return all.filter((s) => visibleIds.has(s.id));
 	}
 
-	submitEvidenceBundle(
+	async submitEvidenceBundle(
 		input: Omit<EvidenceBundleRecord, "createdAt" | "sha256Verified">,
-	): EvidenceBundleRecord {
+	): Promise<EvidenceBundleRecord> {
 		const now = new Date().toISOString();
 		const shaVerified =
 			!input.expectedSha256 ||
@@ -1533,6 +1594,16 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 
 		const bundle = this.getEvidenceBundle(input.id);
 		if (!bundle) throw new Error(`Evidence bundle ${input.id} missing after submit`);
+
+		if (input.releaseTag) {
+			const existingRc = this.ctx.storage.sql
+				.exec<{ tag: string }>("SELECT tag FROM rc_campaigns WHERE tag = ?", input.releaseTag)
+				.toArray()[0];
+			if (existingRc) {
+				await this.evaluateRcCampaign(input.releaseTag);
+			}
+		}
+
 		return bundle;
 	}
 
@@ -1653,7 +1724,7 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 	 * Human-only method invoked exclusively by `POST /api/v1/projects/:id/releases/:tag/waivers`
 	 * (FR-091). Never exposed to MCP.
 	 */
-	grantWaiver(input: {
+	async grantWaiver(input: {
 		id?: string;
 		releaseTag: string;
 		scenarioId: string;
@@ -1661,7 +1732,7 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 		reason: string;
 		grantedBy: string;
 		expiresAt?: string;
-	}): {
+	}): Promise<{
 		ok: boolean;
 		waiver?: {
 			id: string;
@@ -1673,7 +1744,7 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 			expiresAt?: string;
 		};
 		error?: string;
-	} {
+	}> {
 		const scenario = this.ctx.storage.sql
 			.exec<{ priority: RcPriority; gate: RcGateKind }>(
 				"SELECT priority, gate FROM holdout_scenarios WHERE id = ? LIMIT 1",
@@ -1710,7 +1781,7 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 			.exec<{ tag: string }>("SELECT tag FROM rc_campaigns WHERE tag = ?", input.releaseTag)
 			.toArray()[0];
 		if (existingRc) {
-			this.evaluateRcCampaign(input.releaseTag);
+			await this.evaluateRcCampaign(input.releaseTag);
 		}
 		return {
 			ok: true,
@@ -1726,7 +1797,7 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 		};
 	}
 
-	startRcCampaign(input: {
+	async startRcCampaign(input: {
 		projectId: string;
 		tag: string;
 		commitSha: string;
@@ -1736,7 +1807,7 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 		githubIssueNumber?: number;
 		githubIssueUrl?: string;
 		policyMode?: RcTransferMode;
-	}): RcCampaignRecord {
+	}): Promise<RcCampaignRecord> {
 		const cleanedSha: Record<string, string> = {};
 		for (const [k, v] of Object.entries(input.expectedSha256 ?? {})) {
 			if (typeof v === "string" && v.trim()) cleanedSha[k.trim().toLowerCase()] = v.trim();
@@ -1808,7 +1879,9 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 			now,
 			now,
 		);
-		const evaluated = this.evaluateRcCampaign(input.tag);
+		const evaluated = await this.evaluateRcCampaign(input.tag, {
+			isInitialEvaluation: !existing,
+		});
 		if (!evaluated) throw new Error(`RC campaign ${input.tag} missing after start`);
 		return evaluated;
 	}
@@ -1822,12 +1895,16 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 		return { deleted: true };
 	}
 
-	evaluateRcCampaign(tag: string): RcCampaignRecord | null {
+	async evaluateRcCampaign(
+		tag: string,
+		options?: { isInitialEvaluation?: boolean },
+	): Promise<RcCampaignRecord | null> {
 		const campaign = this.ctx.storage.sql
 			.exec<{
 				tag: string;
 				project_id: string;
 				commit_sha: string;
+				verdict: RcVerdict;
 				github_issue_number: number;
 				github_issue_url: string;
 				expected_sha256_json: string;
@@ -1838,6 +1915,7 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 			}>("SELECT * FROM rc_campaigns WHERE tag = ?", tag)
 			.toArray()[0];
 		if (!campaign) return null;
+		const previousVerdict = campaign.verdict;
 
 		const scenarios = this.listHoldoutScenarios(true);
 		const bundles = this.listEvidenceBundles(tag);
@@ -2002,6 +2080,32 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 			now,
 			tag,
 		);
+
+		if (!options?.isInitialEvaluation && previousVerdict !== evaluated.verdict) {
+			try {
+				const domain = this.env.RUSUBAN_DOMAIN || "localhost";
+				await this.dispatchProjectNotification({
+					eventType: "rc.gate_changed",
+					title: `RC gate changed (${campaign.tag}): ${previousVerdict} -> ${evaluated.verdict}`,
+					summary:
+						evaluated.blockingReasons.length > 0
+							? `Release ${campaign.tag} verdict transitioned from ${previousVerdict} to ${evaluated.verdict}. Blocking: ${evaluated.blockingReasons.slice(0, 3).join("; ")}`
+							: `Release ${campaign.tag} verdict transitioned from ${previousVerdict} to ${evaluated.verdict} (P0 ${counts.p0Passed}/${counts.p0Total}).`,
+					url: `https://${domain}/?project=${encodeURIComponent(campaign.project_id)}&release=${encodeURIComponent(campaign.tag)}`,
+					payload: {
+						tag: campaign.tag,
+						previousVerdict,
+						verdict: evaluated.verdict,
+						p0Passed: counts.p0Passed,
+						p0Total: counts.p0Total,
+						failed: counts.failed,
+						stale: counts.stale,
+					},
+				});
+			} catch {
+				// Best-effort outbound notification
+			}
+		}
 
 		return {
 			tag: campaign.tag,
@@ -2645,6 +2749,391 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 			todo: triaged.todo,
 			reconciledIntents: triaged.intents,
 			mergedRecently,
+		};
+	}
+
+	// ── Outbound Notifications (Discord / ntfy / Slack / Signed Webhook) ─────────────────────
+
+	private resolveProjectId(): string {
+		const meta = this.getProjectMeta();
+		if (meta?.id) return meta.id;
+		const idName = (this.ctx.id as { name?: string }).name;
+		return idName || "default";
+	}
+
+	private mapNotificationChannelRow(row: {
+		id: string;
+		name: string;
+		kind: NotificationChannelKind;
+		url: string;
+		secret_header: string | null;
+		events_json: string;
+		enabled: number;
+		created_at: string;
+		updated_at: string;
+	}): NotificationChannelRecord {
+		let events: NotificationEventType[] = [];
+		try {
+			const parsed = JSON.parse(row.events_json) as NotificationEventType[];
+			if (Array.isArray(parsed)) events = parsed;
+		} catch {
+			events = [];
+		}
+		return {
+			id: row.id,
+			projectId: this.resolveProjectId(),
+			name: row.name,
+			kind: row.kind,
+			url: row.url,
+			secretHeader: row.secret_header ?? undefined,
+			events,
+			enabled: row.enabled === 1,
+			createdAt: row.created_at,
+			updatedAt: row.updated_at,
+		};
+	}
+
+	private getNotificationChannelRaw(channelId: string): NotificationChannelRecord | null {
+		const row = this.ctx.storage.sql
+			.exec<{
+				id: string;
+				name: string;
+				kind: NotificationChannelKind;
+				url: string;
+				secret_header: string | null;
+				events_json: string;
+				enabled: number;
+				created_at: string;
+				updated_at: string;
+			}>("SELECT * FROM notification_channels WHERE id = ? LIMIT 1", channelId)
+			.toArray()[0];
+		return row ? this.mapNotificationChannelRow(row) : null;
+	}
+
+	listNotificationChannels(): PublicNotificationChannel[] {
+		const rows = this.ctx.storage.sql
+			.exec<{
+				id: string;
+				name: string;
+				kind: NotificationChannelKind;
+				url: string;
+				secret_header: string | null;
+				events_json: string;
+				enabled: number;
+				created_at: string;
+				updated_at: string;
+			}>("SELECT * FROM notification_channels ORDER BY created_at DESC")
+			.toArray();
+		return rows.map((row) => toPublicNotificationChannel(this.mapNotificationChannelRow(row)));
+	}
+
+	createNotificationChannel(input: CreateNotificationChannelInput): PublicNotificationChannel {
+		const parsed = CreateNotificationChannelSchema.safeParse(input);
+		if (!parsed.success) {
+			throw new Error(`Invalid notification channel: ${parsed.error.message}`);
+		}
+		const urlCheck = validateNotificationWebhookUrl(parsed.data.url);
+		if (!urlCheck.ok) {
+			throw new Error(urlCheck.error);
+		}
+		const uniqueEvents = Array.from(new Set(parsed.data.events));
+		const id = `ntf_${crypto.randomUUID().slice(0, 10)}`;
+		const now = new Date().toISOString();
+
+		this.ctx.storage.sql.exec(
+			`INSERT INTO notification_channels (id, name, kind, url, secret_header, events_json, enabled, created_at, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			id,
+			parsed.data.name,
+			parsed.data.kind,
+			urlCheck.normalizedUrl,
+			parsed.data.secretHeader ?? null,
+			JSON.stringify(uniqueEvents),
+			parsed.data.enabled ? 1 : 0,
+			now,
+			now,
+		);
+		const created = this.getNotificationChannelRaw(id);
+		if (!created) {
+			throw new Error(`Notification channel ${id} missing after insert`);
+		}
+		return toPublicNotificationChannel(created);
+	}
+
+	updateNotificationChannel(
+		channelId: string,
+		patch: UpdateNotificationChannelInput,
+	): PublicNotificationChannel | null {
+		const existing = this.getNotificationChannelRaw(channelId);
+		if (!existing) return null;
+
+		const parsed = UpdateNotificationChannelSchema.safeParse(patch);
+		if (!parsed.success) {
+			throw new Error(`Invalid notification channel update: ${parsed.error.message}`);
+		}
+
+		let nextUrl = existing.url;
+		if (parsed.data.url !== undefined) {
+			const urlCheck = validateNotificationWebhookUrl(parsed.data.url);
+			if (!urlCheck.ok) {
+				throw new Error(urlCheck.error);
+			}
+			nextUrl = urlCheck.normalizedUrl;
+		}
+
+		let nextSecret: string | null = existing.secretHeader ?? null;
+		if (parsed.data.secretHeader === null || parsed.data.secretHeader === "") {
+			nextSecret = null;
+		} else if (parsed.data.secretHeader !== undefined) {
+			nextSecret = parsed.data.secretHeader;
+		}
+
+		const nextName = parsed.data.name ?? existing.name;
+		const nextKind = parsed.data.kind ?? existing.kind;
+		const nextEvents = parsed.data.events
+			? Array.from(new Set(parsed.data.events))
+			: existing.events;
+		const nextEnabled = parsed.data.enabled ?? existing.enabled;
+		const now = new Date().toISOString();
+
+		this.ctx.storage.sql.exec(
+			`UPDATE notification_channels
+			 SET name = ?, kind = ?, url = ?, secret_header = ?, events_json = ?, enabled = ?, updated_at = ?
+			 WHERE id = ?`,
+			nextName,
+			nextKind,
+			nextUrl,
+			nextSecret,
+			JSON.stringify(nextEvents),
+			nextEnabled ? 1 : 0,
+			now,
+			channelId,
+		);
+
+		const updated = this.getNotificationChannelRaw(channelId);
+		return updated ? toPublicNotificationChannel(updated) : null;
+	}
+
+	deleteNotificationChannel(channelId: string): { deleted: boolean } {
+		const existing = this.ctx.storage.sql
+			.exec<{ id: string }>("SELECT id FROM notification_channels WHERE id = ? LIMIT 1", channelId)
+			.toArray();
+		if (existing.length === 0) return { deleted: false };
+		this.ctx.storage.sql.exec("DELETE FROM notification_channels WHERE id = ?", channelId);
+		return { deleted: true };
+	}
+
+	listNotificationDeliveries(
+		limit = MAX_NOTIFICATION_DELIVERIES_PER_PROJECT,
+	): NotificationDeliveryRecord[] {
+		const clampedLimit = Math.max(
+			1,
+			Math.min(MAX_NOTIFICATION_DELIVERIES_PER_PROJECT, Math.floor(limit || 50)),
+		);
+		const projectId = this.resolveProjectId();
+		const rows = this.ctx.storage.sql
+			.exec<{
+				id: string;
+				channel_id: string;
+				channel_name: string;
+				channel_kind: NotificationChannelKind;
+				event_type: NotificationEventType;
+				title: string;
+				status: "sent" | "failed";
+				http_status: number | null;
+				error: string | null;
+				delivered_at: string;
+			}>(
+				"SELECT * FROM notification_deliveries ORDER BY delivered_at DESC, rowid DESC LIMIT ?",
+				clampedLimit,
+			)
+			.toArray();
+		return rows.map((r) => ({
+			id: r.id,
+			projectId,
+			channelId: r.channel_id,
+			channelName: r.channel_name,
+			channelKind: r.channel_kind,
+			eventType: r.event_type,
+			title: r.title,
+			status: r.status,
+			...(r.http_status !== null ? { httpStatus: r.http_status } : {}),
+			...(r.error ? { error: r.error } : {}),
+			deliveredAt: r.delivered_at,
+		}));
+	}
+
+	private recordNotificationDeliveries(deliveries: NotificationDeliveryRecord[]): void {
+		if (deliveries.length === 0) return;
+		for (const d of deliveries) {
+			this.ctx.storage.sql.exec(
+				`INSERT INTO notification_deliveries (id, channel_id, channel_name, channel_kind, event_type, title, status, http_status, error, delivered_at)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				d.id,
+				d.channelId,
+				d.channelName,
+				d.channelKind,
+				d.eventType,
+				d.title,
+				d.status,
+				d.httpStatus ?? null,
+				d.error ?? null,
+				d.deliveredAt,
+			);
+		}
+		this.ctx.storage.sql.exec(
+			`DELETE FROM notification_deliveries
+			 WHERE id NOT IN (
+			   SELECT id FROM notification_deliveries
+			   ORDER BY delivered_at DESC, rowid DESC
+			   LIMIT ?
+			 )`,
+			MAX_NOTIFICATION_DELIVERIES_PER_PROJECT,
+		);
+	}
+
+	async testNotificationChannel(channelId: string): Promise<{
+		ok: boolean;
+		delivery?: NotificationDeliveryRecord;
+		error?: string;
+	}> {
+		const channel = this.getNotificationChannelRaw(channelId);
+		if (!channel) {
+			return { ok: false, error: `Notification channel ${channelId} not found` };
+		}
+		const projectId = this.resolveProjectId();
+		const domain = this.env.RUSUBAN_DOMAIN || "localhost";
+		const now = new Date().toISOString();
+		const eventType: NotificationEventType = channel.events[0] ?? "run.completed";
+		const event: NotificationEvent = {
+			id: `evnt_${crypto.randomUUID().slice(0, 12)}`,
+			eventType,
+			projectId,
+			title: `Rusuban Cloud test notification (${channel.name})`,
+			summary: `Test ping from Rusuban Cloud for project "${projectId}" on channel "${channel.name}" (${channel.kind}).`,
+			url: `https://${domain}/?project=${encodeURIComponent(projectId)}`,
+			payload: { test: true, channelId: channel.id, channelKind: channel.kind },
+			timestamp: now,
+		};
+
+		const result = await dispatchNotificationToChannel(channel, event);
+		const delivery: NotificationDeliveryRecord = {
+			id: `dlv_${crypto.randomUUID().slice(0, 12)}`,
+			projectId,
+			channelId: channel.id,
+			channelName: channel.name,
+			channelKind: channel.kind,
+			eventType,
+			title: event.title,
+			status: result.ok ? "sent" : "failed",
+			...(result.httpStatus !== undefined ? { httpStatus: result.httpStatus } : {}),
+			...(result.error ? { error: result.error } : {}),
+			deliveredAt: new Date().toISOString(),
+		};
+		this.recordNotificationDeliveries([delivery]);
+		return {
+			ok: result.ok,
+			delivery,
+			...(result.error ? { error: result.error } : {}),
+		};
+	}
+
+	async dispatchProjectNotification(input: {
+		eventType: NotificationEventType;
+		title: string;
+		summary: string;
+		url?: string;
+		payload?: Record<string, unknown>;
+	}): Promise<{
+		attempted: number;
+		sent: number;
+		failed: number;
+		deliveries: NotificationDeliveryRecord[];
+	}> {
+		const enabledRows = this.ctx.storage.sql
+			.exec<{
+				id: string;
+				name: string;
+				kind: NotificationChannelKind;
+				url: string;
+				secret_header: string | null;
+				events_json: string;
+				enabled: number;
+				created_at: string;
+				updated_at: string;
+			}>("SELECT * FROM notification_channels WHERE enabled = 1")
+			.toArray();
+
+		const matching = enabledRows
+			.map((row) => this.mapNotificationChannelRow(row))
+			.filter((ch) => ch.events.includes(input.eventType));
+
+		if (matching.length === 0) {
+			return { attempted: 0, sent: 0, failed: 0, deliveries: [] };
+		}
+
+		const projectId = this.resolveProjectId();
+		const domain = this.env.RUSUBAN_DOMAIN || "localhost";
+		const event: NotificationEvent = {
+			id: `evnt_${crypto.randomUUID().slice(0, 12)}`,
+			eventType: input.eventType,
+			projectId,
+			title: input.title,
+			summary: input.summary,
+			url: input.url ?? `https://${domain}/?project=${encodeURIComponent(projectId)}`,
+			payload: input.payload ?? {},
+			timestamp: new Date().toISOString(),
+		};
+
+		const settled = await Promise.allSettled(
+			matching.map((channel) => dispatchNotificationToChannel(channel, event)),
+		);
+
+		const deliveries: NotificationDeliveryRecord[] = [];
+		let sent = 0;
+		let failed = 0;
+
+		for (let i = 0; i < matching.length; i++) {
+			const channel = matching[i];
+			const outcome = settled[i];
+			if (!channel || !outcome) continue;
+
+			const res =
+				outcome.status === "fulfilled"
+					? outcome.value
+					: {
+							ok: false,
+							error:
+								outcome.reason instanceof Error
+									? outcome.reason.message
+									: "Notification dispatch rejected",
+						};
+			if (res.ok) {
+				sent += 1;
+			} else {
+				failed += 1;
+			}
+			deliveries.push({
+				id: `dlv_${crypto.randomUUID().slice(0, 12)}`,
+				projectId,
+				channelId: channel.id,
+				channelName: channel.name,
+				channelKind: channel.kind,
+				eventType: input.eventType,
+				title: input.title,
+				status: res.ok ? "sent" : "failed",
+				...(res.httpStatus !== undefined ? { httpStatus: res.httpStatus } : {}),
+				...(res.error ? { error: res.error } : {}),
+				deliveredAt: new Date().toISOString(),
+			});
+		}
+
+		this.recordNotificationDeliveries(deliveries);
+		return {
+			attempted: matching.length,
+			sent,
+			failed,
+			deliveries,
 		};
 	}
 }
