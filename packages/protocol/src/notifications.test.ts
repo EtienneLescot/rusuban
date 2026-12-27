@@ -75,6 +75,12 @@ describe("Notifications Protocol & SSRF URL Validation", () => {
 			"https://mac-studio.local/hook",
 			"https://printer.local./hook",
 			"https://local/hook",
+			"https://internal/hook",
+			"https://metadata.google.internal/hook",
+			"https://redis/hook",
+			"https://metadata/hook",
+			"https://user:pass@example.com/hook",
+			"https://token@example.com/hook",
 			"https://0.0.0.0/hook",
 			"https://0.1.2.3/hook",
 			"https://127.0.0.1/hook",
@@ -84,6 +90,8 @@ describe("Notifications Protocol & SSRF URL Validation", () => {
 			"https://0x7f000001/hook", // hex 127.0.0.1
 			"https://10.0.0.1/hook",
 			"https://10.255.255.255/hook",
+			"https://100.64.0.1/hook", // CGNAT 100.64.0.0/10
+			"https://100.127.255.254/hook",
 			"https://169.254.169.254/latest/meta-data/",
 			"https://169.254.0.1/hook",
 			"https://172.16.0.1/hook",
@@ -91,6 +99,9 @@ describe("Notifications Protocol & SSRF URL Validation", () => {
 			"https://172.31.255.255/hook",
 			"https://192.168.0.1/hook",
 			"https://192.168.255.254/hook",
+			"https://224.0.0.1/hook", // multicast
+			"https://240.0.0.1/hook", // reserved
+			"https://255.255.255.255/hook", // broadcast
 			"https://[::]/hook",
 			"https://[::1]/hook",
 			"https://[0:0:0:0:0:0:0:1]/hook",
@@ -108,6 +119,7 @@ describe("Notifications Protocol & SSRF URL Validation", () => {
 			"https://[0:0:0:0:0:ffff:127.0.0.1]/hook",
 			"https://[::ffff:8.8.8.8]/hook",
 			"https://[64:ff9b::127.0.0.1]/hook",
+			"https://[64:ff9b::100.64.0.1]/hook",
 			"https://[::127.0.0.1]/hook",
 		];
 

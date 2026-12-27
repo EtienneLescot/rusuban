@@ -2,6 +2,10 @@
 	"extends": "../../tsconfig.base.json",
 	"compilerOptions": {
 		"types": ["@cloudflare/workers-types", "@cloudflare/vitest-plugin/types", "vitest/globals"],
+		"paths": {
+			"@rusuban/protocol": ["../protocol/dist/index.d.ts"],
+			"@rusuban/protocol/*": ["../protocol/dist/*.d.ts"]
+		},
 		"noEmit": true
 	},
 	"include": ["vitest.config.ts", "src/**/*.ts", "test/**/*.ts"],

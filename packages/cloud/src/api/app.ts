@@ -6,7 +6,10 @@ import {
 	signUploadToken,
 	verifyGitHubWebhookSignature,
 } from "../lib/crypto.js";
-import { buildLiveDashboardOverview } from "../lib/dashboard-adapter.js";
+import {
+	buildLiveDashboardOverview,
+	type DashboardRunSummaryDto,
+} from "../lib/dashboard-adapter.js";
 import {
 	createGitHubPluginFromEnv,
 	findProjectIdByRepo,
@@ -17,14 +20,17 @@ import {
 	syncProjectWithGitHub,
 } from "../lib/github-runtime.js";
 import {
-	CreateNotificationChannelSchema,
-	UpdateNotificationChannelSchema,
+	CreateNotificationChannelInputSchema,
+	NOTIFICATION_CHANNEL_KINDS,
+	NOTIFICATION_EVENT_KINDS,
+	UpdateNotificationChannelInputSchema,
 	validateNotificationWebhookUrl,
 } from "../lib/notifications.js";
 import {
 	createProjectFeature,
 	cutProjectRc,
 	ensureProjectInD1,
+	listProjectRuns,
 	listRegisteredProjects,
 	registerProject,
 	unregisterProject,
@@ -219,6 +225,8 @@ export function createApiApp(options: ApiAppOptions = {}): OpenAPIHono<{
 				maintainerState,
 				rcPolicy,
 				acpConfig,
+				projectRuns,
+				d1Runs,
 			] = await Promise.all([
 				projectStub.getProjectMeta(),
 				projectStub.listFeatures(),
@@ -229,7 +237,20 @@ export function createApiApp(options: ApiAppOptions = {}): OpenAPIHono<{
 				projectStub.getMaintainerState(),
 				projectStub.getRcPolicy(),
 				projectStub.getAcpConfig(),
+				projectStub.listRuns(50),
+				listProjectRuns(c.env, projectId, 50),
 			]);
+
+			const mergedRunsMap = new Map<string, DashboardRunSummaryDto>();
+			for (const r of d1Runs) {
+				mergedRunsMap.set(r.id, { ...r, summary: r.summary ?? {} });
+			}
+			for (const r of projectRuns) {
+				mergedRunsMap.set(r.id, r);
+			}
+			const runs = Array.from(mergedRunsMap.values())
+				.sort((a, b) => (b.startedAt > a.startedAt ? 1 : b.startedAt < a.startedAt ? -1 : 0))
+				.slice(0, 50);
 
 			const d1Match = registeredProjects.find((p) => p.id === projectId);
 			const projectSummary = meta ??
@@ -255,6 +276,7 @@ export function createApiApp(options: ApiAppOptions = {}): OpenAPIHono<{
 					features,
 					cards,
 					runners,
+					runs,
 					campaigns,
 					rawBundles,
 					activeReleaseTag,
@@ -1938,6 +1960,25 @@ export function createApiApp(options: ApiAppOptions = {}): OpenAPIHono<{
 
 	// ── Project Outbound Notifications (Discord / ntfy / Slack / Webhook) ────────────────────
 
+	// OpenAPI 3.1 route schemas (Zod v4 for @hono/zod-openapi); runtime SSOT validation uses
+	// `@rusuban/protocol`'s `CreateNotificationChannelInputSchema` / `UpdateNotificationChannelInputSchema`.
+	const OpenApiCreateNotificationChannelBody = z.object({
+		name: z.string().trim().min(1).max(120),
+		kind: z.enum(NOTIFICATION_CHANNEL_KINDS),
+		url: z.string().trim().min(1).max(2048),
+		secretHeader: z.string().trim().min(1).max(1024).optional(),
+		events: z.array(z.enum(NOTIFICATION_EVENT_KINDS)).min(1),
+		enabled: z.boolean().default(true),
+	});
+	const OpenApiUpdateNotificationChannelBody = z.object({
+		name: z.string().trim().min(1).max(120).optional(),
+		kind: z.enum(NOTIFICATION_CHANNEL_KINDS).optional(),
+		url: z.string().trim().min(1).max(2048).optional(),
+		secretHeader: z.string().trim().max(1024).nullable().optional(),
+		events: z.array(z.enum(NOTIFICATION_EVENT_KINDS)).min(1).optional(),
+		enabled: z.boolean().optional(),
+	});
+
 	app.openapi(
 		createRoute({
 			method: "get",
@@ -1973,7 +2014,7 @@ export function createApiApp(options: ApiAppOptions = {}): OpenAPIHono<{
 				body: {
 					content: {
 						"application/json": {
-							schema: CreateNotificationChannelSchema,
+							schema: OpenApiCreateNotificationChannelBody,
 						},
 					},
 				},
@@ -1991,14 +2032,20 @@ export function createApiApp(options: ApiAppOptions = {}): OpenAPIHono<{
 			const denied = await requireHumanOrCi(c);
 			if (denied) return denied;
 			const { projectId } = c.req.valid("param");
-			const body = c.req.valid("json");
+			const rawBody = c.req.valid("json");
 			const principal = c.get("principal");
-			const urlCheck = validateNotificationWebhookUrl(body.url);
+			const urlCheck = validateNotificationWebhookUrl(rawBody.url);
 			if (!urlCheck.ok) {
 				return c.json({ error: urlCheck.error }, 400);
 			}
+			const parsed = CreateNotificationChannelInputSchema.safeParse(rawBody);
+			if (!parsed.success) {
+				return c.json({ error: parsed.error.message }, 400);
+			}
 			try {
-				const channel = await c.env.PROJECT_DO.getByName(projectId).createNotificationChannel(body);
+				const channel = await c.env.PROJECT_DO.getByName(projectId).createNotificationChannel(
+					parsed.data,
+				);
 				await recordAuditLog(c.env, {
 					projectId,
 					actor: principal?.actor ?? "unknown",
@@ -2031,7 +2078,7 @@ export function createApiApp(options: ApiAppOptions = {}): OpenAPIHono<{
 				body: {
 					content: {
 						"application/json": {
-							schema: UpdateNotificationChannelSchema,
+							schema: OpenApiUpdateNotificationChannelBody,
 						},
 					},
 				},
@@ -2050,18 +2097,22 @@ export function createApiApp(options: ApiAppOptions = {}): OpenAPIHono<{
 			const denied = await requireHumanOrCi(c);
 			if (denied) return denied;
 			const { projectId, channelId } = c.req.valid("param");
-			const body = c.req.valid("json");
+			const rawBody = c.req.valid("json");
 			const principal = c.get("principal");
-			if (body.url !== undefined) {
-				const urlCheck = validateNotificationWebhookUrl(body.url);
+			if (rawBody.url !== undefined) {
+				const urlCheck = validateNotificationWebhookUrl(rawBody.url);
 				if (!urlCheck.ok) {
 					return c.json({ error: urlCheck.error }, 400);
 				}
 			}
+			const parsed = UpdateNotificationChannelInputSchema.safeParse(rawBody);
+			if (!parsed.success) {
+				return c.json({ error: parsed.error.message }, 400);
+			}
 			try {
 				const channel = await c.env.PROJECT_DO.getByName(projectId).updateNotificationChannel(
 					channelId,
-					body,
+					parsed.data,
 				);
 				if (!channel) {
 					return c.json({ error: `Notification channel ${channelId} not found` }, 404);

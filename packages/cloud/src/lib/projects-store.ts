@@ -4,7 +4,7 @@ import type {
 	RcTransferMode,
 } from "../durable-objects/project.js";
 import type { CloudEnv, SdlcPhase, Tier, WorkflowMode } from "../types/env.js";
-import type { ProjectSummaryDto } from "./dashboard-adapter.js";
+import type { DashboardRunSummaryDto, ProjectSummaryDto } from "./dashboard-adapter.js";
 import { createGitHubPluginFromEnv } from "./github-runtime.js";
 
 export function normalizeProjectSlug(raw: string): string {
@@ -13,6 +13,65 @@ export function normalizeProjectSlug(raw: string): string {
 		.toLowerCase()
 		.replace(/[^a-z0-9_-]+/g, "-")
 		.replace(/^-+|-+$/g, "");
+}
+
+export async function listProjectRuns(
+	env: CloudEnv,
+	projectId: string,
+	limit = 50,
+): Promise<DashboardRunSummaryDto[]> {
+	const clampedLimit = Math.max(1, Math.min(100, Math.floor(limit || 50)));
+	try {
+		const res = await env.DB.prepare(
+			`SELECT id, project_id, feature_ref, runner_id, engine, title, status, satisfaction_score, duration_sec, summary_json, started_at, finished_at
+			 FROM runs
+			 WHERE project_id = ?
+			 ORDER BY started_at DESC
+			 LIMIT ?`,
+		)
+			.bind(projectId, clampedLimit)
+			.all<{
+				id: string;
+				project_id: string;
+				feature_ref: string;
+				runner_id: string | null;
+				engine: DashboardRunSummaryDto["engine"];
+				title: string;
+				status: DashboardRunSummaryDto["status"];
+				satisfaction_score: number | null;
+				duration_sec: number;
+				summary_json: string | null;
+				started_at: string;
+				finished_at: string | null;
+			}>();
+		return (res.results ?? []).map((r) => {
+			let summary: Record<string, unknown> = {};
+			try {
+				const parsed = JSON.parse(r.summary_json ?? "{}") as Record<string, unknown>;
+				if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+					summary = parsed;
+				}
+			} catch {
+				summary = {};
+			}
+			return {
+				id: r.id,
+				projectId: r.project_id,
+				featureRef: r.feature_ref,
+				...(r.runner_id ? { runnerId: r.runner_id } : {}),
+				engine: r.engine,
+				title: r.title,
+				status: r.status,
+				...(r.satisfaction_score !== null ? { satisfactionScore: r.satisfaction_score } : {}),
+				durationSec: r.duration_sec,
+				summary,
+				startedAt: r.started_at,
+				...(r.finished_at ? { finishedAt: r.finished_at } : {}),
+			};
+		});
+	} catch {
+		return [];
+	}
 }
 
 export async function listRegisteredProjects(env: CloudEnv): Promise<ProjectSummaryDto[]> {

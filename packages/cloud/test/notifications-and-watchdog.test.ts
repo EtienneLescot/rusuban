@@ -112,24 +112,23 @@ describe("Notifications Library (SSRF validation, masking, provider formatting)"
 		const discordMasked = maskNotificationWebhookUrl(
 			"https://discord.com/api/webhooks/987654321/SuperSecretTokenXYZ",
 		);
-		expect(discordMasked).toBe("https://discord.com/api/webhooks/****");
+		expect(discordMasked).toBe("https://discord.com/api/webhooks/987654321/***");
 		expect(discordMasked).not.toContain("SuperSecretTokenXYZ");
-		expect(discordMasked).not.toContain("987654321");
 
 		const slackMasked = maskNotificationWebhookUrl(
 			"https://hooks.slack.com/services/T111/B222/MySlackSecret",
 		);
-		expect(slackMasked).toBe("https://hooks.slack.com/services/****");
+		expect(slackMasked).toBe("https://hooks.slack.com/services/***");
 		expect(slackMasked).not.toContain("MySlackSecret");
 
 		const ntfyMasked = maskNotificationWebhookUrl("https://ntfy.sh/my-private-topic-999");
-		expect(ntfyMasked).toBe("https://ntfy.sh/****");
+		expect(ntfyMasked).toBe("https://ntfy.sh/***");
 		expect(ntfyMasked).not.toContain("my-private-topic-999");
 
 		const webhookMasked = maskNotificationWebhookUrl(
 			"https://example.com/hooks/secret-token-value?apiKey=topsecret",
 		);
-		expect(webhookMasked).toBe("https://example.com/hooks/****");
+		expect(webhookMasked).toBe("https://example.com/hooks/***");
 		expect(webhookMasked).not.toContain("secret-token-value");
 		expect(webhookMasked).not.toContain("topsecret");
 	});
@@ -320,7 +319,48 @@ describe("RunDO Stall Watchdog, Reactive waitForEvent, run_wait / run_cancel & N
 			"https://alerts.example.test/hooks/stall-secret",
 		);
 		const deliveries = await proj.listNotificationDeliveries(10);
-		expect(deliveries.some((d) => d.eventType === "run.stalled" && d.status === "sent")).toBe(true);
+		expect(
+			deliveries.some(
+				(d) =>
+					d.eventType === "run.stalled" &&
+					d.status === "sent" &&
+					d.kind === "webhook" &&
+					Boolean(d.createdAt),
+			),
+		).toBe(true);
+
+		// Confirm ProjectDO run mirror & GET /api/v1/dashboard/overview expose the STALLED run
+		const projectRuns = await proj.listRuns(20);
+		expect(
+			projectRuns.some(
+				(r) => r.id === runId && r.status === "STALLED" && Boolean(r.summary.reason),
+			),
+		).toBe(true);
+
+		const overviewRes = await SELF.fetch(
+			`https://cloud.example.test/api/v1/dashboard/overview?project=${projectId}`,
+			{
+				headers: {
+					"CF-Access-Client-Id": cloudEnv.CF_ACCESS_CLIENT_ID ?? "",
+					"CF-Access-Client-Secret": cloudEnv.CF_ACCESS_CLIENT_SECRET ?? "",
+				},
+			},
+		);
+		expect(overviewRes.status).toBe(200);
+		const overviewJson = (await overviewRes.json()) as {
+			runs: Array<{ id: string; status: string; summary?: Record<string, unknown> }>;
+		};
+		expect(
+			overviewJson.runs.some(
+				(r) => r.id === runId && r.status === "STALLED" && Boolean(r.summary?.reason),
+			),
+		).toBe(true);
+
+		// Confirm operator can explicitly cancel a STALLED run -> status transitions to cancelled
+		const cancelledAfterStall = await runStub.cancelRun("operator_cleared_stall");
+		expect(cancelledAfterStall?.status).toBe("cancelled");
+		const runsAfterCancel = await proj.listRuns(20);
+		expect(runsAfterCancel.find((r) => r.id === runId)?.status).toBe("cancelled");
 	});
 
 	it("resets last_activity_at on appendEvent and runner run.progress so active runs do NOT stall", async () => {
@@ -683,10 +723,10 @@ describe("RunDO Stall Watchdog, Reactive waitForEvent, run_wait / run_cancel & N
 		expect(createdText).not.toContain("super-secret-header");
 		const createdJson = JSON.parse(createdText) as {
 			ok: boolean;
-			channel: { id: string; maskedUrl: string; hasSecretHeader: boolean; enabled: boolean };
+			channel: { id: string; maskedUrl: string; hasSecret: boolean; enabled: boolean };
 		};
-		expect(createdJson.channel.maskedUrl).toBe("https://discord.com/api/webhooks/****");
-		expect(createdJson.channel.hasSecretHeader).toBe(true);
+		expect(createdJson.channel.maskedUrl).toBe("https://discord.com/api/webhooks/123456789/***");
+		expect(createdJson.channel.hasSecret).toBe(true);
 		const channelId = createdJson.channel.id;
 
 		// 3. GET list + PATCH update + MCP notifications_list never expose raw secret

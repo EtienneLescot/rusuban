@@ -32,9 +32,13 @@ function getBlockedIpv4Reason(octets: [number, number, number, number]): string 
 	if (a === 0) return "unspecified IPv4 address (0.0.0.0/8) is not allowed";
 	if (a === 127) return "loopback IPv4 address (127.0.0.0/8) is not allowed";
 	if (a === 10) return "private IPv4 address (10.0.0.0/8) is not allowed";
+	if (a === 100 && b >= 64 && b <= 127) {
+		return "carrier-grade NAT IPv4 address (100.64.0.0/10) is not allowed";
+	}
 	if (a === 169 && b === 254) return "link-local IPv4 address (169.254.0.0/16) is not allowed";
 	if (a === 172 && b >= 16 && b <= 31) return "private IPv4 address (172.16.0.0/12) is not allowed";
 	if (a === 192 && b === 168) return "private IPv4 address (192.168.0.0/16) is not allowed";
+	if (a >= 224) return "multicast or reserved IPv4 address (224.0.0.0/4+) is not allowed";
 	return null;
 }
 
@@ -127,11 +131,14 @@ function getBlockedIpv6Reason(groups: number[]): string | null {
 /**
  * Validates an outbound notification webhook URL against SSRF and insecure-scheme risks:
  * - Requires `https:` only (blocks `http:`, `file:`, `javascript:`, etc.)
- * - Blocks loopback, private, link-local, `.local`, unspecified, and IPv4-mapped IPv6 hosts
+ * - Rejects embedded userinfo credentials (`https://user:pass@...`)
+ * - Blocks loopback, private (RFC1918), CGNAT (100.64.0.0/10), link-local / cloud metadata,
+ *   multicast/reserved, `.local`, `.internal`, single-label intranet hosts, unspecified,
+ *   and private / link-local / IPv4-mapped IPv6 hosts
  */
 export function validateNotificationWebhookUrl(
 	rawUrl: string,
-): { ok: true; url: URL } | { ok: false; error: string } {
+): { ok: true; url: URL; normalizedUrl: string } | { ok: false; error: string } {
 	const trimmed = rawUrl.trim();
 	if (!trimmed) {
 		return { ok: false, error: "Notification webhook URL must not be empty." };
@@ -151,6 +158,13 @@ export function validateNotificationWebhookUrl(
 		};
 	}
 
+	if (parsed.username || parsed.password) {
+		return {
+			ok: false,
+			error: "Notification webhook URL must not contain embedded credentials.",
+		};
+	}
+
 	const rawHost = parsed.hostname.toLowerCase();
 	if (!rawHost) {
 		return { ok: false, error: "Notification webhook URL must include a hostname." };
@@ -167,6 +181,9 @@ export function validateNotificationWebhookUrl(
 	if (host === "local" || host.endsWith(".local")) {
 		return { ok: false, error: `Blocked local network hostname "${host}".` };
 	}
+	if (host === "internal" || host.endsWith(".internal")) {
+		return { ok: false, error: `Blocked internal hostname "${host}".` };
+	}
 
 	if (host.startsWith("[") && host.endsWith("]")) {
 		const groups = parseIpv6Groups(host.slice(1, -1));
@@ -177,7 +194,7 @@ export function validateNotificationWebhookUrl(
 		if (blockedReason) {
 			return { ok: false, error: `Blocked host "${host}": ${blockedReason}.` };
 		}
-		return { ok: true, url: parsed };
+		return { ok: true, url: parsed, normalizedUrl: parsed.toString() };
 	}
 
 	const ipv4 = parseIpv4Octets(host);
@@ -186,9 +203,22 @@ export function validateNotificationWebhookUrl(
 		if (blockedReason) {
 			return { ok: false, error: `Blocked host "${host}": ${blockedReason}.` };
 		}
+		return { ok: true, url: parsed, normalizedUrl: parsed.toString() };
 	}
 
-	return { ok: true, url: parsed };
+	if (host.includes(":")) {
+		return { ok: false, error: `Invalid host "${host}".` };
+	}
+
+	// Reject single-label intranet hostnames (e.g. "metadata", "redis")
+	if (!host.includes(".")) {
+		return {
+			ok: false,
+			error: `Notification webhook URL must use a public fully-qualified domain ("${host}").`,
+		};
+	}
+
+	return { ok: true, url: parsed, normalizedUrl: parsed.toString() };
 }
 
 /**
@@ -247,6 +277,7 @@ export const NotificationWebhookUrlSchema = z
 	.string()
 	.trim()
 	.min(1, "Notification webhook URL is required")
+	.max(2048, "Notification webhook URL must not exceed 2048 characters")
 	.superRefine((rawUrl, ctx) => {
 		const check = validateNotificationWebhookUrl(rawUrl);
 		if (!check.ok) {
@@ -265,7 +296,7 @@ export const NotificationChannelConfigSchema = z.object({
 	url: NotificationWebhookUrlSchema,
 	events: z.array(NotificationEventKindSchema).default([...NOTIFICATION_EVENT_KINDS]),
 	enabled: z.boolean().default(true),
-	secretHeader: z.string().min(1).max(512).optional(),
+	secretHeader: z.string().min(1).max(1024).optional(),
 	createdAt: IsoDateTimeSchema,
 	updatedAt: IsoDateTimeSchema,
 });
@@ -312,7 +343,7 @@ export const CreateNotificationChannelInputSchema = z.object({
 		.min(1)
 		.default([...NOTIFICATION_EVENT_KINDS]),
 	enabled: z.boolean().default(true),
-	secretHeader: z.string().min(1).max(512).optional(),
+	secretHeader: z.string().trim().min(1).max(1024).optional(),
 });
 export type CreateNotificationChannelInput = z.infer<typeof CreateNotificationChannelInputSchema>;
 
@@ -322,7 +353,7 @@ export const UpdateNotificationChannelInputSchema = z.object({
 	url: NotificationWebhookUrlSchema.optional(),
 	events: z.array(NotificationEventKindSchema).min(1).optional(),
 	enabled: z.boolean().optional(),
-	secretHeader: z.string().min(1).max(512).nullable().optional(),
+	secretHeader: z.string().trim().max(1024).nullable().optional(),
 });
 export type UpdateNotificationChannelInput = z.infer<typeof UpdateNotificationChannelInputSchema>;
 

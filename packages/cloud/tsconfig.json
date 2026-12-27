@@ -4,6 +4,10 @@
 		"rootDir": ".",
 		"outDir": "dist",
 		"types": ["@cloudflare/workers-types", "node"],
+		"paths": {
+			"@rusuban/protocol": ["../protocol/dist/index.d.ts"],
+			"@rusuban/protocol/*": ["../protocol/dist/*.d.ts"]
+		},
 		"noEmit": true
 	},
 	"include": ["cloudflare.config.ts", "src/**/*.ts"],
