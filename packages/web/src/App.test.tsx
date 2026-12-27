@@ -505,5 +505,99 @@ describe("@rusuban/web Dashboard", () => {
 		fireEvent.click(screen.getByRole("button", { name: /Release Train/i }));
 		fireEvent.click(screen.getByRole("button", { name: /Armer les merges serveur/i }));
 		expect(await screen.findByText(/Merges ARMÉS/i)).toBeInTheDocument();
+
+		// Notifications & Alertes panel is integrated inside Plugins & Règles
+		expect(screen.getByText(/Notifications & Alertes/i)).toBeInTheDocument();
+		const channelsSection = screen.getByRole("region", { name: "Canaux configurés" });
+		expect(await within(channelsSection).findByText("Discord #rusuban-alerts")).toBeInTheDocument();
+	});
+
+	it("renders STALLED run badges cleanly and cancels a stalled run in Workflow and Runners views", async () => {
+		render(<App />);
+		await waitReady();
+
+		// Demo overview includes a STALLED run attached to FEAT-412
+		const stalledBadges = screen.getAllByText("STALLED");
+		expect(stalledBadges.length).toBeGreaterThanOrEqual(1);
+		expect(stalledBadges[0]).toHaveClass("tag", "stalled");
+
+		const cancelBtn = screen.getByRole("button", {
+			name: "Annuler le run run-win-stalled-902",
+		});
+		fireEvent.click(cancelBtn);
+
+		expect(await screen.findByText(/Run run-win-stalled-902 annulé/i)).toBeInTheDocument();
+		await waitFor(() => {
+			expect(
+				screen.queryByRole("button", { name: "Annuler le run run-win-stalled-902" }),
+			).not.toBeInTheDocument();
+		});
+		expect(screen.getByText("Annulé")).toBeInTheDocument();
+	});
+
+	it("calls POST /api/v1/runs/:runId/cancel and refreshes state in live mode from Runners view", async () => {
+		let cancelled = false;
+		const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			if (url.includes("/api/v1/dashboard/overview")) {
+				const base = buildDemoOverview("openscreen", "v2.6.0-rc.2");
+				const liveData: DashboardOverview = {
+					...base,
+					mode: "live",
+					runs: (base.runs ?? []).map((r) =>
+						cancelled && r.id === "run-win-stalled-902" ? { ...r, status: "cancelled" } : r,
+					),
+				};
+				return new Response(JSON.stringify(liveData), {
+					status: 200,
+					headers: { "Content-Type": "application/json" },
+				});
+			}
+			if (url.endsWith("/api/v1/runs/run-win-stalled-902/cancel") && init?.method === "POST") {
+				cancelled = true;
+				return new Response(
+					JSON.stringify({
+						ok: true,
+						run: {
+							id: "run-win-stalled-902",
+							projectId: "openscreen",
+							featureRef: "FEAT-412",
+							runnerId: "win-qa-vm-01",
+							engine: "e2e-computer-use",
+							title: "E2E WGC — Capture & rapid-seek Windows QA VM",
+							status: "cancelled",
+							durationSec: 492,
+							startedAt: "2026-12-23T09:59:10Z",
+							finishedAt: "2026-12-27T10:55:00Z",
+						},
+					}),
+					{ status: 200, headers: { "Content-Type": "application/json" } },
+				);
+			}
+			return new Response("Not Found", { status: 404 });
+		});
+		vi.stubGlobal("fetch", fetchMock);
+
+		render(<App />);
+		await waitFor(() => {
+			expect(screen.getByText("Cloud Live")).toBeInTheDocument();
+		});
+
+		fireEvent.click(screen.getByRole("link", { name: /Runners & machines de dev/i }));
+		expect(screen.getByText("STALLED")).toHaveClass("tag", "stalled");
+
+		fireEvent.click(screen.getByRole("button", { name: "Annuler le run run-win-stalled-902" }));
+
+		await waitFor(() => {
+			expect(
+				screen.queryByRole("button", { name: "Annuler le run run-win-stalled-902" }),
+			).not.toBeInTheDocument();
+		});
+
+		const cancelCall = fetchMock.mock.calls.find(([u]) =>
+			String(u).endsWith("/api/v1/runs/run-win-stalled-902/cancel"),
+		);
+		expect(cancelCall).toBeDefined();
+		expect(cancelCall?.[1]?.method).toBe("POST");
 	});
 });

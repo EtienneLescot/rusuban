@@ -1,11 +1,25 @@
 import { useState } from "react";
 import type { CreateEnrollTokenPayload } from "../api/client";
-import type { EnrollTokenResponse, RunnerNode, RunnerOs, TrustMode } from "../types/factory";
+import {
+	formatDurationShort,
+	formatRunStatusLabel,
+	getRunStatusTagClass,
+	isRunCancellable,
+} from "../lib/runStatus";
+import type {
+	EnrollTokenResponse,
+	RunnerNode,
+	RunnerOs,
+	RunSummary,
+	TrustMode,
+} from "../types/factory";
 
 interface RunnersViewProps {
 	runners: RunnerNode[];
+	runs?: RunSummary[];
 	onReleaseLease: (runnerId: string) => Promise<void>;
 	onCreateEnrollToken: (payload: CreateEnrollTokenPayload) => Promise<EnrollTokenResponse>;
+	onCancelRun?: (runId: string) => Promise<void>;
 }
 
 const TRUST_BADGE_CLASS: Record<TrustMode, string> = {
@@ -52,8 +66,15 @@ function formatHeartbeat(raw: string): string {
 	});
 }
 
-export function RunnersView({ runners, onReleaseLease, onCreateEnrollToken }: RunnersViewProps) {
+export function RunnersView({
+	runners,
+	runs = [],
+	onReleaseLease,
+	onCreateEnrollToken,
+	onCancelRun,
+}: RunnersViewProps) {
 	const [releasingId, setReleasingId] = useState<string | null>(null);
+	const [cancellingRunId, setCancellingRunId] = useState<string | null>(null);
 	const [modalOpen, setModalOpen] = useState(false);
 	const [selectedOs, setSelectedOs] = useState<RunnerOs>("macos");
 	const [selectedTrust, setSelectedTrust] = useState<TrustMode>("dedicated-qa");
@@ -68,6 +89,16 @@ export function RunnersView({ runners, onReleaseLease, onCreateEnrollToken }: Ru
 			await onReleaseLease(runnerId);
 		} finally {
 			setReleasingId(null);
+		}
+	}
+
+	async function handleCancelRun(runId: string) {
+		if (!onCancelRun) return;
+		setCancellingRunId(runId);
+		try {
+			await onCancelRun(runId);
+		} finally {
+			setCancellingRunId(null);
 		}
 	}
 
@@ -101,6 +132,10 @@ export function RunnersView({ runners, onReleaseLease, onCreateEnrollToken }: Ru
 
 	const onlineCount = runners.filter((r) => r.status !== "offline").length;
 	const busyCount = runners.filter((r) => r.status === "busy").length;
+	const activeRuns = runs.filter((r) => isRunCancellable(r.status));
+	const stalledRunsCount = activeRuns.filter((r) => r.status === "STALLED").length;
+	const runnerIds = new Set(runners.map((r) => r.id));
+	const unassignedActiveRuns = activeRuns.filter((r) => !r.runnerId || !runnerIds.has(r.runnerId));
 
 	return (
 		<div>
@@ -110,6 +145,12 @@ export function RunnersView({ runners, onReleaseLease, onCreateEnrollToken }: Ru
 					<span className="tag vermilion">
 						{busyCount} {busyCount > 1 ? "baux actifs" : "bail actif"}
 					</span>
+					{stalledRunsCount > 0 && (
+						<span className="tag stalled">
+							<span className="dot orange pulse" aria-hidden="true" />
+							{stalledRunsCount} run(s) bloqué(s)
+						</span>
+					)}
 					<span className="tag">
 						{runners.length} {runners.length > 1 ? "machines enregistrées" : "machine enregistrée"}
 					</span>
@@ -138,8 +179,11 @@ export function RunnersView({ runners, onReleaseLease, onCreateEnrollToken }: Ru
 			) : (
 				<div className="fleet-grid">
 					{runners.map((runner) => {
-						const dotCls =
-							runner.status === "busy"
+						const runnerRuns = activeRuns.filter((r) => r.runnerId === runner.id);
+						const hasStalled = runnerRuns.some((r) => r.status === "STALLED");
+						const dotCls = hasStalled
+							? "orange pulse"
+							: runner.status === "busy"
 								? "vermilion pulse"
 								: runner.status === "online"
 									? "pulse"
@@ -147,7 +191,7 @@ export function RunnersView({ runners, onReleaseLease, onCreateEnrollToken }: Ru
 						return (
 							<article
 								key={runner.id}
-								className={`runner-card ${runner.status === "busy" ? "busy" : ""}`}
+								className={`runner-card ${hasStalled ? "stalled" : runner.status === "busy" ? "busy" : ""}`}
 							>
 								<div className="runner-head">
 									<div className="runner-name">
@@ -212,6 +256,48 @@ export function RunnersView({ runners, onReleaseLease, onCreateEnrollToken }: Ru
 									</div>
 								)}
 
+								{runnerRuns.length > 0 && (
+									<section
+										className="run-inline-list"
+										aria-label={`Runs actifs sur ${runner.name}`}
+									>
+										{runnerRuns.map((run) => {
+											const isStalled = run.status === "STALLED";
+											return (
+												<div
+													key={run.id}
+													className={`run-inline-item ${isStalled ? "stalled" : ""}`}
+												>
+													<div className="run-inline-meta">
+														<span className={`tag ${getRunStatusTagClass(run.status)}`}>
+															{isStalled && (
+																<span className="dot orange pulse" aria-hidden="true" />
+															)}
+															{formatRunStatusLabel(run.status)}
+														</span>
+														<span className="tag mono">{run.featureRef || run.engine}</span>
+														<span className="run-inline-title">{run.title}</span>
+														<span className="mono" style={{ fontSize: 11, color: "var(--text-3)" }}>
+															{formatDurationShort(run.durationSec)}
+														</span>
+													</div>
+													{onCancelRun && (
+														<button
+															type="button"
+															className="btn btn-reject btn-sm"
+															disabled={cancellingRunId === run.id}
+															aria-label={`Annuler le run ${run.id}`}
+															onClick={() => void handleCancelRun(run.id)}
+														>
+															{cancellingRunId === run.id ? "Annulation..." : "Annuler le run"}
+														</button>
+													)}
+												</div>
+											);
+										})}
+									</section>
+								)}
+
 								<div className="runner-foot">
 									<span className="mono" style={{ fontSize: 11, color: "var(--text-3)" }}>
 										TCC : {runner.tccReady ? "prêt" : "requis"}
@@ -231,6 +317,51 @@ export function RunnersView({ runners, onReleaseLease, onCreateEnrollToken }: Ru
 						);
 					})}
 				</div>
+			)}
+
+			{unassignedActiveRuns.length > 0 && (
+				<section
+					className="card-panel runs-alert-panel"
+					aria-label="Runs actifs ou bloqués sans runner assigné"
+					style={{ marginTop: 16 }}
+				>
+					<div className="runs-alert-head">
+						<strong>Runs actifs &amp; bloqués hors flotte</strong>
+						<span className="tag mono">{unassignedActiveRuns.length} run(s)</span>
+					</div>
+					<div className="run-inline-list">
+						{unassignedActiveRuns.map((run) => {
+							const isStalled = run.status === "STALLED";
+							return (
+								<div key={run.id} className={`run-inline-item ${isStalled ? "stalled" : ""}`}>
+									<div className="run-inline-meta">
+										<span className={`tag ${getRunStatusTagClass(run.status)}`}>
+											{isStalled && <span className="dot orange pulse" aria-hidden="true" />}
+											{formatRunStatusLabel(run.status)}
+										</span>
+										<span className="tag mono">{run.engine}</span>
+										{run.featureRef && <span className="tag vermilion mono">{run.featureRef}</span>}
+										<span className="run-inline-title">{run.title}</span>
+										<span className="mono" style={{ fontSize: 11, color: "var(--text-3)" }}>
+											{formatDurationShort(run.durationSec)}
+										</span>
+									</div>
+									{onCancelRun && (
+										<button
+											type="button"
+											className="btn btn-reject btn-sm"
+											disabled={cancellingRunId === run.id}
+											aria-label={`Annuler le run ${run.id}`}
+											onClick={() => void handleCancelRun(run.id)}
+										>
+											{cancellingRunId === run.id ? "Annulation..." : "Annuler le run"}
+										</button>
+									)}
+								</div>
+							);
+						})}
+					</div>
+				</section>
 			)}
 
 			{modalOpen && (

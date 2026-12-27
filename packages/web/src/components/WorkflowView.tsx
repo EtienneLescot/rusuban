@@ -1,11 +1,18 @@
 import { type CSSProperties, useState } from "react";
 import type { AnswerCardPayload } from "../api/client";
 import { getPhasesForMode } from "../data/demoFixtures";
+import {
+	formatDurationShort,
+	formatRunStatusLabel,
+	getRunStatusTagClass,
+	isRunCancellable,
+} from "../lib/runStatus";
 import type {
 	AcpHarness,
 	DecisionCard,
 	FeaturePipelineItem,
 	ProjectAcpConfig,
+	RunSummary,
 	Tier,
 	WorkflowMode,
 } from "../types/factory";
@@ -14,6 +21,7 @@ interface WorkflowViewProps {
 	workflowMode?: WorkflowMode;
 	features: FeaturePipelineItem[];
 	cards: DecisionCard[];
+	runs?: RunSummary[];
 	selectedIntentRef?: string;
 	acpConfig?: ProjectAcpConfig;
 	onSelectIntent: (intentRef: string | undefined) => void;
@@ -23,6 +31,7 @@ interface WorkflowViewProps {
 	onAnswerCard: (cardId: string, payload: AnswerCardPayload) => Promise<void>;
 	onMergePr?: (prNumber: number, headSha?: string) => Promise<void>;
 	onSetFeatureAcp?: (featureRef: string, harness: AcpHarness | null) => Promise<void>;
+	onCancelRun?: (runId: string) => Promise<void>;
 }
 
 const ACP_SHORT_LABEL: Record<AcpHarness, string> = {
@@ -46,6 +55,7 @@ export function WorkflowView({
 	workflowMode,
 	features,
 	cards,
+	runs = [],
 	selectedIntentRef,
 	acpConfig,
 	onSelectIntent,
@@ -55,6 +65,7 @@ export function WorkflowView({
 	onAnswerCard,
 	onMergePr,
 	onSetFeatureAcp,
+	onCancelRun,
 }: WorkflowViewProps) {
 	const [tierFilter, setTierFilter] = useState<Tier | "all">("all");
 	const [originFilter, setOriginFilter] = useState<OriginFilter>("all");
@@ -65,6 +76,7 @@ export function WorkflowView({
 	const [submittingId, setSubmittingId] = useState<string | null>(null);
 	const [mergingPr, setMergingPr] = useState<number | null>(null);
 	const [savingAcpRef, setSavingAcpRef] = useState<string | null>(null);
+	const [cancellingRunId, setCancellingRunId] = useState<string | null>(null);
 	const projectDefaultHarness: AcpHarness = acpConfig?.defaultHarness ?? "claude";
 
 	const phases = getPhasesForMode(workflowMode);
@@ -126,6 +138,68 @@ export function WorkflowView({
 		} finally {
 			setMergingPr(null);
 		}
+	}
+
+	async function handleCancelRun(runId: string) {
+		if (!onCancelRun) return;
+		setCancellingRunId(runId);
+		try {
+			await onCancelRun(runId);
+		} finally {
+			setCancellingRunId(null);
+		}
+	}
+
+	const featureRefSet = new Set(visibleFeatures.map((f) => f.ref));
+	const unmatchedActiveRuns =
+		tierFilter === "all" && originFilter === "all"
+			? runs.filter(
+					(r) =>
+						isRunCancellable(r.status) &&
+						!featureRefSet.has(r.featureRef) &&
+						(!selectedIntent || r.featureRef === selectedIntent.ref),
+				)
+			: [];
+
+	function renderRunItem(run: RunSummary) {
+		const isStalled = run.status === "STALLED";
+		const reasonText =
+			typeof run.summary?.reason === "string" && run.summary.reason.trim()
+				? run.summary.reason.trim()
+				: null;
+		return (
+			<div key={run.id} className={`run-inline-item ${isStalled ? "stalled" : ""}`}>
+				<div className="run-inline-meta">
+					<span className={`tag ${getRunStatusTagClass(run.status)}`}>
+						{isStalled && <span className="dot orange pulse" aria-hidden="true" />}
+						{run.status === "running" && <span className="dot pulse" aria-hidden="true" />}
+						{formatRunStatusLabel(run.status)}
+					</span>
+					<span className="tag mono">{run.engine}</span>
+					{run.runnerId && <span className="tag mono">{run.runnerId}</span>}
+					<span className="run-inline-title">{run.title}</span>
+					<span className="mono" style={{ fontSize: 11, color: "var(--text-3)" }}>
+						{formatDurationShort(run.durationSec)}
+					</span>
+					{reasonText && (
+						<span className="run-inline-reason" title={reasonText}>
+							{reasonText}
+						</span>
+					)}
+				</div>
+				{isRunCancellable(run.status) && onCancelRun && (
+					<button
+						type="button"
+						className="btn btn-reject btn-sm"
+						disabled={cancellingRunId === run.id}
+						aria-label={`Annuler le run ${run.id}`}
+						onClick={() => void handleCancelRun(run.id)}
+					>
+						{cancellingRunId === run.id ? "Annulation..." : "Annuler le run"}
+					</button>
+				)}
+			</div>
+		);
 	}
 
 	return (
@@ -242,6 +316,20 @@ export function WorkflowView({
 					))}
 				</section>
 
+				{unmatchedActiveRuns.length > 0 && (
+					<section
+						className="card-panel runs-alert-panel"
+						aria-label="Runs actifs ou bloqués"
+						style={{ marginBottom: 14 }}
+					>
+						<div className="runs-alert-head">
+							<strong>Exécutions actives &amp; bloquées</strong>
+							<span className="tag mono">{unmatchedActiveRuns.length} run(s)</span>
+						</div>
+						<div className="run-inline-list">{unmatchedActiveRuns.map(renderRunItem)}</div>
+					</section>
+				)}
+
 				{visibleFeatures.length === 0 ? (
 					<div className="empty-state">
 						<strong>Aucune intention dans cette vue</strong>
@@ -263,6 +351,13 @@ export function WorkflowView({
 							const isSelected = selectedIntentRef === feature.ref;
 							const gates = feature.gates ?? [];
 							const origin = feature.origin;
+							const featureRuns = runs
+								.filter((r) => r.featureRef === feature.ref)
+								.sort((a, b) => {
+									const rank = (s: RunSummary["status"]) =>
+										s === "STALLED" ? 0 : s === "running" ? 1 : s === "queued" ? 2 : 3;
+									return rank(a.status) - rank(b.status);
+								});
 							return (
 								<article
 									key={feature.id}
@@ -398,6 +493,15 @@ export function WorkflowView({
 												);
 											})}
 										</div>
+									)}
+
+									{featureRuns.length > 0 && (
+										<section
+											className="run-inline-list"
+											aria-label={`Exécutions pour ${feature.ref}`}
+										>
+											{featureRuns.map(renderRunItem)}
+										</section>
 									)}
 
 									{gates.map((gate) => {

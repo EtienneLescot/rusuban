@@ -18,6 +18,7 @@ import type {
 	RunnerNode,
 	WorkflowMode,
 } from "../types/factory";
+import { NotificationsPanel } from "./NotificationsPanel";
 
 interface PluginsRulesViewProps {
 	project: ProjectSummary;
@@ -27,6 +28,7 @@ interface PluginsRulesViewProps {
 	acpConfig?: ProjectAcpConfig;
 	runners?: RunnerNode[];
 	demoMode: boolean;
+	onNotify?: (message: string, kind?: "ok" | "error") => void;
 	onSyncNow: () => Promise<void>;
 	onToggleMergeSwitch: (armed: boolean) => Promise<void>;
 	onChangeWorkflowMode: (mode: WorkflowMode) => Promise<void>;
@@ -139,6 +141,7 @@ export function PluginsRulesView({
 	acpConfig,
 	runners = [],
 	demoMode,
+	onNotify,
 	onSyncNow,
 	onToggleMergeSwitch,
 	onChangeWorkflowMode,
@@ -1154,6 +1157,14 @@ export function PluginsRulesView({
 					</button>
 				</div>
 			</section>
+
+			{/* 3d. Notifications & Alertes (Discord / ntfy.sh / Slack / Webhook HTTPS) */}
+			<NotificationsPanel
+				projectId={project.id}
+				projectName={project.name}
+				demoMode={demoMode}
+				onNotify={onNotify}
+			/>
 
 			{/* 4. Règles .rusuban/ chargées depuis la branche par défaut */}
 			<section className="card-panel" aria-label="Règles .rusuban du dépôt">

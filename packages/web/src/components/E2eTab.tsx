@@ -1,9 +1,12 @@
+import { useState } from "react";
 import { PLATFORM_LABELS } from "../data/demoFixtures";
+import { formatRunStatusLabel, getRunStatusTagClass, isRunCancellable } from "../lib/runStatus";
 import type { E2eRun } from "../types/factory";
 
 interface E2eTabProps {
 	runs: E2eRun[];
 	onJumpToEvidence: (bundleId: string, seekSec: number) => void;
+	onCancelRun?: (runId: string) => Promise<void>;
 	selectedIntentRef?: string;
 	onClearIntentFilter?: () => void;
 }
@@ -11,9 +14,21 @@ interface E2eTabProps {
 export function E2eTab({
 	runs,
 	onJumpToEvidence,
+	onCancelRun,
 	selectedIntentRef,
 	onClearIntentFilter,
 }: E2eTabProps) {
+	const [cancellingRunId, setCancellingRunId] = useState<string | null>(null);
+
+	async function handleCancel(runId: string) {
+		if (!onCancelRun) return;
+		setCancellingRunId(runId);
+		try {
+			await onCancelRun(runId);
+		} finally {
+			setCancellingRunId(null);
+		}
+	}
 	const filteredRuns = selectedIntentRef
 		? runs.filter((r) => r.featureRef === selectedIntentRef)
 		: runs;
@@ -29,17 +44,18 @@ export function E2eTab({
 		const scoreColor =
 			run.satisfactionScore >= 90 ? "green" : run.satisfactionScore >= 75 ? "amber" : "red";
 
+		const isStalled = run.status === "STALLED";
+
 		return (
 			<article
 				key={run.id}
-				className="card-panel"
+				className={`card-panel ${isStalled ? "e2e-run-stalled" : ""}`}
 				style={{ display: "flex", flexDirection: "column", gap: 10 }}
 			>
 				<div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
-					<span
-						className={`tag ${run.status === "PASS" ? "green" : run.status === "WARN" ? "amber" : "red"}`}
-					>
-						{run.status}
+					<span className={`tag ${getRunStatusTagClass(run.status)}`}>
+						{isStalled && <span className="dot orange pulse" aria-hidden="true" />}
+						{formatRunStatusLabel(run.status)}
 					</span>
 					<span className="tag blue">{PLATFORM_LABELS[run.platform]}</span>
 					<span className="tag mono">{run.runnerName}</span>
@@ -47,6 +63,17 @@ export function E2eTab({
 					<span className={`tag ${scoreColor} mono`} style={{ marginLeft: "auto" }}>
 						Satisfaction : {run.satisfactionScore}/100
 					</span>
+					{isRunCancellable(run.status) && onCancelRun && (
+						<button
+							type="button"
+							className="btn btn-reject btn-sm"
+							disabled={cancellingRunId === run.id}
+							aria-label={`Annuler le run ${run.id}`}
+							onClick={() => void handleCancel(run.id)}
+						>
+							{cancellingRunId === run.id ? "Annulation..." : "Annuler le run"}
+						</button>
+					)}
 				</div>
 
 				<h4 style={{ margin: 0, fontSize: 14, color: "var(--text-hi)" }}>{run.title}</h4>

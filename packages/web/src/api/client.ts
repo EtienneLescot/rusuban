@@ -1,4 +1,9 @@
-import { buildDemoOverview } from "../data/demoFixtures";
+import {
+	buildDemoNotificationChannels,
+	buildDemoNotificationDeliveries,
+	buildDemoOverview,
+	maskWebhookUrl,
+} from "../data/demoFixtures";
 import type {
 	AcpHarness,
 	CutRcResponse,
@@ -7,12 +12,17 @@ import type {
 	FeaturePipelineItem,
 	GitHubCatalogResponse,
 	GitHubPluginStatus,
+	NotificationChannelKind,
+	NotificationDeliveryRecord,
+	NotificationEventKind,
 	ProjectAcpConfig,
 	ProjectRcPolicy,
 	ProjectSummary,
+	PublicNotificationChannel,
 	RcReleaseCampaign,
 	RcTransferMode,
 	RunnerOs,
+	RunSummary,
 	SdlcPhase,
 	Tier,
 	TrustMode,
@@ -629,4 +639,222 @@ export async function setFeatureAcpOverrideApi(
 	await throwIfNotOk(res);
 	const data = (await res.json()) as { config: ProjectAcpConfig };
 	return data.config;
+}
+
+export interface CreateNotificationChannelPayload {
+	name: string;
+	kind: NotificationChannelKind;
+	url: string;
+	events: NotificationEventKind[];
+	enabled?: boolean;
+	secretHeader?: string;
+}
+
+export interface UpdateNotificationChannelPayload {
+	name?: string;
+	enabled?: boolean;
+	events?: NotificationEventKind[];
+	url?: string;
+	secretHeader?: string;
+}
+
+export async function listNotificationChannels(
+	projectId: string,
+	demoMode: boolean,
+): Promise<PublicNotificationChannel[]> {
+	if (demoMode) {
+		return buildDemoNotificationChannels(projectId);
+	}
+	const res = await fetch(
+		`/api/v1/projects/${encodeURIComponent(projectId)}/notifications/channels`,
+		{ headers: { Accept: "application/json" } },
+	);
+	await throwIfNotOk(res);
+	const data = (await res.json()) as { channels?: PublicNotificationChannel[] };
+	return Array.isArray(data.channels) ? data.channels : [];
+}
+
+export async function createNotificationChannel(
+	projectId: string,
+	payload: CreateNotificationChannelPayload,
+	demoMode: boolean,
+): Promise<PublicNotificationChannel> {
+	const now = new Date().toISOString();
+	const fallback: PublicNotificationChannel = {
+		id: `ch_${Math.random().toString(36).slice(2, 10)}`,
+		projectId,
+		name: payload.name.trim(),
+		kind: payload.kind,
+		maskedUrl: maskWebhookUrl(payload.url),
+		hasSecret: Boolean(payload.secretHeader?.trim()),
+		events: payload.events,
+		enabled: payload.enabled ?? true,
+		createdAt: now,
+		updatedAt: now,
+	};
+	if (demoMode) {
+		return fallback;
+	}
+	const body: CreateNotificationChannelPayload = {
+		name: payload.name.trim(),
+		kind: payload.kind,
+		url: payload.url.trim(),
+		events: payload.events,
+		...(payload.enabled !== undefined ? { enabled: payload.enabled } : {}),
+		...(payload.secretHeader?.trim() ? { secretHeader: payload.secretHeader.trim() } : {}),
+	};
+	const res = await fetch(
+		`/api/v1/projects/${encodeURIComponent(projectId)}/notifications/channels`,
+		{
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify(body),
+		},
+	);
+	await throwIfNotOk(res);
+	const data = (await res.json()) as { channel?: PublicNotificationChannel };
+	return data.channel ?? fallback;
+}
+
+export async function updateNotificationChannel(
+	projectId: string,
+	channelId: string,
+	payload: UpdateNotificationChannelPayload,
+	demoMode: boolean,
+	current?: PublicNotificationChannel,
+): Promise<PublicNotificationChannel> {
+	const now = new Date().toISOString();
+	const fallback: PublicNotificationChannel = {
+		id: channelId,
+		projectId,
+		name: payload.name?.trim() ?? current?.name ?? channelId,
+		kind: current?.kind ?? "webhook",
+		maskedUrl: payload.url ? maskWebhookUrl(payload.url) : (current?.maskedUrl ?? "https://••••"),
+		hasSecret:
+			payload.secretHeader !== undefined
+				? Boolean(payload.secretHeader.trim())
+				: (current?.hasSecret ?? false),
+		events: payload.events ?? current?.events ?? [],
+		enabled: payload.enabled ?? current?.enabled ?? true,
+		createdAt: current?.createdAt ?? now,
+		updatedAt: now,
+	};
+	if (demoMode) {
+		return fallback;
+	}
+	const res = await fetch(
+		`/api/v1/projects/${encodeURIComponent(projectId)}/notifications/channels/${encodeURIComponent(channelId)}`,
+		{
+			method: "PATCH",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify(payload),
+		},
+	);
+	await throwIfNotOk(res);
+	const data = (await res.json()) as { channel?: PublicNotificationChannel };
+	return data.channel ?? fallback;
+}
+
+export async function deleteNotificationChannel(
+	projectId: string,
+	channelId: string,
+	demoMode: boolean,
+): Promise<{ ok: true }> {
+	if (demoMode) {
+		return { ok: true };
+	}
+	const res = await fetch(
+		`/api/v1/projects/${encodeURIComponent(projectId)}/notifications/channels/${encodeURIComponent(channelId)}`,
+		{ method: "DELETE" },
+	);
+	await throwIfNotOk(res);
+	return { ok: true };
+}
+
+export async function testNotificationChannel(
+	projectId: string,
+	channelId: string,
+	demoMode: boolean,
+	channelMeta?: Pick<PublicNotificationChannel, "name" | "kind">,
+): Promise<NotificationDeliveryRecord> {
+	const now = new Date().toISOString();
+	const fallback: NotificationDeliveryRecord = {
+		id: `del_${Math.random().toString(36).slice(2, 10)}`,
+		projectId,
+		channelId,
+		channelName: channelMeta?.name ?? channelId,
+		kind: channelMeta?.kind ?? "webhook",
+		eventType: "run.completed",
+		title: "Test de notification Rusuban Cloud",
+		status: "sent",
+		httpStatus: 200,
+		createdAt: now,
+	};
+	if (demoMode) {
+		return fallback;
+	}
+	const res = await fetch(
+		`/api/v1/projects/${encodeURIComponent(projectId)}/notifications/channels/${encodeURIComponent(channelId)}/test`,
+		{ method: "POST" },
+	);
+	await throwIfNotOk(res);
+	const data = (await res.json()) as { delivery?: NotificationDeliveryRecord };
+	return data.delivery ?? fallback;
+}
+
+export async function listNotificationDeliveries(
+	projectId: string,
+	demoMode: boolean,
+): Promise<NotificationDeliveryRecord[]> {
+	if (demoMode) {
+		return buildDemoNotificationDeliveries(projectId);
+	}
+	const res = await fetch(
+		`/api/v1/projects/${encodeURIComponent(projectId)}/notifications/deliveries`,
+		{ headers: { Accept: "application/json" } },
+	);
+	await throwIfNotOk(res);
+	const data = (await res.json()) as { deliveries?: NotificationDeliveryRecord[] };
+	return Array.isArray(data.deliveries) ? data.deliveries : [];
+}
+
+export interface CancelRunPayload {
+	reason?: string;
+}
+
+export async function cancelRun(
+	runId: string,
+	payload: CancelRunPayload,
+	demoMode: boolean,
+	fallbackRun?: Partial<RunSummary>,
+): Promise<{ ok: true; run: RunSummary }> {
+	const now = new Date().toISOString();
+	const fallback: RunSummary = {
+		id: runId,
+		projectId: fallbackRun?.projectId ?? "openscreen",
+		featureRef: fallbackRun?.featureRef ?? "",
+		runnerId: fallbackRun?.runnerId,
+		engine: fallbackRun?.engine ?? "acp",
+		title: fallbackRun?.title ?? runId,
+		status: "cancelled",
+		satisfactionScore: fallbackRun?.satisfactionScore,
+		durationSec: fallbackRun?.durationSec ?? 0,
+		summary: {
+			...(fallbackRun?.summary ?? {}),
+			...(payload.reason ? { cancelReason: payload.reason } : {}),
+		},
+		startedAt: fallbackRun?.startedAt ?? now,
+		finishedAt: now,
+	};
+	if (demoMode) {
+		return { ok: true, run: fallback };
+	}
+	const res = await fetch(`/api/v1/runs/${encodeURIComponent(runId)}/cancel`, {
+		method: "POST",
+		headers: { "Content-Type": "application/json" },
+		body: JSON.stringify(payload.reason ? { reason: payload.reason } : {}),
+	});
+	await throwIfNotOk(res);
+	const data = (await res.json()) as { ok?: boolean; run?: RunSummary };
+	return { ok: true, run: data.run ?? fallback };
 }
