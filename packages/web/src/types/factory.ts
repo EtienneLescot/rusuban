@@ -193,6 +193,62 @@ export interface TimestampedDefect {
 	evidenceBundleId: string;
 }
 
+export type RunEngine = "acp" | "refract" | "e2e-computer-use" | "dev-probe" | "ci";
+
+export type RunStatus = "queued" | "running" | "PASS" | "WARN" | "FAIL" | "STALLED" | "cancelled";
+
+export interface RunSummary {
+	id: string;
+	projectId: string;
+	featureRef: string;
+	runnerId?: string;
+	engine: RunEngine;
+	title: string;
+	status: RunStatus;
+	satisfactionScore?: number;
+	durationSec: number;
+	summary?: Record<string, unknown>;
+	startedAt: string;
+	finishedAt?: string;
+}
+
+export type NotificationChannelKind = "discord" | "ntfy" | "slack" | "webhook";
+
+export type NotificationEventKind =
+	| "run.completed"
+	| "run.failed"
+	| "run.stalled"
+	| "runner.dropped"
+	| "rc.gate_changed"
+	| "decision.required";
+
+export interface PublicNotificationChannel {
+	id: string;
+	projectId: string;
+	name: string;
+	kind: NotificationChannelKind;
+	maskedUrl: string;
+	hasSecret: boolean;
+	events: NotificationEventKind[];
+	enabled: boolean;
+	createdAt: string;
+	updatedAt: string;
+}
+
+export interface NotificationDeliveryRecord {
+	id: string;
+	projectId: string;
+	channelId: string;
+	channelName: string;
+	kind: NotificationChannelKind;
+	eventType: string;
+	title: string;
+	status: "sent" | "failed";
+	httpStatus?: number;
+	error?: string;
+	createdAt: string;
+}
+
 export interface E2eRun {
 	id: string;
 	engine: "dev-probe" | "e2e-computer-use";
@@ -202,7 +258,7 @@ export interface E2eRun {
 	evidenceBundleId?: string;
 	platform: RunnerOs;
 	runnerName: string;
-	status: "PASS" | "WARN" | "FAIL";
+	status: RunStatus;
 	satisfactionScore: number;
 	durationSec: number;
 	createdAt: string;
@@ -480,6 +536,7 @@ export interface DashboardOverview {
 	features: FeaturePipelineItem[];
 	cards: DecisionCard[];
 	runners: RunnerNode[];
+	runs?: RunSummary[];
 	refract: RefractSummary;
 	e2eRuns: E2eRun[];
 	evidenceBundles: EvidenceBundle[];

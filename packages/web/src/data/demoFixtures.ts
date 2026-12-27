@@ -1,12 +1,118 @@
 import type {
 	DashboardOverview,
+	NotificationDeliveryRecord,
+	NotificationEventKind,
 	PhaseDefinition,
+	PublicNotificationChannel,
 	RcPriority,
 	RcReleaseCampaign,
 	RcVerdict,
 	RunnerOs,
 	WorkflowMode,
 } from "../types/factory";
+
+export const NOTIFICATION_EVENT_KINDS: NotificationEventKind[] = [
+	"run.completed",
+	"run.failed",
+	"run.stalled",
+	"runner.dropped",
+	"rc.gate_changed",
+	"decision.required",
+];
+
+export function maskWebhookUrl(rawUrl: string): string {
+	const trimmed = rawUrl.trim();
+	try {
+		const parsed = new URL(trimmed);
+		const segments = parsed.pathname.split("/").filter(Boolean);
+		if (segments.length === 0) {
+			return `${parsed.origin}/••••`;
+		}
+		const last = segments[segments.length - 1] ?? "";
+		const suffix = last.length > 4 ? last.slice(-4) : "";
+		const prefix = segments.length > 1 ? `/${segments.slice(0, -1).join("/")}` : "";
+		return `${parsed.origin}${prefix}/••••${suffix}`;
+	} catch {
+		return "https://••••";
+	}
+}
+
+export function buildDemoNotificationChannels(projectId: string): PublicNotificationChannel[] {
+	return [
+		{
+			id: `ch-discord-${projectId}`,
+			projectId,
+			name: "Discord #rusuban-alerts",
+			kind: "discord",
+			maskedUrl: "https://discord.com/api/webhooks/129483/••••k9Qx",
+			hasSecret: false,
+			events: [
+				"run.failed",
+				"run.stalled",
+				"runner.dropped",
+				"rc.gate_changed",
+				"decision.required",
+			],
+			enabled: true,
+			createdAt: "2026-12-20T09:15:00Z",
+			updatedAt: "2026-12-23T08:40:00Z",
+		},
+		{
+			id: `ch-ntfy-${projectId}`,
+			projectId,
+			name: "ntfy.sh Mobile Push",
+			kind: "ntfy",
+			maskedUrl: "https://ntfy.sh/••••-ops",
+			hasSecret: true,
+			events: ["run.stalled", "decision.required"],
+			enabled: true,
+			createdAt: "2026-12-21T14:22:00Z",
+			updatedAt: "2026-12-23T09:10:00Z",
+		},
+	];
+}
+
+export function buildDemoNotificationDeliveries(projectId: string): NotificationDeliveryRecord[] {
+	return [
+		{
+			id: `del-stalled-${projectId}`,
+			projectId,
+			channelId: `ch-discord-${projectId}`,
+			channelName: "Discord #rusuban-alerts",
+			kind: "discord",
+			eventType: "run.stalled",
+			title: "Run run-win-stalled-902 bloqué (aucun heartbeat depuis 185s)",
+			status: "sent",
+			httpStatus: 204,
+			createdAt: "2026-12-23T10:06:12Z",
+		},
+		{
+			id: `del-decision-${projectId}`,
+			projectId,
+			channelId: `ch-ntfy-${projectId}`,
+			channelName: "ntfy.sh Mobile Push",
+			kind: "ntfy",
+			eventType: "decision.required",
+			title: "Waiver P1 requis pour wayland-hidpi-150",
+			status: "sent",
+			httpStatus: 200,
+			createdAt: "2026-12-23T09:57:04Z",
+		},
+		{
+			id: `del-rc-rate-${projectId}`,
+			projectId,
+			channelId: `ch-discord-${projectId}`,
+			channelName: "Discord #rusuban-alerts",
+			kind: "discord",
+			eventType: "rc.gate_changed",
+			title: "Verdict v2.6.0-rc.2 passé à NEEDS_OWNER_DECISION",
+			status: "failed",
+			httpStatus: 429,
+			error: "Rate limited by remote webhook",
+			createdAt: "2026-12-23T09:16:30Z",
+		},
+	];
+}
 
 export const SDLC_PHASES: PhaseDefinition[] = [
 	{ id: "discovery", label: "Discovery", shortLabel: "Disc" },
@@ -997,6 +1103,44 @@ export function buildDemoOverview(
 				hardware: "8 vCPU · 16 Go RAM · Clone éphémère",
 				heartbeatAt: "il y a 24 min",
 				capabilities: ["desktop-qa", "tart", "acp-claude"],
+			},
+		],
+		runs: [
+			{
+				id: "run-mac-412",
+				projectId,
+				featureRef: "FEAT-412",
+				runnerId: "mac-cloud-01",
+				engine: "acp",
+				title: "ACP Claude — Vérification scrub timeline 60fps",
+				status: "running",
+				durationSec: 184,
+				startedAt: "2026-12-23T10:05:38Z",
+			},
+			{
+				id: "run-win-stalled-902",
+				projectId,
+				featureRef: "FEAT-412",
+				runnerId: "win-qa-vm-01",
+				engine: "e2e-computer-use",
+				title: "E2E WGC — Capture & rapid-seek Windows QA VM",
+				status: "STALLED",
+				durationSec: 492,
+				summary: { reason: "Aucun heartbeat runner depuis 185s" },
+				startedAt: "2026-12-23T09:59:10Z",
+			},
+			{
+				id: "run-mac-419",
+				projectId,
+				featureRef: "FEAT-419",
+				runnerId: "mac-cloud-01",
+				engine: "e2e-computer-use",
+				title: "ScreenCaptureKit Apple Picker Fallback",
+				status: "PASS",
+				satisfactionScore: 96,
+				durationSec: 38.4,
+				startedAt: "2026-12-23T09:49:10Z",
+				finishedAt: "2026-12-23T09:49:48Z",
 			},
 		],
 		refract: {

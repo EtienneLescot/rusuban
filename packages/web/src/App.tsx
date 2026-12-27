@@ -4,6 +4,7 @@ import {
 	answerDecisionCard,
 	type CreateEnrollTokenPayload,
 	type CutRcPayload,
+	cancelRun,
 	createEnrollToken,
 	createFeatureApi,
 	cutReleaseCandidateApi,
@@ -62,7 +63,8 @@ const PILLAR_TITLES: Record<PillarId, { title: string; subtitle: string }> = {
 	},
 	plugins: {
 		title: "Plugins & Règles",
-		subtitle: "GitHub App, origines d'intentions (GitHub/GitLab/Jira), .rusuban/ & Merge Switch",
+		subtitle:
+			"GitHub App, origines d'intentions, notifications (Discord/ntfy/Slack), .rusuban/ & Merge Switch",
 	},
 };
 
@@ -340,6 +342,30 @@ export function App() {
 		} catch (err) {
 			const msg = err instanceof Error ? err.message : "Échec de la requête";
 			showToast(`Impossible de libérer le bail : ${msg}`, "error");
+		}
+	}
+
+	async function handleCancelRun(runId: string) {
+		try {
+			const existingRun = overview.runs?.find((r) => r.id === runId);
+			const res = await cancelRun(
+				runId,
+				{ reason: "Annulé depuis Rusuban Cloud" },
+				overview.mode === "demo",
+				existingRun,
+			);
+			setOverview((prev) => ({
+				...prev,
+				runs: (prev.runs ?? []).map((r) => (r.id === runId ? { ...r, ...res.run } : r)),
+				e2eRuns: prev.e2eRuns.map((r) => (r.id === runId ? { ...r, status: res.run.status } : r)),
+			}));
+			showToast(`Run ${runId} annulé.`);
+			if (overview.mode !== "demo") {
+				await loadOverview(overview.project.id, route.demo);
+			}
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : "Échec de la requête";
+			showToast(`Impossible d'annuler le run : ${msg}`, "error");
 		}
 	}
 
@@ -855,6 +881,7 @@ export function App() {
 								workflowMode={overview.maintainer?.workflowMode ?? overview.project.workflowMode}
 								features={overview.features}
 								cards={overview.cards}
+								runs={overview.runs}
 								selectedIntentRef={route.intentRef}
 								onSelectIntent={(ref) => navigate({ pillar: "workflow", intentRef: ref })}
 								onOpenNewIntent={() => setNewIntentOpen(true)}
@@ -876,14 +903,17 @@ export function App() {
 								onMergePr={handleMergePr}
 								acpConfig={overview.acpConfig}
 								onSetFeatureAcp={handleSetFeatureAcpOverride}
+								onCancelRun={handleCancelRun}
 							/>
 						)}
 
 						{route.pillar === "runners" && (
 							<RunnersView
 								runners={overview.runners}
+								runs={overview.runs}
 								onReleaseLease={handleReleaseLease}
 								onCreateEnrollToken={handleCreateEnrollToken}
+								onCancelRun={handleCancelRun}
 							/>
 						)}
 
@@ -911,6 +941,7 @@ export function App() {
 								}
 								seekSec={route.seekSec}
 								onJumpToEvidence={handleJumpToEvidence}
+								onCancelRun={handleCancelRun}
 							/>
 						)}
 
@@ -941,6 +972,7 @@ export function App() {
 								acpConfig={overview.acpConfig}
 								runners={overview.runners}
 								demoMode={overview.mode === "demo"}
+								onNotify={showToast}
 								onSyncNow={handleSyncGitHub}
 								onToggleMergeSwitch={handleToggleMergeSwitch}
 								onChangeWorkflowMode={handleChangeWorkflowMode}

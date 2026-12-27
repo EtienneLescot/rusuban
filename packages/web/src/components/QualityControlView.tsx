@@ -18,6 +18,7 @@ interface QualityControlViewProps {
 	onSelectBundle: (bundleId: string) => void;
 	seekSec: number | null;
 	onJumpToEvidence: (bundleId: string, seekSec: number) => void;
+	onCancelRun?: (runId: string) => Promise<void>;
 }
 
 export function QualityControlView({
@@ -34,6 +35,7 @@ export function QualityControlView({
 	onSelectBundle,
 	seekSec,
 	onJumpToEvidence,
+	onCancelRun,
 }: QualityControlViewProps) {
 	const tabHref = (tab: QualitySubTab) =>
 		buildDashboardHref({
@@ -101,6 +103,7 @@ export function QualityControlView({
 				<E2eTab
 					runs={e2eRuns}
 					onJumpToEvidence={onJumpToEvidence}
+					onCancelRun={onCancelRun}
 					selectedIntentRef={selectedIntentRef}
 					onClearIntentFilter={onClearIntentFilter}
 				/>
