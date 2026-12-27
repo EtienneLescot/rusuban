@@ -16,7 +16,7 @@ const NOW = "2026-12-23T10:00:00Z";
 const SHA = "a".repeat(64);
 
 describe("WSS JSON-RPC 2.0 Wire Protocol", () => {
-	it("parses all 11 outbound wire methods cleanly", () => {
+	it("parses all 14 wire methods cleanly", () => {
 		const calls = [
 			createWireRequest(1, "runner.hello", {
 				name: "Mac Cloud QA",
@@ -54,7 +54,22 @@ describe("WSS JSON-RPC 2.0 Wire Protocol", () => {
 				bundleId: "bundle-1",
 				finishedAt: NOW,
 			}),
-			createWireRequest(4, "desktop.rpc", {
+			createWireRequest(4, "job.abort", {
+				runId: "run-1",
+				leaseId: "lease-1",
+				reason: "Watchdog stall timeout exceeded",
+			}),
+			createWireNotification("run.progress", {
+				runId: "run-1",
+				projectId: "sample-app",
+				runnerId: "runner-1",
+				phase: "running",
+				message: "Streaming ACP output",
+				step: "session/update",
+				percent: 45,
+				at: NOW,
+			}),
+			createWireRequest(5, "desktop.rpc", {
 				leaseId: "lease-1",
 				runId: "run-1",
 				action: "drag_trajectory",
@@ -65,13 +80,13 @@ describe("WSS JSON-RPC 2.0 Wire Protocol", () => {
 					],
 				},
 			}),
-			createWireRequest(5, "supervisor.exec", {
+			createWireRequest(6, "supervisor.exec", {
 				leaseId: "lease-1",
 				runId: "run-1",
 				command: "ffmpeg",
 				args: ["-version"],
 			}),
-			createWireRequest(6, "supervisor.install_build", {
+			createWireRequest(7, "supervisor.install_build", {
 				projectId: "sample-app",
 				releaseTag: "v2.6.0-rc.2",
 				platform: "macos",
@@ -80,13 +95,13 @@ describe("WSS JSON-RPC 2.0 Wire Protocol", () => {
 				packageType: "dmg",
 				silent: true,
 			}),
-			createWireRequest(7, "supervisor.ota_update", {
+			createWireRequest(8, "supervisor.ota_update", {
 				version: "0.2.0",
 				bundleUrl: "https://cloud.example.test/runner/0.2.0.tar.gz",
 				sha256: SHA,
 				preserveTcc: true,
 			}),
-			createWireRequest(8, "acp.start", {
+			createWireRequest(9, "acp.start", {
 				runId: "run-2",
 				projectId: "sample-app",
 				harness: "codex",
@@ -103,6 +118,10 @@ describe("WSS JSON-RPC 2.0 Wire Protocol", () => {
 				eventType: "session/update",
 				payload: { text: "Inspecting timeline.tsx" },
 				timestamp: NOW,
+			}),
+			createWireRequest(10, "acp.cancel", {
+				runId: "run-2",
+				reason: "Cancelled by Rusuban Cloud watchdog",
 			}),
 		];
 
@@ -154,6 +173,37 @@ describe("WSS JSON-RPC 2.0 Wire Protocol", () => {
 				method: "runner.heartbeat",
 				params: { runnerId: "r-1", status: "online", heartbeatAt: NOW },
 				result: {},
+			}).ok,
+		).toBe(false);
+
+		// Validate run.progress, acp.cancel, and job.abort edge cases
+		expect(
+			safeParseWireMessage({
+				jsonrpc: "2.0",
+				method: "run.progress",
+				params: {
+					runId: "run-1",
+					runnerId: "runner-1",
+					phase: "running",
+					message: "ok",
+					percent: 101,
+				},
+			}).ok,
+		).toBe(false);
+		expect(
+			safeParseWireMessage({
+				jsonrpc: "2.0",
+				id: 11,
+				method: "acp.cancel",
+				params: { runId: "" },
+			}).ok,
+		).toBe(false);
+		expect(
+			safeParseWireMessage({
+				jsonrpc: "2.0",
+				id: 12,
+				method: "job.abort",
+				params: {},
 			}).ok,
 		).toBe(false);
 	});

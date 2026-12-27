@@ -21,11 +21,19 @@ export interface UploadedArtifactInfo {
 export interface RefractCaptureResult {
 	ok: boolean;
 	exitCode: number;
+	cancelled?: boolean;
 	outputDir: string;
 	captureManifest?: Record<string, unknown>;
 	artifacts: UploadedArtifactInfo[];
 	stdout: string;
 	stderr: string;
+}
+
+export interface RefractProgressMilestone {
+	phase: string;
+	message: string;
+	step?: string;
+	percent?: number;
 }
 
 export function inferArtifactMimeType(filePath: string): string {
@@ -96,6 +104,26 @@ export interface RefractRunnerDeps {
 	exec?: ExecFn;
 	fetch?: FetchLike;
 	parityBin?: string;
+	signal?: AbortSignal;
+	killGraceMs?: number;
+	onProgress?: (milestone: RefractProgressMilestone) => void;
+}
+
+function emitOutputLine(
+	chunk: string,
+	step: string,
+	onProgress?: (milestone: RefractProgressMilestone) => void,
+): void {
+	if (!onProgress) return;
+	for (const rawLine of chunk.split(/\r?\n/)) {
+		const line = rawLine.trim();
+		if (!line) continue;
+		onProgress({
+			phase: "capturing",
+			step,
+			message: line.slice(0, 240),
+		});
+	}
 }
 
 export async function runRefractCapture(
@@ -106,6 +134,25 @@ export async function runRefractCapture(
 	const fetchImpl = deps.fetch ?? globalThis.fetch;
 	const parityBin = deps.parityBin ?? "parity";
 	const platform = params.platform ?? mapNodePlatform();
+
+	if (deps.signal?.aborted) {
+		return {
+			ok: false,
+			exitCode: 1,
+			cancelled: true,
+			outputDir: params.outputDir,
+			artifacts: [],
+			stdout: "",
+			stderr: "Refract capture cancelled before start",
+		};
+	}
+
+	deps.onProgress?.({
+		phase: "starting",
+		step: "refract.init",
+		percent: 5,
+		message: `Starting Refract capture (${platform})`,
+	});
 
 	await fsp.mkdir(params.outputDir, { recursive: true });
 	const args = [
@@ -121,7 +168,25 @@ export async function runRefractCapture(
 	const statesArg = params.states ?? params.filter;
 	if (statesArg) args.push("--states", statesArg);
 
-	const res = await exec(parityBin, args, { timeoutMs: 300_000 });
+	const res = await exec(parityBin, args, {
+		timeoutMs: 300_000,
+		signal: deps.signal,
+		killGraceMs: deps.killGraceMs,
+		onStdout: (chunk) => emitOutputLine(chunk, "refract.stdout", deps.onProgress),
+		onStderr: (chunk) => emitOutputLine(chunk, "refract.stderr", deps.onProgress),
+	});
+
+	if (deps.signal?.aborted || res.aborted) {
+		return {
+			ok: false,
+			exitCode: res.code,
+			cancelled: true,
+			outputDir: params.outputDir,
+			artifacts: [],
+			stdout: res.stdout,
+			stderr: res.stderr,
+		};
+	}
 
 	let captureManifest: Record<string, unknown> | undefined;
 	for (const candidate of [
@@ -140,13 +205,34 @@ export async function runRefractCapture(
 	const files = await collectFiles(params.outputDir);
 	const artifacts: UploadedArtifactInfo[] = [];
 
-	for (const filePath of files) {
+	for (let i = 0; i < files.length; i += 1) {
+		if (deps.signal?.aborted) {
+			return {
+				ok: false,
+				exitCode: 1,
+				cancelled: true,
+				outputDir: params.outputDir,
+				captureManifest,
+				artifacts,
+				stdout: res.stdout,
+				stderr: res.stderr,
+			};
+		}
+		const filePath = files[i];
+		if (!filePath) continue;
 		const rel = path.relative(params.outputDir, filePath).replaceAll("\\", "/");
 		const fileName = path.basename(filePath);
 		const uploadUrl = params.uploadUrls?.[rel] ?? params.uploadUrls?.[fileName];
 		const mimeType = inferArtifactMimeType(filePath);
 
 		if (uploadUrl) {
+			const pct = Math.min(95, 70 + Math.round(((i + 1) / Math.max(1, files.length)) * 25));
+			deps.onProgress?.({
+				phase: "uploading",
+				step: "refract.upload",
+				percent: pct,
+				message: `Uploading ${fileName} (${i + 1}/${files.length})`,
+			});
 			const uploaded = await streamUploadFileToR2(filePath, uploadUrl, fetchImpl);
 			artifacts.push({
 				fileName,
@@ -170,6 +256,16 @@ export async function runRefractCapture(
 			});
 		}
 	}
+
+	deps.onProgress?.({
+		phase: res.code === 0 ? "completed" : "failed",
+		step: "refract.done",
+		percent: 100,
+		message:
+			res.code === 0
+				? `Refract capture completed (${artifacts.length} artifacts)`
+				: `Refract capture failed (exit ${res.code})`,
+	});
 
 	return {
 		ok: res.code === 0,

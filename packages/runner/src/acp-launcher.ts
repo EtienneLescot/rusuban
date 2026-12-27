@@ -3,11 +3,14 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import readline from "node:readline";
 import type { ExecFn } from "./capabilities.js";
-import { defaultExec } from "./capabilities.js";
+import { DEFAULT_KILL_GRACE_MS, defaultExec, terminateChildProcess } from "./capabilities.js";
 import { type AcpStartParams, isForbiddenFr091Tool } from "./protocol-bridge.js";
 
 const require = createRequire(import.meta.url);
 export const ACP_START_TIMEOUT_MS = 30_000;
+const ACP_CLOSE_EOF_GRACE_MS = 500;
+
+export { terminateChildProcess };
 
 export type AnyAcpHarness = AcpStartParams["harness"];
 
@@ -30,7 +33,16 @@ export interface AcpPermissionRequest {
 	options?: AcpPermissionOption[];
 }
 
+export interface AcpProgressMilestone {
+	runId: string;
+	phase: string;
+	message: string;
+	step?: string;
+	percent?: number;
+}
+
 export interface AcpClient {
+	readonly pid?: number;
 	request<T = Record<string, unknown>>(
 		method: string,
 		params?: Record<string, unknown>,
@@ -38,6 +50,7 @@ export interface AcpClient {
 	): Promise<T>;
 	notify(method: string, params?: Record<string, unknown>): void;
 	close(): Promise<void>;
+	terminate?(options?: { graceMs?: number; reason?: string }): Promise<void>;
 }
 
 export function sanitizeAcpEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
@@ -127,6 +140,8 @@ export interface ConnectAcpOptions {
 	command: string[];
 	cwd: string;
 	env?: NodeJS.ProcessEnv;
+	closeGraceMs?: number;
+	killGraceMs?: number;
 	onUpdate?: (params: Record<string, unknown>) => void;
 	onPermission?: (params: AcpPermissionRequest) => Promise<string | undefined> | string | undefined;
 	onStderr?: (chunk: string) => void;
@@ -138,12 +153,14 @@ export function connectAcp(options: ConnectAcpOptions): AcpClient {
 
 	const needsWinShell =
 		process.platform === "win32" && !exe.toLowerCase().endsWith(".exe") && exe !== process.execPath;
+	const detachedGroup = process.platform !== "win32";
 	const child: ChildProcess = spawn(exe, args, {
 		cwd: options.cwd,
 		env: options.env ?? sanitizeAcpEnv(),
 		stdio: ["pipe", "pipe", "pipe"],
 		windowsHide: true,
 		shell: needsWinShell,
+		detached: detachedGroup,
 	});
 
 	const pending = new Map<
@@ -152,6 +169,8 @@ export function connectAcp(options: ConnectAcpOptions): AcpClient {
 	>();
 	let nextId = 0;
 	let ended: Error | undefined;
+	let hasExited = false;
+	let rl: readline.Interface | null = null;
 
 	const failAll = (error: Error) => {
 		ended ??= error;
@@ -168,7 +187,11 @@ export function connectAcp(options: ConnectAcpOptions): AcpClient {
 	});
 
 	const closed = new Promise<void>((resolve) => {
-		child.on("close", (code, signal) => {
+		child.once("exit", () => {
+			hasExited = true;
+		});
+		child.once("close", (code, signal) => {
+			hasExited = true;
 			failAll(new Error(`ACP adapter exited (${signal ?? code ?? "unknown"}).`));
 			resolve();
 		});
@@ -207,7 +230,8 @@ export function connectAcp(options: ConnectAcpOptions): AcpClient {
 	};
 
 	if (child.stdout) {
-		readline.createInterface({ input: child.stdout, crlfDelay: Infinity }).on("line", (line) => {
+		rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+		rl.on("line", (line) => {
 			if (!line.trim()) return;
 			try {
 				const msg = JSON.parse(line) as {
@@ -249,7 +273,40 @@ export function connectAcp(options: ConnectAcpOptions): AcpClient {
 		});
 	}
 
+	const cleanupStreams = () => {
+		rl?.close();
+		rl = null;
+		child.stdin?.destroy();
+		child.stdout?.destroy();
+		child.stderr?.destroy();
+	};
+
+	const terminateImpl = async (termOptions?: { graceMs?: number; reason?: string }) => {
+		const reason = termOptions?.reason;
+		failAll(new Error(reason ? `ACP session cancelled: ${reason}` : "ACP session cancelled"));
+		try {
+			child.stdin?.end();
+		} catch {
+			// ignore already closed stdin
+		}
+		if (!hasExited && child.exitCode === null && child.signalCode === null) {
+			await terminateChildProcess(child, {
+				graceMs: termOptions?.graceMs ?? options.killGraceMs ?? DEFAULT_KILL_GRACE_MS,
+				detachedGroup,
+			});
+		}
+		cleanupStreams();
+		await Promise.race([
+			closed,
+			new Promise<void>((resolve) => {
+				const t = setTimeout(resolve, 250);
+				t.unref?.();
+			}),
+		]);
+	};
+
 	return {
+		pid: child.pid,
 		request<T = Record<string, unknown>>(
 			method: string,
 			params?: Record<string, unknown>,
@@ -279,11 +336,40 @@ export function connectAcp(options: ConnectAcpOptions): AcpClient {
 			send({ method, params });
 		},
 		async close() {
-			child.stdin?.end();
-			const killTimer = setTimeout(() => child.kill("SIGTERM"), 3000);
-			await closed;
-			clearTimeout(killTimer);
+			try {
+				child.stdin?.end();
+			} catch {
+				// ignore already closed stdin
+			}
+			if (!hasExited && child.exitCode === null && child.signalCode === null) {
+				const eofGraceMs = options.closeGraceMs ?? ACP_CLOSE_EOF_GRACE_MS;
+				let exitedOnEof = false;
+				await Promise.race([
+					closed.then(() => {
+						exitedOnEof = true;
+					}),
+					new Promise<void>((resolve) => {
+						const t = setTimeout(resolve, eofGraceMs);
+						t.unref?.();
+					}),
+				]);
+				if (!exitedOnEof && !hasExited && child.exitCode === null && child.signalCode === null) {
+					await terminateChildProcess(child, {
+						graceMs: options.killGraceMs ?? DEFAULT_KILL_GRACE_MS,
+						detachedGroup,
+					});
+				}
+			}
+			cleanupStreams();
+			await Promise.race([
+				closed,
+				new Promise<void>((resolve) => {
+					const t = setTimeout(resolve, 250);
+					t.unref?.();
+				}),
+			]);
 		},
+		terminate: terminateImpl,
 	};
 }
 
@@ -292,6 +378,12 @@ export interface AcpLauncherDeps {
 	commandOverrides?: Partial<Record<AnyAcpHarness, string[]>>;
 	connect?: typeof connectAcp;
 	onEvent?: (event: { runId: string; type: string; payload: Record<string, unknown> }) => void;
+	onProgress?: (milestone: AcpProgressMilestone) => void;
+}
+
+export interface AcpLauncherOptions {
+	cancelGraceMs?: number;
+	commandOverrides?: Partial<Record<AnyAcpHarness, string[]>>;
 }
 
 const SAFE_RUN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -302,6 +394,7 @@ export async function prepareIsolatedWorktree(
 	ref = "HEAD",
 	explicitWorktreeDir?: string,
 	exec: ExecFn = defaultExec,
+	signal?: AbortSignal,
 ): Promise<string> {
 	if (!SAFE_RUN_ID_RE.test(runId) || runId.includes("..")) {
 		throw new Error(`Invalid runId for worktree isolation: "${runId}"`);
@@ -313,11 +406,34 @@ export async function prepareIsolatedWorktree(
 	if (!explicitWorktreeDir && !worktreeDir.startsWith(`${baseDir}${path.sep}`)) {
 		throw new Error(`Worktree path escapes isolated root: "${worktreeDir}"`);
 	}
-	const res = await exec("git", ["-C", repoDir, "worktree", "add", "--detach", worktreeDir, ref]);
+	const res = await exec(
+		"git",
+		["-C", repoDir, "worktree", "add", "--detach", worktreeDir, ref],
+		signal ? { signal } : undefined,
+	);
 	if (res.code !== 0) {
 		throw new Error(`Failed to prepare isolated git worktree: ${res.stderr}`);
 	}
 	return worktreeDir;
+}
+
+function extractUpdateProgressMessage(
+	update: Record<string, unknown>,
+	updatesCount: number,
+): string {
+	const inner =
+		typeof update.update === "object" && update.update !== null
+			? (update.update as Record<string, unknown>)
+			: update;
+	for (const candidate of [inner.title, inner.text, inner.message, inner.status]) {
+		if (typeof candidate === "string" && candidate.trim()) {
+			return candidate.trim().replace(/\s+/g, " ").slice(0, 240);
+		}
+	}
+	if (typeof inner.sessionUpdate === "string" && inner.sessionUpdate.trim()) {
+		return `ACP ${inner.sessionUpdate.trim()} (#${updatesCount})`;
+	}
+	return `ACP update #${updatesCount}`;
 }
 
 export interface AcpRunResult {
@@ -326,58 +442,150 @@ export interface AcpRunResult {
 	sessionId: string;
 	worktreeDir: string;
 	stopReason?: string;
+	cancelled?: boolean;
 	updatesCount: number;
 	stderr: string;
 }
 
+interface ActiveAcpRun {
+	client?: AcpClient;
+	sessionId?: string;
+	cancelled: boolean;
+	cancelReason?: string;
+	abortController: AbortController;
+	cancelPromise?: Promise<void>;
+}
+
 export class AcpLauncher {
-	private activeSessions = new Map<string, AcpClient>();
+	private activeSessions = new Map<string, ActiveAcpRun>();
+	private readonly cancelGraceMs: number;
+	private readonly commandOverrides: Partial<Record<AnyAcpHarness, string[]>>;
+
+	constructor(options: AcpLauncherOptions = {}) {
+		this.cancelGraceMs = options.cancelGraceMs ?? DEFAULT_KILL_GRACE_MS;
+		this.commandOverrides = options.commandOverrides ?? {};
+	}
+
+	hasActiveRun(runId: string): boolean {
+		return this.activeSessions.has(runId);
+	}
 
 	async run(params: AcpStartParams, deps: AcpLauncherDeps = {}): Promise<AcpRunResult> {
 		const exec = deps.exec ?? defaultExec;
 		const connect = deps.connect ?? connectAcp;
 
-		const worktreeDir = params.worktreeDir
-			? params.worktreeDir
-			: await prepareIsolatedWorktree(params.repoDir, params.runId, params.ref, undefined, exec);
+		const activeRun: ActiveAcpRun = {
+			cancelled: false,
+			abortController: new AbortController(),
+		};
+		this.activeSessions.set(params.runId, activeRun);
 
-		const command = resolveAcpCommand(params.harness, deps.commandOverrides);
+		let worktreeDir = params.worktreeDir ?? "";
 		let updatesCount = 0;
 		let stderrBuf = "";
-
-		const client = connect({
-			command,
-			cwd: worktreeDir,
-			env: sanitizeAcpEnv(),
-			onStderr: (chunk) => {
-				stderrBuf = (stderrBuf + chunk).slice(-8192);
-			},
-			onUpdate: (update) => {
-				updatesCount += 1;
-				deps.onEvent?.({
-					runId: params.runId,
-					type: "session/update",
-					payload: { role: params.role, update },
-				});
-			},
-			onPermission: (req) => {
-				const chosen = evaluatePermissionPolicy(req, params.autoApproveSafeTools ?? true);
-				deps.onEvent?.({
-					runId: params.runId,
-					type: "session/permission",
-					payload: {
-						tool: req.toolCall?.rawInput?.tool ?? req.toolCall?.title ?? "unknown",
-						decision: chosen ? "approved" : "denied",
-						optionId: chosen ?? null,
-					},
-				});
-				return chosen;
-			},
-		});
-
-		this.activeSessions.set(params.runId, client);
+		let client: AcpClient | undefined;
 
 		try {
+			deps.onProgress?.({
+				runId: params.runId,
+				phase: "starting",
+				step: "worktree",
+				message: `Preparing ACP session (${params.harness})`,
+			});
+
+			if (!worktreeDir) {
+				worktreeDir = await prepareIsolatedWorktree(
+					params.repoDir,
+					params.runId,
+					params.ref,
+					undefined,
+					exec,
+					activeRun.abortController.signal,
+				);
+			}
+
+			if (activeRun.cancelled || activeRun.abortController.signal.aborted) {
+				return {
+					ok: false,
+					runId: params.runId,
+					sessionId: "",
+					worktreeDir,
+					stopReason: "cancelled",
+					cancelled: true,
+					updatesCount,
+					stderr: stderrBuf,
+				};
+			}
+
+			const command = resolveAcpCommand(params.harness, {
+				...this.commandOverrides,
+				...deps.commandOverrides,
+			});
+
+			client = connect({
+				command,
+				cwd: worktreeDir,
+				env: sanitizeAcpEnv(),
+				killGraceMs: this.cancelGraceMs,
+				onStderr: (chunk) => {
+					stderrBuf = (stderrBuf + chunk).slice(-8192);
+					if (activeRun.cancelled) return;
+					const firstLine = chunk
+						.split(/\r?\n/)
+						.map((l) => l.trim())
+						.find(Boolean);
+					if (firstLine) {
+						deps.onProgress?.({
+							runId: params.runId,
+							phase: "running",
+							step: "stderr",
+							message: firstLine.slice(0, 240),
+						});
+					}
+				},
+				onUpdate: (update) => {
+					updatesCount += 1;
+					deps.onEvent?.({
+						runId: params.runId,
+						type: "session/update",
+						payload: { role: params.role, update },
+					});
+					if (!activeRun.cancelled) {
+						deps.onProgress?.({
+							runId: params.runId,
+							phase: "running",
+							step: "session/update",
+							message: extractUpdateProgressMessage(update, updatesCount),
+						});
+					}
+				},
+				onPermission: (req) => {
+					const chosen = evaluatePermissionPolicy(req, params.autoApproveSafeTools ?? true);
+					const tool = req.toolCall?.rawInput?.tool ?? req.toolCall?.title ?? "unknown";
+					const decision = chosen ? "approved" : "denied";
+					deps.onEvent?.({
+						runId: params.runId,
+						type: "session/permission",
+						payload: {
+							tool,
+							decision,
+							optionId: chosen ?? null,
+						},
+					});
+					if (!activeRun.cancelled) {
+						deps.onProgress?.({
+							runId: params.runId,
+							phase: "running",
+							step: "session/permission",
+							message: `Permission ${decision}: ${tool}`,
+						});
+					}
+					return chosen;
+				},
+			});
+
+			activeRun.client = client;
+
 			const init = await client.request<{ protocolVersion?: number }>("initialize", {
 				protocolVersion: 1,
 				clientInfo: { name: "rusuban-runner", version: "0.1.0" },
@@ -405,6 +613,14 @@ export class AcpLauncher {
 						],
 					},
 				],
+			});
+			activeRun.sessionId = session.sessionId;
+
+			deps.onProgress?.({
+				runId: params.runId,
+				phase: "running",
+				step: "session/new",
+				message: `ACP session started (${session.sessionId})`,
 			});
 
 			if (params.model?.trim()) {
@@ -440,26 +656,100 @@ export class AcpLauncher {
 				params.timeoutMs ?? 30 * 60_000,
 			);
 
+			const stopReason = promptRes.stopReason ?? "end_turn";
+			deps.onProgress?.({
+				runId: params.runId,
+				phase: "completed",
+				step: stopReason,
+				percent: 100,
+				message: `ACP session finished (${stopReason})`,
+			});
+
 			return {
 				ok: true,
 				runId: params.runId,
 				sessionId: session.sessionId,
 				worktreeDir,
-				stopReason: promptRes.stopReason ?? "end_turn",
+				stopReason,
 				updatesCount,
 				stderr: stderrBuf,
 			};
+		} catch (error) {
+			if (activeRun.cancelled || activeRun.abortController.signal.aborted) {
+				return {
+					ok: false,
+					runId: params.runId,
+					sessionId: activeRun.sessionId ?? "",
+					worktreeDir,
+					stopReason: "cancelled",
+					cancelled: true,
+					updatesCount,
+					stderr: stderrBuf,
+				};
+			}
+			deps.onProgress?.({
+				runId: params.runId,
+				phase: "failed",
+				step: "error",
+				message: error instanceof Error ? error.message : String(error),
+			});
+			throw error;
 		} finally {
-			this.activeSessions.delete(params.runId);
-			await client.close();
+			if (this.activeSessions.get(params.runId) === activeRun) {
+				this.activeSessions.delete(params.runId);
+			}
+			if (client) {
+				if (activeRun.cancelPromise) {
+					await activeRun.cancelPromise;
+				} else {
+					await client.close();
+				}
+			}
 		}
 	}
 
-	async cancel(runId: string): Promise<boolean> {
-		const client = this.activeSessions.get(runId);
-		if (!client) return false;
-		await client.close();
-		this.activeSessions.delete(runId);
+	async cancel(runId: string, reason?: string): Promise<boolean> {
+		const activeRun = this.activeSessions.get(runId);
+		if (!activeRun) return false;
+
+		if (activeRun.cancelPromise) {
+			await activeRun.cancelPromise;
+			return true;
+		}
+
+		activeRun.cancelled = true;
+		activeRun.cancelReason = reason;
+		activeRun.abortController.abort(reason);
+
+		activeRun.cancelPromise = (async () => {
+			const client = activeRun.client;
+			if (!client) return;
+			if (activeRun.sessionId) {
+				try {
+					client.notify("session/cancel", { sessionId: activeRun.sessionId });
+				} catch {
+					// best-effort cancel notification before SIGTERM/SIGKILL
+				}
+			}
+			if (client.terminate) {
+				await client.terminate({ graceMs: this.cancelGraceMs, reason });
+			} else {
+				await client.close();
+			}
+		})();
+
+		try {
+			await activeRun.cancelPromise;
+		} finally {
+			if (this.activeSessions.get(runId) === activeRun) {
+				this.activeSessions.delete(runId);
+			}
+		}
 		return true;
+	}
+
+	async cancelAll(reason?: string): Promise<void> {
+		const runIds = [...this.activeSessions.keys()];
+		await Promise.all(runIds.map((runId) => this.cancel(runId, reason)));
 	}
 }

@@ -1,4 +1,5 @@
 import {
+	type AcpCancelParams,
 	type AcpEventParams,
 	type AcpHarness,
 	createWireError,
@@ -9,6 +10,7 @@ import {
 	type DesktopRpcParams,
 	type FfprobeMetadata,
 	isForbiddenFr091Tool,
+	type JobAbortParams,
 	type JsonRpcErrorResponse,
 	type JsonRpcId,
 	type JsonRpcSuccessResponse,
@@ -24,6 +26,7 @@ import {
 	type RunnerOs,
 	type RunnerOsControl,
 	type RunnerTrust,
+	type RunProgressParams,
 	type SsimMetadata,
 	type SupervisorInstallBuildParams,
 	type SupervisorOtaUpdateParams,
@@ -32,11 +35,13 @@ import {
 } from "@rusuban/protocol";
 
 export type {
+	AcpCancelParams,
 	AcpEventParams,
 	AcpHarness,
 	DesktopRpcMethod,
 	DesktopRpcParams,
 	FfprobeMetadata,
+	JobAbortParams,
 	JsonRpcErrorResponse,
 	JsonRpcId,
 	JsonRpcSuccessResponse,
@@ -52,6 +57,7 @@ export type {
 	RunnerOs,
 	RunnerOsControl,
 	RunnerTrust,
+	RunProgressParams,
 	SsimMetadata,
 	SupervisorInstallBuildParams,
 	SupervisorOtaUpdateParams,
@@ -234,6 +240,8 @@ export interface SupervisorExecParams {
 
 export interface AcpStartParams {
 	runId: string;
+	projectId?: string;
+	leaseId?: string;
 	harness: AcpHarness | "codex-acp" | "claude-acp" | "agy";
 	repoDir: string;
 	ref?: string;
@@ -248,6 +256,9 @@ export interface AcpStartParams {
 }
 
 export interface RefractCaptureParams {
+	runId?: string;
+	projectId?: string;
+	leaseId?: string;
 	projectDir: string;
 	outputDir: string;
 	platform?: RunnerOs;

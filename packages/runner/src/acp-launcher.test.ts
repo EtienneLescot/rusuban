@@ -1,14 +1,28 @@
 import assert from "node:assert/strict";
+import type { ChildProcess } from "node:child_process";
+import { EventEmitter } from "node:events";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "vitest";
 import {
 	AcpLauncher,
+	type AcpProgressMilestone,
 	evaluatePermissionPolicy,
 	prepareIsolatedWorktree,
 	resolveAcpCommand,
+	terminateChildProcess,
 } from "./acp-launcher.js";
+
+function isPidAlive(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (err) {
+		const code = (err as NodeJS.ErrnoException).code;
+		return code === "EPERM";
+	}
+}
 
 describe("AcpLauncher with real stdio JSON-RPC ACP adapter", () => {
 	it("injects role-scoped MCP config, streams updates, and enforces FR-091 permissions", async () => {
@@ -167,5 +181,179 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
 		assert.deepEqual(resolveAcpCommand("opencode"), ["opencode", "acp"]);
 		assert.ok(resolveAcpCommand("codex").length >= 1);
 		assert.ok(resolveAcpCommand("claude").length >= 1);
+	});
+
+	it("escalates SIGTERM -> grace -> SIGKILL cleanly when a process ignores SIGTERM", async () => {
+		// 1. Cooperative child exits on SIGTERM -> SIGKILL never sent
+		const coopSignals: string[] = [];
+		const coopChild = Object.assign(new EventEmitter(), {
+			pid: 42001,
+			exitCode: null as number | null,
+			signalCode: null as NodeJS.Signals | null,
+			kill(sig: NodeJS.Signals) {
+				coopSignals.push(sig);
+				if (sig === "SIGTERM") {
+					this.signalCode = "SIGTERM";
+					setTimeout(() => this.emit("exit", null, "SIGTERM"), 15);
+				}
+				return true;
+			},
+		}) as unknown as ChildProcess;
+
+		const coopRes = await terminateChildProcess(coopChild, { graceMs: 120 });
+		assert.equal(coopRes.exited, true);
+		assert.equal(coopRes.signalUsed, "SIGTERM");
+		assert.deepEqual(coopSignals, ["SIGTERM"]);
+
+		// 2. Stubborn child ignores SIGTERM -> escalates to SIGKILL after graceMs
+		const stubbornSignals: string[] = [];
+		const stubbornChild = Object.assign(new EventEmitter(), {
+			pid: 42002,
+			exitCode: null as number | null,
+			signalCode: null as NodeJS.Signals | null,
+			kill(sig: NodeJS.Signals) {
+				stubbornSignals.push(sig);
+				if (sig === "SIGKILL") {
+					this.signalCode = "SIGKILL";
+					setTimeout(() => this.emit("exit", null, "SIGKILL"), 10);
+				}
+				return true;
+			},
+		}) as unknown as ChildProcess;
+
+		const startedAt = Date.now();
+		const stubbornRes = await terminateChildProcess(stubbornChild, { graceMs: 80 });
+		const elapsedMs = Date.now() - startedAt;
+		assert.equal(stubbornRes.exited, true);
+		assert.equal(stubbornRes.signalUsed, "SIGKILL");
+		assert.deepEqual(stubbornSignals, ["SIGTERM", "SIGKILL"]);
+		assert.ok(elapsedMs >= 60, `Expected grace delay before SIGKILL (got ${elapsedMs}ms)`);
+	});
+
+	it("emits progress milestones and cancels a hung ACP adapter + grandchild with zero orphans", async () => {
+		const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "rb-acp-cancel-"));
+		const worktreeDir = path.join(tmpDir, "wt");
+		await fsp.mkdir(worktreeDir, { recursive: true });
+
+		const hungAdapterPath = path.join(tmpDir, "hung-acp.mjs");
+		await fsp.writeFile(
+			hungAdapterPath,
+			`
+import { spawn } from "node:child_process";
+import readline from "node:readline";
+
+// Ignore SIGTERM on POSIX to verify grace -> SIGKILL fallback
+process.on("SIGTERM", () => {});
+
+const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...obj }) + "\\n");
+const keepAlive = setInterval(() => {}, 1000);
+let grandchild = null;
+
+readline.createInterface({ input: process.stdin }).on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+    return;
+  }
+  if (msg.method === "session/new") {
+    send({ id: msg.id, result: { sessionId: "sess-hung" } });
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    grandchild = spawn(process.execPath, ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"], {
+      stdio: "ignore",
+      windowsHide: true,
+    });
+    send({
+      method: "session/update",
+      params: {
+        sessionId: "sess-hung",
+        adapterPid: process.pid,
+        grandchildPid: grandchild.pid,
+        update: { sessionUpdate: "agent_message_chunk", text: "Spawning build worker" },
+      },
+    });
+    // Deliberately never respond to session/prompt (simulates frozen ACP run)
+  }
+});
+void keepAlive;
+`,
+			"utf8",
+		);
+
+		let adapterPid = 0;
+		let grandchildPid = 0;
+		const milestones: AcpProgressMilestone[] = [];
+		const launcher = new AcpLauncher({ cancelGraceMs: 120 });
+
+		try {
+			let readyResolve!: () => void;
+			const ready = new Promise<void>((resolve) => {
+				readyResolve = resolve;
+			});
+
+			const runPromise = launcher.run(
+				{
+					runId: "run-hung-1",
+					harness: "codex",
+					repoDir: tmpDir,
+					worktreeDir,
+					prompt: "Hang until cancelled",
+					role: "dev",
+					mcpUrl: "https://cloud.example.com/mcp",
+					mcpBearerToken: "tok",
+				},
+				{
+					commandOverrides: { codex: [process.execPath, hungAdapterPath] },
+					onEvent: (ev) => {
+						if (ev.type === "session/update") {
+							const update = ev.payload.update as { adapterPid?: number; grandchildPid?: number };
+							if (typeof update.adapterPid === "number") adapterPid = update.adapterPid;
+							if (typeof update.grandchildPid === "number") grandchildPid = update.grandchildPid;
+							if (adapterPid > 0 && grandchildPid > 0) readyResolve();
+						}
+					},
+					onProgress: (m) => milestones.push(m),
+				},
+			);
+
+			await ready;
+			assert.equal(launcher.hasActiveRun("run-hung-1"), true);
+			assert.ok(isPidAlive(adapterPid));
+			assert.ok(isPidAlive(grandchildPid));
+			assert.ok(milestones.some((m) => m.phase === "starting"));
+			assert.ok(
+				milestones.some(
+					(m) => m.phase === "running" && m.message.includes("Spawning build worker"),
+				),
+			);
+
+			const cancelled = await launcher.cancel("run-hung-1", "Watchdog stall timeout");
+			assert.equal(cancelled, true);
+
+			const result = await runPromise;
+			assert.equal(result.ok, false);
+			assert.equal(result.cancelled, true);
+			assert.equal(result.stopReason, "cancelled");
+			assert.equal(launcher.hasActiveRun("run-hung-1"), false);
+
+			// Allow brief OS reap window and verify zero orphan processes remain
+			await new Promise((r) => setTimeout(r, 120));
+			assert.equal(isPidAlive(adapterPid), false, "ACP adapter process should be terminated");
+			assert.equal(isPidAlive(grandchildPid), false, "Grandchild process should not be orphaned");
+		} finally {
+			await launcher.cancelAll("test cleanup");
+			for (const pid of [grandchildPid, adapterPid]) {
+				if (pid > 0 && isPidAlive(pid)) {
+					try {
+						process.kill(pid, "SIGKILL");
+					} catch {
+						// already gone
+					}
+				}
+			}
+			await fsp.rm(tmpDir, { recursive: true, force: true });
+		}
 	});
 });
