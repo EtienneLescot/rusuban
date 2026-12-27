@@ -1,7 +1,7 @@
 import os from "node:os";
 import { AcpLauncher } from "./acp-launcher.js";
 import type { ExecFn } from "./capabilities.js";
-import { defaultExec, detectCapabilities } from "./capabilities.js";
+import { DEFAULT_KILL_GRACE_MS, defaultExec, detectCapabilities } from "./capabilities.js";
 import { signRunnerPayload } from "./crypto.js";
 import { resetEnv } from "./env-reset.js";
 import { type FetchLike, installBuild } from "./installer.js";
@@ -19,6 +19,7 @@ import {
 	type ResetEnvParams,
 	type RunnerCapabilities,
 	type RunnerToolName,
+	type RunProgressParams,
 	type SupervisorExecParams,
 	safeParseWireMessage,
 	type TrustMode,
@@ -27,6 +28,10 @@ import {
 import { runRefractCapture } from "./refract-runner.js";
 import { assertRootControlAllowed } from "./trust.js";
 import { VncTunnelManager } from "./vnc-tunnel.js";
+
+const DEFAULT_PROGRESS_THROTTLE_MS = 5_000;
+const TERMINAL_PROGRESS_PHASES = new Set(["completed", "failed", "cancelled"]);
+const NOTIFICATION_CAPABLE_METHODS = new Set(["acp.cancel", "job.abort"]);
 
 export interface WebSocketLike {
 	readonly readyState: number;
@@ -60,6 +65,8 @@ export interface SupervisorConfig {
 	runnerVersion?: string;
 	ipcEndpoint?: string;
 	heartbeatIntervalMs?: number;
+	progressThrottleMs?: number;
+	cancelGraceMs?: number;
 	reconnectBaseMs?: number;
 	reconnectMaxMs?: number;
 	exec?: ExecFn;
@@ -68,6 +75,22 @@ export interface SupervisorConfig {
 	ipcClient?: IpcClient;
 	acpLauncher?: AcpLauncher;
 	vncTunnel?: VncTunnelManager;
+}
+
+interface ActiveSupervisorRun {
+	runId: string;
+	projectId?: string;
+	leaseId?: string;
+	kind: "acp" | "refract" | "e2e-computer-use" | "other";
+	abortController: AbortController;
+	cancelled: boolean;
+}
+
+interface RunProgressThrottleState {
+	lastSentAt: number;
+	lastPhase: string;
+	pending?: RunProgressParams;
+	timer: ReturnType<typeof setTimeout> | null;
 }
 
 function defaultWebSocketFactory(
@@ -113,6 +136,8 @@ export class RusubanSupervisor {
 	private activeLeaseId: string | null = null;
 	private sequenceCounter = 0;
 	private lastCapabilities: RunnerCapabilities | null = null;
+	private activeRuns = new Map<string, ActiveSupervisorRun>();
+	private progressStates = new Map<string, RunProgressThrottleState>();
 
 	private readonly exec: ExecFn;
 	private readonly fetchImpl: FetchLike;
@@ -120,14 +145,24 @@ export class RusubanSupervisor {
 	private readonly ipcClient: IpcClient;
 	private readonly acpLauncher: AcpLauncher;
 	private readonly vncTunnel: VncTunnelManager;
+	private readonly cancelGraceMs: number;
 
 	constructor(private readonly config: SupervisorConfig) {
+		this.cancelGraceMs = config.cancelGraceMs ?? DEFAULT_KILL_GRACE_MS;
 		this.exec = config.exec ?? defaultExec;
 		this.fetchImpl = config.fetch ?? globalThis.fetch;
 		this.wsFactory = config.webSocketFactory ?? defaultWebSocketFactory;
 		this.ipcClient = config.ipcClient ?? new IpcClient(config.ipcEndpoint ?? defaultIpcEndpoint());
-		this.acpLauncher = config.acpLauncher ?? new AcpLauncher();
+		this.acpLauncher = config.acpLauncher ?? new AcpLauncher({ cancelGraceMs: this.cancelGraceMs });
 		this.vncTunnel = config.vncTunnel ?? new VncTunnelManager();
+	}
+
+	private getRunnerId(): string {
+		return this.config.runnerId ?? `${this.config.runnerName}-${os.hostname()}`;
+	}
+
+	getActiveLeaseId(): string | null {
+		return this.activeLeaseId;
 	}
 
 	async collectCapabilities(): Promise<RunnerCapabilities> {
@@ -193,7 +228,7 @@ export class RusubanSupervisor {
 			this.reconnectAttempt = 0;
 			this.sendJson(
 				createWireNotification("runner.hello", {
-					runnerId: this.config.runnerId ?? `${this.config.runnerName}-${os.hostname()}`,
+					runnerId: this.getRunnerId(),
 					name: this.config.runnerName,
 					os: caps.os,
 					arch: caps.arch,
@@ -235,10 +270,9 @@ export class RusubanSupervisor {
 		this.stopHeartbeat();
 		const intervalMs = this.config.heartbeatIntervalMs ?? 15_000;
 		this.heartbeatTimer = setInterval(() => {
-			const runnerId = this.config.runnerId ?? `${this.config.runnerName}-${os.hostname()}`;
 			this.sendJson(
 				createWireNotification("runner.heartbeat", {
-					runnerId,
+					runnerId: this.getRunnerId(),
 					status: this.activeLeaseId ? "busy" : "online",
 					heartbeatAt: new Date().toISOString(),
 					activeLeaseId: this.activeLeaseId,
@@ -256,6 +290,143 @@ export class RusubanSupervisor {
 			clearInterval(this.heartbeatTimer);
 			this.heartbeatTimer = null;
 		}
+	}
+
+	private clearProgressTimer(runId: string): void {
+		const state = this.progressStates.get(runId);
+		if (!state) return;
+		if (state.timer) {
+			clearTimeout(state.timer);
+			state.timer = null;
+		}
+		this.progressStates.delete(runId);
+	}
+
+	private clearAllProgressTimers(): void {
+		for (const state of this.progressStates.values()) {
+			if (state.timer) {
+				clearTimeout(state.timer);
+				state.timer = null;
+			}
+		}
+		this.progressStates.clear();
+	}
+
+	/**
+	 * Throttles and emits `run.progress` notifications back to Rusuban Cloud over WebSocket.
+	 * - Emits immediately on first milestone, on phase transitions, on terminal phases
+	 *   (`completed`, `failed`, `cancelled`), or once `progressThrottleMs` has elapsed.
+	 * - Coalesces bursts within `progressThrottleMs` into a single trailing emit.
+	 * - Never synthesizes periodic heartbeats, so a genuinely frozen job stops emitting
+	 *   and triggers the cloud stall watchdog.
+	 */
+	emitRunProgress(
+		input: Omit<RunProgressParams, "runnerId" | "at"> & { at?: string },
+		options: { force?: boolean } = {},
+	): void {
+		if (!input.runId) return;
+
+		const params: RunProgressParams = {
+			runId: input.runId,
+			...(input.projectId ? { projectId: input.projectId } : {}),
+			runnerId: this.getRunnerId(),
+			phase: input.phase,
+			message: input.message,
+			...(input.step ? { step: input.step } : {}),
+			...(input.percent !== undefined ? { percent: input.percent } : {}),
+			at: input.at ?? new Date().toISOString(),
+		};
+
+		const isTerminal = TERMINAL_PROGRESS_PHASES.has(params.phase);
+		const throttleMs = this.config.progressThrottleMs ?? DEFAULT_PROGRESS_THROTTLE_MS;
+		const existing = this.progressStates.get(params.runId);
+		const now = Date.now();
+
+		const shouldEmitNow =
+			options.force === true ||
+			isTerminal ||
+			!existing ||
+			existing.lastPhase !== params.phase ||
+			throttleMs <= 0 ||
+			now - existing.lastSentAt >= throttleMs;
+
+		if (shouldEmitNow) {
+			if (existing?.timer) {
+				clearTimeout(existing.timer);
+				existing.timer = null;
+			}
+			this.sendJson(createWireNotification("run.progress", params));
+			if (isTerminal) {
+				this.progressStates.delete(params.runId);
+			} else {
+				this.progressStates.set(params.runId, {
+					lastSentAt: now,
+					lastPhase: params.phase,
+					timer: null,
+				});
+			}
+			return;
+		}
+
+		existing.pending = params;
+		if (!existing.timer) {
+			const delay = Math.max(1, throttleMs - (now - existing.lastSentAt));
+			existing.timer = setTimeout(() => {
+				existing.timer = null;
+				const next = existing.pending;
+				existing.pending = undefined;
+				if (!next) return;
+				const activeRun = this.activeRuns.get(next.runId);
+				if (activeRun?.cancelled) return;
+				this.sendJson(createWireNotification("run.progress", next));
+				existing.lastSentAt = Date.now();
+				existing.lastPhase = next.phase;
+			}, delay);
+			existing.timer.unref?.();
+		}
+	}
+
+	private async cancelActiveRun(input: {
+		runId: string;
+		leaseId?: string;
+		reason?: string;
+		method: "acp.cancel" | "job.abort";
+	}): Promise<{ cancelled: boolean; leaseCleared: boolean }> {
+		const { runId, leaseId, reason, method } = input;
+		const activeRun = this.activeRuns.get(runId);
+
+		let cancelled = false;
+		if (activeRun) {
+			activeRun.cancelled = true;
+			activeRun.abortController.abort(reason ?? `Cancelled via ${method}`);
+			cancelled = true;
+		}
+
+		const acpCancelled = await this.acpLauncher.cancel(runId, reason);
+		if (acpCancelled) {
+			cancelled = true;
+		}
+
+		const targetLeaseId = leaseId ?? activeRun?.leaseId;
+		let leaseCleared = false;
+		if (targetLeaseId && this.activeLeaseId === targetLeaseId) {
+			this.activeLeaseId = null;
+			leaseCleared = true;
+		}
+
+		this.clearProgressTimer(runId);
+		this.emitRunProgress(
+			{
+				runId,
+				projectId: activeRun?.projectId,
+				phase: "cancelled",
+				step: method,
+				message: reason ? `Run cancelled: ${reason}` : `Run cancelled via ${method}`,
+			},
+			{ force: true },
+		);
+
+		return { cancelled, leaseCleared };
 	}
 
 	private scheduleReconnect(): void {
@@ -289,7 +460,7 @@ export class RusubanSupervisor {
 		}
 
 		// First validate known protocol wire messages, while also supporting extended supervisor methods
-		// (supervisor.reset_env, supervisor.vnc_tunnel, qa.run_refract, acp.cancel) cleanly.
+		// (supervisor.reset_env, supervisor.vnc_tunnel, qa.run_refract) cleanly.
 		const wireCheck = safeParseWireMessage(parsedJson);
 		const msg = parsedJson as {
 			jsonrpc?: string;
@@ -298,9 +469,20 @@ export class RusubanSupervisor {
 			params?: Record<string, unknown>;
 		};
 
-		if (msg.jsonrpc !== "2.0" || !msg.method || msg.id === undefined) {
+		if (msg.jsonrpc !== "2.0" || !msg.method) {
 			if (!wireCheck.ok && msg.id !== undefined) {
 				this.sendJson(createWireError(msg.id, -32600, wireCheck.error));
+			}
+			return;
+		}
+
+		if (msg.id === undefined) {
+			if (NOTIFICATION_CAPABLE_METHODS.has(msg.method)) {
+				try {
+					await this.dispatchMethod(msg.method, msg.params ?? {});
+				} catch {
+					// Notifications must not produce JSON-RPC error responses
+				}
 			}
 			return;
 		}
@@ -403,8 +585,13 @@ export class RusubanSupervisor {
 			}
 
 			case "acp.start": {
+				const runId = String(params.runId ?? "");
+				const projectId = typeof params.projectId === "string" ? params.projectId : undefined;
+				const leaseId = typeof params.leaseId === "string" ? params.leaseId : undefined;
 				const acpParams: AcpStartParams = {
-					runId: String(params.runId ?? ""),
+					runId,
+					projectId,
+					leaseId,
 					harness: (params.harness as AcpStartParams["harness"]) ?? "codex",
 					repoDir: String(params.repoDir ?? params.repoUrl ?? ""),
 					ref:
@@ -416,77 +603,266 @@ export class RusubanSupervisor {
 					mcpBearerToken: String(params.mcpToken ?? params.mcpBearerToken ?? ""),
 					model: typeof params.model === "string" ? params.model : undefined,
 				};
-				return this.acpLauncher.run(acpParams, {
-					exec: this.exec,
-					onEvent: (ev) => {
-						this.sendJson(
-							createWireNotification("acp.event", {
-								runId: ev.runId,
-								sequence: ++this.sequenceCounter,
-								eventType: ev.type,
-								payload: ev.payload,
-								timestamp: new Date().toISOString(),
-							}),
-						);
-					},
-				});
+				const activeRun: ActiveSupervisorRun = {
+					runId,
+					projectId,
+					leaseId,
+					kind: "acp",
+					abortController: new AbortController(),
+					cancelled: false,
+				};
+				if (runId) {
+					this.activeRuns.set(runId, activeRun);
+				}
+				if (leaseId) {
+					this.activeLeaseId = leaseId;
+				}
+				try {
+					return await this.acpLauncher.run(acpParams, {
+						exec: this.exec,
+						onEvent: (ev) => {
+							this.sendJson(
+								createWireNotification("acp.event", {
+									runId: ev.runId,
+									sequence: ++this.sequenceCounter,
+									eventType: ev.type,
+									payload: ev.payload,
+									timestamp: new Date().toISOString(),
+								}),
+							);
+						},
+						onProgress: (milestone) => {
+							if (activeRun.cancelled) return;
+							this.emitRunProgress({
+								runId: milestone.runId,
+								projectId,
+								phase: milestone.phase,
+								message: milestone.message,
+								step: milestone.step,
+								percent: milestone.percent,
+							});
+						},
+					});
+				} finally {
+					if (runId && this.activeRuns.get(runId) === activeRun) {
+						this.activeRuns.delete(runId);
+					}
+					if (leaseId && this.activeLeaseId === leaseId) {
+						this.activeLeaseId = null;
+					}
+				}
 			}
 
 			case "acp.cancel": {
-				return { cancelled: await this.acpLauncher.cancel(String(params.runId ?? "")) };
+				const runId = typeof params.runId === "string" ? params.runId.trim() : "";
+				if (!runId) {
+					throw Object.assign(new Error("acp.cancel requires a non-empty runId"), { code: -32602 });
+				}
+				const reason = typeof params.reason === "string" ? params.reason : undefined;
+				const { cancelled, leaseCleared } = await this.cancelActiveRun({
+					runId,
+					reason,
+					method: "acp.cancel",
+				});
+				return { cancelled, runId, leaseCleared };
+			}
+
+			case "job.abort": {
+				const runId = typeof params.runId === "string" ? params.runId.trim() : "";
+				if (!runId) {
+					throw Object.assign(new Error("job.abort requires a non-empty runId"), { code: -32602 });
+				}
+				const leaseId = typeof params.leaseId === "string" ? params.leaseId : undefined;
+				const reason = typeof params.reason === "string" ? params.reason : undefined;
+				const { cancelled, leaseCleared } = await this.cancelActiveRun({
+					runId,
+					leaseId,
+					reason,
+					method: "job.abort",
+				});
+				return {
+					aborted: cancelled || leaseCleared,
+					cancelled,
+					runId,
+					...(leaseId ? { leaseId } : {}),
+					leaseCleared,
+				};
 			}
 
 			case "qa.run_refract": {
-				return runRefractCapture(
-					{
-						projectDir: String(params.projectDir ?? ""),
-						outputDir: String(params.outputDir ?? ""),
-						platform: (params.platform as RunnerCapabilities["os"] | undefined) ?? caps.os,
-						sequences: Boolean(params.sequences),
-						states: typeof params.states === "string" ? params.states : undefined,
-						filter: typeof params.filter === "string" ? params.filter : undefined,
-						uploadUrls: params.uploadUrls as Record<string, string> | undefined,
-					},
-					{ exec: this.exec, fetch: this.fetchImpl },
-				);
+				const runId = typeof params.runId === "string" ? params.runId : undefined;
+				const projectId = typeof params.projectId === "string" ? params.projectId : undefined;
+				const leaseId = typeof params.leaseId === "string" ? params.leaseId : undefined;
+				const activeRun: ActiveSupervisorRun | null = runId
+					? {
+							runId,
+							projectId,
+							leaseId,
+							kind: "refract",
+							abortController: new AbortController(),
+							cancelled: false,
+						}
+					: null;
+				if (runId && activeRun) {
+					this.activeRuns.set(runId, activeRun);
+				}
+				if (leaseId) {
+					this.activeLeaseId = leaseId;
+				}
+				try {
+					return await runRefractCapture(
+						{
+							runId,
+							projectId,
+							leaseId,
+							projectDir: String(params.projectDir ?? ""),
+							outputDir: String(params.outputDir ?? ""),
+							platform: (params.platform as RunnerCapabilities["os"] | undefined) ?? caps.os,
+							sequences: Boolean(params.sequences),
+							states: typeof params.states === "string" ? params.states : undefined,
+							filter: typeof params.filter === "string" ? params.filter : undefined,
+							uploadUrls: params.uploadUrls as Record<string, string> | undefined,
+						},
+						{
+							exec: this.exec,
+							fetch: this.fetchImpl,
+							signal: activeRun?.abortController.signal,
+							killGraceMs: this.cancelGraceMs,
+							onProgress: runId
+								? (milestone) => {
+										if (activeRun?.cancelled) return;
+										this.emitRunProgress({
+											runId,
+											projectId,
+											phase: milestone.phase,
+											message: milestone.message,
+											step: milestone.step,
+											percent: milestone.percent,
+										});
+									}
+								: undefined,
+						},
+					);
+				} finally {
+					if (runId && activeRun && this.activeRuns.get(runId) === activeRun) {
+						this.activeRuns.delete(runId);
+					}
+					if (leaseId && this.activeLeaseId === leaseId) {
+						this.activeLeaseId = null;
+					}
+				}
 			}
 
 			case "job.dispatch": {
 				const jobId = String(params.jobId ?? "");
 				const runId = String(params.runId ?? "");
+				const leaseId = typeof params.leaseId === "string" ? params.leaseId : undefined;
+				const projectId = typeof params.projectId === "string" ? params.projectId : undefined;
 				const kind = String(params.kind ?? "");
 				const payload =
 					typeof params.payload === "object" && params.payload !== null
 						? (params.payload as Record<string, unknown>)
 						: {};
-				if (kind === "acp") {
-					const res = await this.dispatchMethod("acp.start", { ...payload, runId });
-					this.sendJson(
-						createWireNotification("job.result", {
-							jobId,
+				if (leaseId) {
+					this.activeLeaseId = leaseId;
+				}
+				if (runId) {
+					this.emitRunProgress({
+						runId,
+						projectId,
+						phase: "starting",
+						step: `job.${kind || "dispatch"}`,
+						message: `Dispatched ${kind || "job"} (${jobId || runId})`,
+					});
+				}
+				try {
+					if (kind === "acp") {
+						const res = (await this.dispatchMethod("acp.start", {
+							...payload,
 							runId,
-							status: "passed",
-							finishedAt: new Date().toISOString(),
-						}),
-					);
-					return res;
-				}
-				if (kind === "refract") {
-					const res = await this.dispatchMethod("qa.run_refract", payload);
-					this.sendJson(
-						createWireNotification("job.result", {
-							jobId,
+							...(projectId ? { projectId } : {}),
+							...(leaseId ? { leaseId } : {}),
+						})) as { ok?: boolean; cancelled?: boolean; stopReason?: string };
+						const status =
+							res.cancelled || res.stopReason === "cancelled"
+								? "cancelled"
+								: res.ok
+									? "passed"
+									: "failed";
+						this.sendJson(
+							createWireNotification("job.result", {
+								jobId,
+								runId,
+								status,
+								finishedAt: new Date().toISOString(),
+							}),
+						);
+						return res;
+					}
+					if (kind === "refract") {
+						const res = (await this.dispatchMethod("qa.run_refract", {
+							...payload,
 							runId,
-							status: (res as { ok?: boolean }).ok ? "passed" : "failed",
-							finishedAt: new Date().toISOString(),
-						}),
-					);
-					return res;
+							...(projectId ? { projectId } : {}),
+							...(leaseId ? { leaseId } : {}),
+						})) as { ok?: boolean; cancelled?: boolean };
+						const status = res.cancelled ? "cancelled" : res.ok ? "passed" : "failed";
+						this.sendJson(
+							createWireNotification("job.result", {
+								jobId,
+								runId,
+								status,
+								finishedAt: new Date().toISOString(),
+							}),
+						);
+						return res;
+					}
+					if (kind === "e2e-computer-use") {
+						const activeRun: ActiveSupervisorRun | null = runId
+							? {
+									runId,
+									projectId,
+									leaseId,
+									kind: "e2e-computer-use",
+									abortController: new AbortController(),
+									cancelled: false,
+								}
+							: null;
+						if (runId && activeRun) {
+							this.activeRuns.set(runId, activeRun);
+							this.emitRunProgress({
+								runId,
+								projectId,
+								phase: "running",
+								step: "desktop.rpc",
+								message: "Executing desktop QA action",
+							});
+						}
+						try {
+							const res = await this.ipcClient.call("desktop.rpc", payload, 60_000);
+							if (runId && !activeRun?.cancelled) {
+								this.emitRunProgress({
+									runId,
+									projectId,
+									phase: "completed",
+									step: "desktop.rpc",
+									percent: 100,
+									message: "Desktop QA action completed",
+								});
+							}
+							return res;
+						} finally {
+							if (runId && activeRun && this.activeRuns.get(runId) === activeRun) {
+								this.activeRuns.delete(runId);
+							}
+						}
+					}
+					throw new Error(`Unsupported job.dispatch kind: ${kind}`);
+				} finally {
+					if (leaseId && this.activeLeaseId === leaseId) {
+						this.activeLeaseId = null;
+					}
 				}
-				if (kind === "e2e-computer-use") {
-					return this.ipcClient.call("desktop.rpc", payload, 60_000);
-				}
-				throw new Error(`Unsupported job.dispatch kind: ${kind}`);
 			}
 
 			default:
@@ -497,10 +873,18 @@ export class RusubanSupervisor {
 	async stop(): Promise<void> {
 		this.stopped = true;
 		this.stopHeartbeat();
+		this.clearAllProgressTimers();
 		if (this.reconnectTimer) {
 			clearTimeout(this.reconnectTimer);
 			this.reconnectTimer = null;
 		}
+		for (const activeRun of this.activeRuns.values()) {
+			activeRun.cancelled = true;
+			activeRun.abortController.abort("supervisor shutting down");
+		}
+		await this.acpLauncher.cancelAll("supervisor shutting down");
+		this.activeRuns.clear();
+		this.activeLeaseId = null;
 		this.vncTunnel.stopInternal();
 		this.ipcClient.close();
 		this.ws?.close(1000, "supervisor shutting down");

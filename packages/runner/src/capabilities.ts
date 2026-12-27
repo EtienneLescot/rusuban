@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { ChildProcess, execFile, spawn } from "node:child_process";
 import os from "node:os";
 import { promisify } from "node:util";
 import type {
@@ -15,45 +15,272 @@ import type {
 
 const execFileAsync = promisify(execFile);
 
+export const DEFAULT_KILL_GRACE_MS = 1_500;
+const FORCE_EXIT_WAIT_MS = 3_000;
+const MAX_EXEC_BUFFER_BYTES = 4 * 1024 * 1024;
+
+export interface TerminateChildOptions {
+	/** Grace period in ms between SIGTERM and SIGKILL escalation (default: 1500ms). */
+	graceMs?: number;
+	/** Whether child was spawned detached as its own POSIX process group leader. */
+	detachedGroup?: boolean;
+	/** Optional override for killing process groups/trees (useful in unit tests). */
+	killProcessGroup?: (pid: number, signal: NodeJS.Signals) => void;
+}
+
+export interface TerminateChildResult {
+	signalUsed: "none" | "SIGTERM" | "SIGKILL";
+	exited: boolean;
+}
+
+function runWindowsTaskkill(pid: number, force: boolean): Promise<void> {
+	return new Promise((resolve) => {
+		const args = force ? ["/PID", String(pid), "/T", "/F"] : ["/PID", String(pid), "/T"];
+		const killer = spawn("taskkill", args, {
+			stdio: "ignore",
+			windowsHide: true,
+		});
+		killer.once("error", () => resolve());
+		killer.once("close", () => resolve());
+	});
+}
+
+function waitForChildExit(child: ChildProcess, timeoutMs: number): Promise<boolean> {
+	if (child.exitCode !== null || child.signalCode !== null) {
+		return Promise.resolve(true);
+	}
+	return new Promise((resolve) => {
+		let done = false;
+		const finish = (exited: boolean) => {
+			if (done) return;
+			done = true;
+			clearTimeout(timer);
+			child.removeListener("exit", onExit);
+			child.removeListener("close", onExit);
+			resolve(exited);
+		};
+		const onExit = () => finish(true);
+		const timer = setTimeout(() => finish(false), Math.max(1, timeoutMs));
+		timer.unref?.();
+		child.once("exit", onExit);
+		child.once("close", onExit);
+	});
+}
+
+/**
+ * Cleanly terminates a child process and its entire process tree/group:
+ * 1. Sends SIGTERM (POSIX process group `-pid`, Windows graceful tree signal, or `child.kill`)
+ * 2. Waits up to `graceMs` for clean exit
+ * 3. Escalates to SIGKILL (`kill -9 -pid` on POSIX, `taskkill /T /F` + `SIGKILL` on Windows)
+ *    so zero orphan processes remain.
+ */
+export async function terminateChildProcess(
+	child: ChildProcess,
+	options: TerminateChildOptions = {},
+): Promise<TerminateChildResult> {
+	if (child.exitCode !== null || child.signalCode !== null) {
+		return { signalUsed: "none", exited: true };
+	}
+
+	const graceMs = options.graceMs ?? DEFAULT_KILL_GRACE_MS;
+	const isRealChild = child instanceof ChildProcess;
+	const pid = typeof child.pid === "number" && child.pid > 0 ? child.pid : undefined;
+
+	const sendSignal = async (signal: "SIGTERM" | "SIGKILL"): Promise<void> => {
+		if (options.killProcessGroup && pid !== undefined) {
+			try {
+				options.killProcessGroup(pid, signal);
+			} catch {
+				// process may already have exited
+			}
+			try {
+				child.kill(signal);
+			} catch {
+				// ignore ESRCH
+			}
+			return;
+		}
+
+		if (process.platform === "win32" && isRealChild && pid !== undefined) {
+			if (signal === "SIGTERM") {
+				// On Windows, child.kill("SIGTERM") calls TerminateProcess on the parent alone,
+				// which can orphan grandchildren before taskkill /T can walk the tree.
+				// Send a non-forced tree close first, giving cooperative adapters `graceMs` to exit
+				// cleanly before escalating to forced tree termination (`taskkill /T /F`).
+				void runWindowsTaskkill(pid, false);
+				return;
+			}
+			await runWindowsTaskkill(pid, true);
+			try {
+				child.kill("SIGKILL");
+			} catch {
+				// ignore if already terminated by taskkill
+			}
+			return;
+		}
+
+		if (process.platform !== "win32" && options.detachedGroup && pid !== undefined) {
+			try {
+				process.kill(-pid, signal);
+				return;
+			} catch {
+				// fall back to direct child signal
+			}
+		}
+
+		try {
+			child.kill(signal);
+		} catch {
+			// ignore ESRCH
+		}
+	};
+
+	await sendSignal("SIGTERM");
+	const exitedGracefully = await waitForChildExit(child, graceMs);
+	if (exitedGracefully) {
+		return { signalUsed: "SIGTERM", exited: true };
+	}
+
+	await sendSignal("SIGKILL");
+	const exitedForcefully = await waitForChildExit(child, FORCE_EXIT_WAIT_MS);
+	return { signalUsed: "SIGKILL", exited: exitedForcefully };
+}
+
 export interface ExecOutput {
 	code: number;
 	stdout: string;
 	stderr: string;
+	aborted?: boolean;
+}
+
+export interface ExecOptions {
+	timeoutMs?: number;
+	env?: NodeJS.ProcessEnv;
+	cwd?: string;
+	signal?: AbortSignal;
+	killGraceMs?: number;
+	onStdout?: (chunk: string) => void;
+	onStderr?: (chunk: string) => void;
 }
 
 export type ExecFn = (
 	command: string,
 	args: string[],
-	options?: { timeoutMs?: number; env?: NodeJS.ProcessEnv },
+	options?: ExecOptions,
 ) => Promise<ExecOutput>;
 
 export async function defaultExec(
 	command: string,
 	args: string[],
-	options: { timeoutMs?: number; env?: NodeJS.ProcessEnv } = {},
+	options: ExecOptions = {},
 ): Promise<ExecOutput> {
-	try {
-		const { stdout, stderr } = await execFileAsync(command, args, {
-			timeout: options.timeoutMs ?? 8000,
-			env: options.env ?? process.env,
-			windowsHide: true,
-			encoding: "utf8",
-			maxBuffer: 4 * 1024 * 1024,
-		});
-		return { code: 0, stdout: stdout ?? "", stderr: stderr ?? "" };
-	} catch (error) {
-		const err = error as {
-			code?: number | string;
-			stdout?: string;
-			stderr?: string;
-			message?: string;
-		};
-		return {
-			code: typeof err.code === "number" ? err.code : 1,
-			stdout: err.stdout ?? "",
-			stderr: err.stderr ?? err.message ?? "",
-		};
+	if (!options.signal && !options.onStdout && !options.onStderr && !options.cwd) {
+		try {
+			const { stdout, stderr } = await execFileAsync(command, args, {
+				timeout: options.timeoutMs ?? 8000,
+				env: options.env ?? process.env,
+				windowsHide: true,
+				encoding: "utf8",
+				maxBuffer: MAX_EXEC_BUFFER_BYTES,
+			});
+			return { code: 0, stdout: stdout ?? "", stderr: stderr ?? "" };
+		} catch (error) {
+			const err = error as {
+				code?: number | string;
+				stdout?: string;
+				stderr?: string;
+				message?: string;
+			};
+			return {
+				code: typeof err.code === "number" ? err.code : 1,
+				stdout: err.stdout ?? "",
+				stderr: err.stderr ?? err.message ?? "",
+			};
+		}
 	}
+
+	if (options.signal?.aborted) {
+		return { code: 1, stdout: "", stderr: "Process aborted before launch", aborted: true };
+	}
+
+	const detachedGroup = process.platform !== "win32";
+	const child = spawn(command, args, {
+		cwd: options.cwd,
+		env: options.env ?? process.env,
+		stdio: ["ignore", "pipe", "pipe"],
+		windowsHide: true,
+		detached: detachedGroup,
+	});
+
+	let stdout = "";
+	let stderr = "";
+	let aborted = false;
+	let timedOut = false;
+
+	const appendCapped = (current: string, chunk: string): string => {
+		const next = current + chunk;
+		return next.length > MAX_EXEC_BUFFER_BYTES ? next.slice(-MAX_EXEC_BUFFER_BYTES) : next;
+	};
+
+	child.stdout?.setEncoding("utf8").on("data", (chunk: string) => {
+		stdout = appendCapped(stdout, chunk);
+		options.onStdout?.(chunk);
+	});
+	child.stderr?.setEncoding("utf8").on("data", (chunk: string) => {
+		stderr = appendCapped(stderr, chunk);
+		options.onStderr?.(chunk);
+	});
+
+	const timeoutMs = options.timeoutMs ?? 8000;
+	let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
+	if (timeoutMs > 0) {
+		timeoutTimer = setTimeout(() => {
+			timedOut = true;
+			void terminateChildProcess(child, {
+				graceMs: options.killGraceMs ?? DEFAULT_KILL_GRACE_MS,
+				detachedGroup,
+			});
+		}, timeoutMs);
+		timeoutTimer.unref?.();
+	}
+
+	const onAbort = () => {
+		aborted = true;
+		void terminateChildProcess(child, {
+			graceMs: options.killGraceMs ?? DEFAULT_KILL_GRACE_MS,
+			detachedGroup,
+		});
+	};
+	options.signal?.addEventListener("abort", onAbort, { once: true });
+
+	return new Promise<ExecOutput>((resolve) => {
+		let settled = false;
+		const finish = (code: number, extraStderr?: string) => {
+			if (settled) return;
+			settled = true;
+			if (timeoutTimer) clearTimeout(timeoutTimer);
+			options.signal?.removeEventListener("abort", onAbort);
+			const finalStderr = extraStderr
+				? stderr
+					? `${stderr}\n${extraStderr}`
+					: extraStderr
+				: stderr;
+			resolve({
+				code,
+				stdout,
+				stderr: finalStderr,
+				...(aborted ? { aborted: true } : {}),
+			});
+		};
+
+		child.once("error", (err) => {
+			finish(1, err.message);
+		});
+		child.once("close", (code) => {
+			const finalCode = typeof code === "number" ? code : 1;
+			finish(finalCode, timedOut ? `Process timed out after ${timeoutMs}ms` : undefined);
+		});
+	});
 }
 
 export function mapNodePlatform(platform: NodeJS.Platform = process.platform): RunnerOs {

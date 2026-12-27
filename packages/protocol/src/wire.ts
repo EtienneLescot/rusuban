@@ -16,12 +16,15 @@ export const WIRE_METHODS = [
 	"job.dispatch",
 	"job.event",
 	"job.result",
+	"job.abort",
+	"run.progress",
 	"desktop.rpc",
 	"supervisor.exec",
 	"supervisor.install_build",
 	"supervisor.ota_update",
 	"acp.start",
 	"acp.event",
+	"acp.cancel",
 ] as const;
 
 export const WireMethodSchema = z.enum(WIRE_METHODS);
@@ -103,6 +106,25 @@ export const JobResultParamsSchema = z.object({
 	finishedAt: IsoDateTimeSchema,
 });
 export type JobResultParams = z.infer<typeof JobResultParamsSchema>;
+
+export const JobAbortParamsSchema = z.object({
+	runId: z.string().min(1),
+	leaseId: z.string().min(1).optional(),
+	reason: z.string().optional(),
+});
+export type JobAbortParams = z.infer<typeof JobAbortParamsSchema>;
+
+export const RunProgressParamsSchema = z.object({
+	runId: z.string().min(1),
+	projectId: z.string().min(1).optional(),
+	runnerId: z.string().min(1),
+	phase: z.string().min(1),
+	message: z.string(),
+	step: z.string().min(1).optional(),
+	percent: z.number().min(0).max(100).optional(),
+	at: IsoDateTimeSchema.optional(),
+});
+export type RunProgressParams = z.infer<typeof RunProgressParamsSchema>;
 
 export const DesktopRpcMethodSchema = z.enum([
 	"doctor",
@@ -349,6 +371,12 @@ export const AcpEventParamsSchema = z.object({
 });
 export type AcpEventParams = z.infer<typeof AcpEventParamsSchema>;
 
+export const AcpCancelParamsSchema = z.object({
+	runId: z.string().min(1),
+	reason: z.string().optional(),
+});
+export type AcpCancelParams = z.infer<typeof AcpCancelParamsSchema>;
+
 const makeRpcCallSchema = <M extends WireMethod, P extends z.ZodTypeAny>(method: M, params: P) =>
 	z.object({
 		jsonrpc: z.literal("2.0"),
@@ -365,6 +393,8 @@ export const RunnerHeartbeatCallSchema = makeRpcCallSchema(
 export const JobDispatchCallSchema = makeRpcCallSchema("job.dispatch", JobDispatchParamsSchema);
 export const JobEventCallSchema = makeRpcCallSchema("job.event", JobEventParamsSchema);
 export const JobResultCallSchema = makeRpcCallSchema("job.result", JobResultParamsSchema);
+export const JobAbortCallSchema = makeRpcCallSchema("job.abort", JobAbortParamsSchema);
+export const RunProgressCallSchema = makeRpcCallSchema("run.progress", RunProgressParamsSchema);
 export const DesktopRpcCallSchema = makeRpcCallSchema("desktop.rpc", DesktopRpcParamsSchema);
 export const SupervisorExecCallSchema = makeRpcCallSchema(
 	"supervisor.exec",
@@ -380,6 +410,7 @@ export const SupervisorOtaUpdateCallSchema = makeRpcCallSchema(
 );
 export const AcpStartCallSchema = makeRpcCallSchema("acp.start", AcpStartParamsSchema);
 export const AcpEventCallSchema = makeRpcCallSchema("acp.event", AcpEventParamsSchema);
+export const AcpCancelCallSchema = makeRpcCallSchema("acp.cancel", AcpCancelParamsSchema);
 
 export const WireCallSchema = z.discriminatedUnion("method", [
 	RunnerHelloCallSchema,
@@ -387,12 +418,15 @@ export const WireCallSchema = z.discriminatedUnion("method", [
 	JobDispatchCallSchema,
 	JobEventCallSchema,
 	JobResultCallSchema,
+	JobAbortCallSchema,
+	RunProgressCallSchema,
 	DesktopRpcCallSchema,
 	SupervisorExecCallSchema,
 	SupervisorInstallBuildCallSchema,
 	SupervisorOtaUpdateCallSchema,
 	AcpStartCallSchema,
 	AcpEventCallSchema,
+	AcpCancelCallSchema,
 ]);
 export type WireCall = z.infer<typeof WireCallSchema>;
 

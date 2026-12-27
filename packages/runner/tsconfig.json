@@ -3,7 +3,11 @@
 	"compilerOptions": {
 		"rootDir": "src",
 		"outDir": "dist",
-		"types": ["node"]
+		"types": ["node"],
+		"paths": {
+			"@rusuban/protocol": ["../protocol/dist/index.d.ts"],
+			"@rusuban/protocol/*": ["../protocol/dist/*.d.ts"]
+		}
 	},
 	"include": ["src/**/*.ts"],
 	"exclude": ["src/**/*.test.ts", "dist", "node_modules"]
