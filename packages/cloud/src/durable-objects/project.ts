@@ -53,6 +53,7 @@ import type {
 	Tier,
 	WorkflowMode,
 } from "../types/env.js";
+import type { RpcJsonObject } from "./run.js";
 
 export interface FeatureRecord {
 	id: string;
@@ -416,6 +417,19 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 					error TEXT,
 					delivered_at TEXT NOT NULL
 				);
+				CREATE TABLE IF NOT EXISTS project_runs (
+					id TEXT PRIMARY KEY,
+					feature_ref TEXT NOT NULL,
+					runner_id TEXT,
+					engine TEXT NOT NULL,
+					title TEXT NOT NULL,
+					status TEXT NOT NULL,
+					satisfaction_score REAL,
+					duration_sec REAL NOT NULL DEFAULT 0,
+					summary_json TEXT NOT NULL DEFAULT '{}',
+					started_at TEXT NOT NULL,
+					finished_at TEXT
+				);
 				CREATE INDEX IF NOT EXISTS idx_evidence_bundles_release_tag
 					ON evidence_bundles(release_tag, created_at DESC);
 				CREATE INDEX IF NOT EXISTS idx_evidence_bundles_created_at
@@ -428,6 +442,8 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 					ON waivers(release_tag);
 				CREATE INDEX IF NOT EXISTS idx_notification_deliveries_delivered_at
 					ON notification_deliveries(delivered_at DESC);
+				CREATE INDEX IF NOT EXISTS idx_project_runs_started_at
+					ON project_runs(started_at DESC);
 			`);
 			try {
 				this.ctx.storage.sql.exec(
@@ -2953,13 +2969,13 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 			projectId,
 			channelId: r.channel_id,
 			channelName: r.channel_name,
-			channelKind: r.channel_kind,
+			kind: r.channel_kind,
 			eventType: r.event_type,
 			title: r.title,
 			status: r.status,
 			...(r.http_status !== null ? { httpStatus: r.http_status } : {}),
 			...(r.error ? { error: r.error } : {}),
-			deliveredAt: r.delivered_at,
+			createdAt: r.delivered_at,
 		}));
 	}
 
@@ -2972,13 +2988,13 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 				d.id,
 				d.channelId,
 				d.channelName,
-				d.channelKind,
+				d.kind,
 				d.eventType,
 				d.title,
 				d.status,
 				d.httpStatus ?? null,
 				d.error ?? null,
-				d.deliveredAt,
+				d.createdAt,
 			);
 		}
 		this.ctx.storage.sql.exec(
@@ -3022,13 +3038,13 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 			projectId,
 			channelId: channel.id,
 			channelName: channel.name,
-			channelKind: channel.kind,
+			kind: channel.kind,
 			eventType,
 			title: event.title,
 			status: result.ok ? "sent" : "failed",
 			...(result.httpStatus !== undefined ? { httpStatus: result.httpStatus } : {}),
 			...(result.error ? { error: result.error } : {}),
-			deliveredAt: new Date().toISOString(),
+			createdAt: new Date().toISOString(),
 		};
 		this.recordNotificationDeliveries([delivery]);
 		return {
@@ -3118,13 +3134,13 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 				projectId,
 				channelId: channel.id,
 				channelName: channel.name,
-				channelKind: channel.kind,
+				kind: channel.kind,
 				eventType: input.eventType,
 				title: input.title,
 				status: res.ok ? "sent" : "failed",
 				...(res.httpStatus !== undefined ? { httpStatus: res.httpStatus } : {}),
 				...(res.error ? { error: res.error } : {}),
-				deliveredAt: new Date().toISOString(),
+				createdAt: new Date().toISOString(),
 			});
 		}
 
@@ -3135,5 +3151,114 @@ export class ProjectDO extends DurableObject<CloudEnv> {
 			failed,
 			deliveries,
 		};
+	}
+
+	// ── Project Runs Index (live RunDO lifecycle mirror for DashboardOverview.runs) ──────────
+
+	upsertRunSummary(run: {
+		id: string;
+		featureRef: string;
+		runnerId?: string;
+		engine: "acp" | "refract" | "e2e-computer-use" | "dev-probe" | "ci";
+		title: string;
+		status: "queued" | "running" | "PASS" | "WARN" | "FAIL" | "STALLED" | "cancelled";
+		satisfactionScore?: number;
+		durationSec: number;
+		summary?: RpcJsonObject;
+		startedAt: string;
+		finishedAt?: string;
+	}): void {
+		this.ctx.storage.sql.exec(
+			`INSERT INTO project_runs (
+				id, feature_ref, runner_id, engine, title, status, satisfaction_score,
+				duration_sec, summary_json, started_at, finished_at
+			)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(id) DO UPDATE SET
+			   runner_id = COALESCE(excluded.runner_id, project_runs.runner_id),
+			   title = excluded.title,
+			   status = excluded.status,
+			   satisfaction_score = COALESCE(excluded.satisfaction_score, project_runs.satisfaction_score),
+			   duration_sec = excluded.duration_sec,
+			   summary_json = excluded.summary_json,
+			   finished_at = excluded.finished_at`,
+			run.id,
+			run.featureRef,
+			run.runnerId ?? null,
+			run.engine,
+			run.title,
+			run.status,
+			run.satisfactionScore ?? null,
+			run.durationSec,
+			JSON.stringify(run.summary ?? {}),
+			run.startedAt,
+			run.finishedAt ?? null,
+		);
+		this.ctx.storage.sql.exec(
+			`DELETE FROM project_runs
+			 WHERE id NOT IN (
+			   SELECT id FROM project_runs
+			   ORDER BY started_at DESC, rowid DESC
+			   LIMIT 50
+			 )`,
+		);
+	}
+
+	listRuns(limit = 50): Array<{
+		id: string;
+		projectId: string;
+		featureRef: string;
+		runnerId?: string;
+		engine: "acp" | "refract" | "e2e-computer-use" | "dev-probe" | "ci";
+		title: string;
+		status: "queued" | "running" | "PASS" | "WARN" | "FAIL" | "STALLED" | "cancelled";
+		satisfactionScore?: number;
+		durationSec: number;
+		summary: RpcJsonObject;
+		startedAt: string;
+		finishedAt?: string;
+	}> {
+		const clampedLimit = Math.max(1, Math.min(100, Math.floor(limit || 50)));
+		const projectId = this.resolveProjectId();
+		const rows = this.ctx.storage.sql
+			.exec<{
+				id: string;
+				feature_ref: string;
+				runner_id: string | null;
+				engine: "acp" | "refract" | "e2e-computer-use" | "dev-probe" | "ci";
+				title: string;
+				status: "queued" | "running" | "PASS" | "WARN" | "FAIL" | "STALLED" | "cancelled";
+				satisfaction_score: number | null;
+				duration_sec: number;
+				summary_json: string;
+				started_at: string;
+				finished_at: string | null;
+			}>("SELECT * FROM project_runs ORDER BY started_at DESC, rowid DESC LIMIT ?", clampedLimit)
+			.toArray();
+		return rows.map((r) => {
+			let summary: RpcJsonObject = {};
+			try {
+				const parsed = JSON.parse(r.summary_json) as RpcJsonObject;
+				if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+					summary = parsed;
+				}
+			} catch {
+				summary = {};
+			}
+			return {
+				id: r.id,
+				projectId,
+				featureRef: r.feature_ref,
+				...(r.runner_id ? { runnerId: r.runner_id } : {}),
+				engine: r.engine,
+				title: r.title,
+				status: r.status,
+				...(r.satisfaction_score !== null ? { satisfactionScore: r.satisfaction_score } : {}),
+				durationSec: r.duration_sec,
+				summary,
+				startedAt: r.started_at,
+				...(r.finished_at ? { finishedAt: r.finished_at } : {}),
+			};
+		});
 	}
 }

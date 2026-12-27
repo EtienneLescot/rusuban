@@ -1,7 +1,13 @@
+import path from "node:path";
 import { cloudflareTest } from "@cloudflare/vitest-plugin";
 import { defineConfig } from "vitest/config";
 
 export default defineConfig({
+	resolve: {
+		alias: {
+			"@rusuban/protocol": path.resolve(import.meta.dirname, "../protocol/src/index.ts"),
+		},
+	},
 	plugins: [
 		cloudflareTest({
 			config: true,

@@ -315,7 +315,7 @@ export class RunDO extends DurableObject<CloudEnv> {
 	async cancelRun(reason?: string): Promise<RunSummary | null> {
 		const existing = this.getSummary();
 		if (!existing) return null;
-		if (TERMINAL_RUN_STATUSES.has(existing.status)) {
+		if (TERMINAL_RUN_STATUSES.has(existing.status) && existing.status !== "STALLED") {
 			return existing;
 		}
 		const nowMs = Date.now();
@@ -454,12 +454,19 @@ export class RunDO extends DurableObject<CloudEnv> {
 		const computedDuration = Number.isFinite(startedMs)
 			? Math.max(0, Math.round(((nowMs - startedMs) / 1000) * 10) / 10)
 			: meta.durationSec;
+		const nextSummary: RpcJsonObject = {
+			...meta.summary,
+			reason: `No progress event for ${meta.stallTimeoutSec}s (last activity ${meta.lastActivityAt})`,
+			stallTimeoutSec: meta.stallTimeoutSec,
+			lastActivityAt: meta.lastActivityAt,
+		};
 
 		this.ctx.storage.sql.exec(
 			`UPDATE run_meta
-			 SET status = 'STALLED', finished_at = ?, duration_sec = ?`,
+			 SET status = 'STALLED', finished_at = ?, duration_sec = ?, summary_json = ?`,
 			nowIso,
 			computedDuration,
+			JSON.stringify(nextSummary),
 		);
 
 		const stalledMeta = this.getSummary();
@@ -568,6 +575,25 @@ export class RunDO extends DurableObject<CloudEnv> {
 	}
 
 	private async persistToD1(meta: RunSummary): Promise<void> {
+		try {
+			await this.env.PROJECT_DO.getByName(meta.projectId).upsertRunSummary({
+				id: meta.id,
+				featureRef: meta.featureRef,
+				...(meta.runnerId ? { runnerId: meta.runnerId } : {}),
+				engine: meta.engine,
+				title: meta.title,
+				status: meta.status,
+				...(meta.satisfactionScore !== undefined
+					? { satisfactionScore: meta.satisfactionScore }
+					: {}),
+				durationSec: meta.durationSec,
+				summary: meta.summary,
+				startedAt: meta.startedAt,
+				...(meta.finishedAt ? { finishedAt: meta.finishedAt } : {}),
+			});
+		} catch {
+			// Best-effort ProjectDO run index sync
+		}
 		try {
 			await this.env.DB.prepare(
 				`INSERT INTO runs (id, project_id, feature_ref, runner_id, engine, title, status, satisfaction_score, duration_sec, summary_json, started_at, finished_at)

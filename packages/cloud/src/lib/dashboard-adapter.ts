@@ -21,6 +21,21 @@ export interface ProjectSummaryDto {
 	workflowMode?: WorkflowMode;
 }
 
+export interface DashboardRunSummaryDto {
+	id: string;
+	projectId: string;
+	featureRef: string;
+	runnerId?: string;
+	engine: "acp" | "refract" | "e2e-computer-use" | "dev-probe" | "ci";
+	title: string;
+	status: "queued" | "running" | "PASS" | "WARN" | "FAIL" | "STALLED" | "cancelled";
+	satisfactionScore?: number;
+	durationSec: number;
+	summary?: Record<string, unknown>;
+	startedAt: string;
+	finishedAt?: string;
+}
+
 export interface MaintainerOverviewDto {
 	workflowMode: WorkflowMode;
 	mergeSwitch: { armed: boolean; updatedBy: string; updatedAt: string };
@@ -442,6 +457,7 @@ export function buildLiveDashboardOverview(input: {
 	features: FeatureRecord[];
 	cards: DecisionCardRecord[];
 	runners: unknown[];
+	runs?: DashboardRunSummaryDto[];
 	campaigns: RcCampaignRecord[];
 	rawBundles: EvidenceBundleRecord[];
 	activeReleaseTag: string;
@@ -580,6 +596,7 @@ export function buildLiveDashboardOverview(input: {
 			options: Array.isArray(c.options) ? c.options : [],
 		})),
 		runners: input.runners,
+		runs: input.runs ?? [],
 		refract,
 		e2eRuns,
 		evidenceBundles,
