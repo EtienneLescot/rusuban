@@ -25,6 +25,7 @@ export interface LeaseRecord {
 	jobId: string;
 	holder: string;
 	featureRef: string;
+	projectId?: string;
 	acquiredAt: string;
 	expiresAt: string;
 }
@@ -37,8 +38,20 @@ export interface AcquireLeaseInput {
 	holder: string;
 	jobId: string;
 	featureRef: string;
+	projectId?: string;
 	ttlMs?: number;
 	enqueue?: boolean;
+}
+
+interface DroppedLeaseInfo {
+	runnerId: string;
+	runnerName: string;
+	leaseId: string;
+	jobId: string;
+	holder: string;
+	featureRef: string;
+	projectId?: string;
+	reason: "websocket_closed" | "heartbeat_stale";
 }
 
 export type AcquireLeaseResult =
@@ -103,6 +116,7 @@ export class FleetCoordinatorDO extends DurableObject<CloudEnv> {
 					job_id TEXT NOT NULL,
 					holder TEXT NOT NULL,
 					feature_ref TEXT NOT NULL,
+					project_id TEXT,
 					acquired_at TEXT NOT NULL,
 					expires_at TEXT NOT NULL
 				);
@@ -115,6 +129,7 @@ export class FleetCoordinatorDO extends DurableObject<CloudEnv> {
 					holder TEXT NOT NULL,
 					job_id TEXT NOT NULL,
 					feature_ref TEXT NOT NULL,
+					project_id TEXT,
 					ttl_ms INTEGER NOT NULL,
 					enqueued_at TEXT NOT NULL
 				);
@@ -130,6 +145,16 @@ export class FleetCoordinatorDO extends DurableObject<CloudEnv> {
 					used_by_runner_id TEXT
 				);
 			`);
+			try {
+				this.ctx.storage.sql.exec("ALTER TABLE leases ADD COLUMN project_id TEXT");
+			} catch {
+				// Column already exists on upgraded DO instances
+			}
+			try {
+				this.ctx.storage.sql.exec("ALTER TABLE lease_queue ADD COLUMN project_id TEXT");
+			} catch {
+				// Column already exists on upgraded DO instances
+			}
 		});
 	}
 
@@ -309,6 +334,7 @@ export class FleetCoordinatorDO extends DurableObject<CloudEnv> {
 				job_id: string;
 				holder: string;
 				feature_ref: string;
+				project_id?: string | null;
 				acquired_at: string;
 				expires_at: string;
 			}>("SELECT * FROM leases")
@@ -320,6 +346,7 @@ export class FleetCoordinatorDO extends DurableObject<CloudEnv> {
 					jobId: l.job_id,
 					holder: l.holder,
 					featureRef: l.feature_ref,
+					...(l.project_id ? { projectId: l.project_id } : {}),
 					acquiredAt: l.acquired_at,
 					expiresAt: l.expires_at,
 				});
@@ -365,7 +392,10 @@ export class FleetCoordinatorDO extends DurableObject<CloudEnv> {
 	 * If matching runners exist but are busy, enqueues the request in FIFO `lease_queue`.
 	 */
 	async acquireLease(input: AcquireLeaseInput): Promise<AcquireLeaseResult> {
-		this.sweepExpiredLeasesSync();
+		const dropped = this.sweepExpiredLeasesSync();
+		if (dropped.length > 0) {
+			this.ctx.waitUntil(Promise.allSettled(dropped.map((d) => this.notifyRunnerDropped(d))));
+		}
 		const ttlMs = Math.max(10_000, Math.min(input.ttlMs ?? DEFAULT_LEASE_TTL_MS, 3_600_000));
 		const nowMs = Date.now();
 		const nowIso = new Date(nowMs).toISOString();
@@ -385,13 +415,14 @@ export class FleetCoordinatorDO extends DurableObject<CloudEnv> {
 		if (freeRunner) {
 			const leaseId = `lease_${crypto.randomUUID().slice(0, 12)}`;
 			this.ctx.storage.sql.exec(
-				`INSERT INTO leases (runner_id, lease_id, job_id, holder, feature_ref, acquired_at, expires_at)
-				 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+				`INSERT INTO leases (runner_id, lease_id, job_id, holder, feature_ref, project_id, acquired_at, expires_at)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 				freeRunner.id,
 				leaseId,
 				input.jobId,
 				input.holder,
 				input.featureRef,
+				input.projectId ?? null,
 				nowIso,
 				expiresAt,
 			);
@@ -424,8 +455,8 @@ export class FleetCoordinatorDO extends DurableObject<CloudEnv> {
 
 		const requestId = `q_${crypto.randomUUID().slice(0, 10)}`;
 		this.ctx.storage.sql.exec(
-			`INSERT INTO lease_queue (request_id, os, trust, capabilities_json, holder, job_id, feature_ref, ttl_ms, enqueued_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			`INSERT INTO lease_queue (request_id, os, trust, capabilities_json, holder, job_id, feature_ref, project_id, ttl_ms, enqueued_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			requestId,
 			input.os ?? null,
 			input.trust ?? null,
@@ -433,6 +464,7 @@ export class FleetCoordinatorDO extends DurableObject<CloudEnv> {
 			input.holder,
 			input.jobId,
 			input.featureRef,
+			input.projectId ?? null,
 			ttlMs,
 			nowIso,
 		);
@@ -451,7 +483,10 @@ export class FleetCoordinatorDO extends DurableObject<CloudEnv> {
 		holder: string;
 		ttlMs?: number;
 	}): Promise<{ ok: boolean; lease?: LeaseRecord; error?: string }> {
-		this.sweepExpiredLeasesSync();
+		const dropped = this.sweepExpiredLeasesSync();
+		if (dropped.length > 0) {
+			this.ctx.waitUntil(Promise.allSettled(dropped.map((d) => this.notifyRunnerDropped(d))));
+		}
 		const rows = this.ctx.storage.sql
 			.exec<{ runner_id: string; holder: string }>(
 				"SELECT runner_id, holder FROM leases WHERE lease_id = ?",
@@ -529,6 +564,7 @@ export class FleetCoordinatorDO extends DurableObject<CloudEnv> {
 				holder: string;
 				job_id: string;
 				feature_ref: string;
+				project_id?: string | null;
 				ttl_ms: number;
 			}>("SELECT * FROM lease_queue ORDER BY id ASC")
 			.toArray();
@@ -548,6 +584,7 @@ export class FleetCoordinatorDO extends DurableObject<CloudEnv> {
 				holder: w.holder,
 				jobId: w.job_id,
 				featureRef: w.feature_ref,
+				projectId: w.project_id ?? undefined,
 				ttlMs: w.ttl_ms,
 				enqueue: false,
 			});
@@ -567,7 +604,9 @@ export class FleetCoordinatorDO extends DurableObject<CloudEnv> {
 			| "supervisor.exec"
 			| "supervisor.install_build"
 			| "supervisor.ota_update"
-			| "acp.start";
+			| "acp.start"
+			| "acp.cancel"
+			| "job.abort";
 		params?: Record<string, string | number | boolean | null>;
 		paramsJson?: string;
 		timeoutMs?: number;
@@ -646,7 +685,8 @@ export class FleetCoordinatorDO extends DurableObject<CloudEnv> {
 		}
 	}
 
-	private sweepExpiredLeasesSync(): void {
+	private sweepExpiredLeasesSync(): DroppedLeaseInfo[] {
+		const dropped: DroppedLeaseInfo[] = [];
 		const nowIso = new Date().toISOString();
 		const expired = this.ctx.storage.sql
 			.exec<{ runner_id: string }>("SELECT runner_id FROM leases WHERE expires_at <= ?", nowIso)
@@ -660,8 +700,8 @@ export class FleetCoordinatorDO extends DurableObject<CloudEnv> {
 		}
 		const staleThreshold = new Date(Date.now() - HEARTBEAT_STALE_MS).toISOString();
 		const staleRunners = this.ctx.storage.sql
-			.exec<{ id: string; heartbeat_at: string }>(
-				"SELECT id, heartbeat_at FROM runners WHERE status != 'offline' AND heartbeat_at < ?",
+			.exec<{ id: string; name: string; heartbeat_at: string }>(
+				"SELECT id, name, heartbeat_at FROM runners WHERE status != 'offline' AND heartbeat_at < ?",
 				staleThreshold,
 			)
 			.toArray();
@@ -671,10 +711,127 @@ export class FleetCoordinatorDO extends DurableObject<CloudEnv> {
 				this.ctx.getWebSockets(sr.id).length === 0 &&
 				this.resolveLiveHeartbeat(sr.id, sr.heartbeat_at) < staleThreshold
 			) {
+				const activeLease = this.ctx.storage.sql
+					.exec<{
+						lease_id: string;
+						job_id: string;
+						holder: string;
+						feature_ref: string;
+						project_id?: string | null;
+					}>(
+						"SELECT lease_id, job_id, holder, feature_ref, project_id FROM leases WHERE runner_id = ? LIMIT 1",
+						sr.id,
+					)
+					.toArray()[0];
 				this.liveHeartbeats.delete(sr.id);
 				this.ctx.storage.sql.exec("DELETE FROM leases WHERE runner_id = ?", sr.id);
 				this.ctx.storage.sql.exec("UPDATE runners SET status = 'offline' WHERE id = ?", sr.id);
+				if (activeLease) {
+					dropped.push({
+						runnerId: sr.id,
+						runnerName: sr.name,
+						leaseId: activeLease.lease_id,
+						jobId: activeLease.job_id,
+						holder: activeLease.holder,
+						featureRef: activeLease.feature_ref,
+						projectId: activeLease.project_id ?? undefined,
+						reason: "heartbeat_stale",
+					});
+				}
 			}
+		}
+		return dropped;
+	}
+
+	private async notifyRunnerDropped(dropped: DroppedLeaseInfo): Promise<void> {
+		console.warn(
+			JSON.stringify({
+				message: "runner.dropped",
+				runnerId: dropped.runnerId,
+				runnerName: dropped.runnerName,
+				leaseId: dropped.leaseId,
+				jobId: dropped.jobId,
+				featureRef: dropped.featureRef,
+				holder: dropped.holder,
+				reason: dropped.reason,
+			}),
+		);
+
+		let projectId = dropped.projectId?.trim() || "";
+		if (!projectId && dropped.jobId.startsWith("job_run_")) {
+			try {
+				const runSummary = await this.env.RUN_DO.getByName(dropped.jobId.slice(4)).getSummary();
+				if (runSummary?.projectId) {
+					projectId = runSummary.projectId;
+				}
+			} catch {
+				// Best-effort run lookup
+			}
+		}
+		if (!projectId) {
+			try {
+				const row = await this.env.DB.prepare(
+					"SELECT project_id FROM runs WHERE runner_id = ? AND status = 'running' ORDER BY started_at DESC LIMIT 1",
+				)
+					.bind(dropped.runnerId)
+					.first<{ project_id: string }>();
+				if (row?.project_id) {
+					projectId = row.project_id;
+				}
+			} catch {
+				// Best-effort D1 lookup
+			}
+		}
+
+		try {
+			await this.env.DB.prepare(
+				`INSERT INTO audit_log (id, project_id, actor, actor_role, action, target_type, target_id, payload_json, created_at)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			)
+				.bind(
+					`aud_${crypto.randomUUID().slice(0, 12)}`,
+					projectId || null,
+					"fleet-coordinator",
+					"system",
+					"runner.dropped",
+					"runner",
+					dropped.runnerId,
+					JSON.stringify({
+						runnerName: dropped.runnerName,
+						leaseId: dropped.leaseId,
+						jobId: dropped.jobId,
+						featureRef: dropped.featureRef,
+						holder: dropped.holder,
+						reason: dropped.reason,
+					}),
+					new Date().toISOString(),
+				)
+				.run();
+		} catch {
+			// Best-effort audit persistence
+		}
+
+		if (!projectId) return;
+
+		try {
+			const domain = this.env.RUSUBAN_DOMAIN || "localhost";
+			await this.env.PROJECT_DO.getByName(projectId).dispatchProjectNotification({
+				eventType: "runner.dropped",
+				title: `Runner dropped: ${dropped.runnerName || dropped.runnerId}`,
+				summary: `Runner ${dropped.runnerId} went offline while holding lease ${dropped.leaseId} for ${dropped.featureRef} (job ${dropped.jobId}, reason: ${dropped.reason}).`,
+				url: `https://${domain}/?project=${encodeURIComponent(projectId)}`,
+				payload: {
+					runnerId: dropped.runnerId,
+					runnerName: dropped.runnerName,
+					leaseId: dropped.leaseId,
+					jobId: dropped.jobId,
+					featureRef: dropped.featureRef,
+					holder: dropped.holder,
+					reason: dropped.reason,
+				},
+			});
+		} catch {
+			// Best-effort outbound notification
 		}
 	}
 
@@ -689,7 +846,10 @@ export class FleetCoordinatorDO extends DurableObject<CloudEnv> {
 	}
 
 	override async alarm(): Promise<void> {
-		this.sweepExpiredLeasesSync();
+		const dropped = this.sweepExpiredLeasesSync();
+		for (const item of dropped) {
+			await this.notifyRunnerDropped(item);
+		}
 		const online = this.listRunners({ status: "online" });
 		for (const r of online) {
 			await this.promoteNextQueuedWaiter(r.id);
@@ -960,11 +1120,18 @@ export class FleetCoordinatorDO extends DurableObject<CloudEnv> {
 			return;
 		}
 
-		if ((msg.method === "acp.event" || msg.method === "job.event") && msg.params) {
+		if (
+			(msg.method === "acp.event" || msg.method === "job.event" || msg.method === "run.progress") &&
+			msg.params
+		) {
 			const runId = typeof msg.params.runId === "string" ? msg.params.runId : "";
 			if (runId) {
 				const eventType =
-					typeof msg.params.eventType === "string" ? msg.params.eventType : msg.method;
+					msg.method === "run.progress"
+						? "run.progress"
+						: typeof msg.params.eventType === "string"
+							? msg.params.eventType
+							: msg.method;
 				await this.env.RUN_DO.getByName(runId).appendEvent(eventType, JSON.stringify(msg.params));
 			}
 			if (msg.id !== undefined) {
@@ -1054,6 +1221,22 @@ export class FleetCoordinatorDO extends DurableObject<CloudEnv> {
 		const lastHb = this.liveHeartbeats.get(runnerId) ?? attachment?.heartbeatAt;
 		this.liveHeartbeats.delete(runnerId);
 
+		const activeLease = this.ctx.storage.sql
+			.exec<{
+				lease_id: string;
+				job_id: string;
+				holder: string;
+				feature_ref: string;
+				project_id?: string | null;
+			}>(
+				"SELECT lease_id, job_id, holder, feature_ref, project_id FROM leases WHERE runner_id = ? LIMIT 1",
+				runnerId,
+			)
+			.toArray()[0];
+		const runnerRow = this.ctx.storage.sql
+			.exec<{ name: string }>("SELECT name FROM runners WHERE id = ? LIMIT 1", runnerId)
+			.toArray()[0];
+
 		// Disconnect expiry: mark offline and immediately release any active lease held on this runner
 		this.ctx.storage.sql.exec("DELETE FROM leases WHERE runner_id = ?", runnerId);
 		if (lastHb) {
@@ -1064,6 +1247,19 @@ export class FleetCoordinatorDO extends DurableObject<CloudEnv> {
 			);
 		} else {
 			this.ctx.storage.sql.exec("UPDATE runners SET status = 'offline' WHERE id = ?", runnerId);
+		}
+
+		if (activeLease) {
+			await this.notifyRunnerDropped({
+				runnerId,
+				runnerName: runnerRow?.name ?? runnerId,
+				leaseId: activeLease.lease_id,
+				jobId: activeLease.job_id,
+				holder: activeLease.holder,
+				featureRef: activeLease.feature_ref,
+				projectId: activeLease.project_id ?? undefined,
+				reason: "websocket_closed",
+			});
 		}
 	}
 }

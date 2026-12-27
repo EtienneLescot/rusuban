@@ -622,17 +622,17 @@ describe("Durable Objects: FleetCoordinatorDO, ProjectDO, RunDO", () => {
 			durationSec: 2,
 			artifacts: [
 				{
-					name: "proof.png",
+					label: "proof.png",
 					kind: "screenshot",
 					r2Key: "evidence/proj-idempotent-1/ev-pr-7/proof.png",
+					mediaUrl: "/api/v1/evidence/media/evidence/proj-idempotent-1/ev-pr-7/proof.png",
 					sizeBytes: 1234,
-					sha256: SHA_A,
 				},
 			],
 			mechanicalChecks: {},
 		});
 
-		const bundles = await proj.listEvidenceBundles("v1.0.0-rc.1");
+		const bundles = (await proj.listEvidenceBundles("v1.0.0-rc.1")) as Array<{ id: string }>;
 		expect(bundles).toHaveLength(1);
 		expect(bundles[0]?.id).toBe("ev-pr-7");
 

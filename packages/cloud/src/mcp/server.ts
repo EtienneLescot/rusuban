@@ -8,6 +8,11 @@ import {
 } from "@rusuban/protocol";
 import { createMcpHandler } from "agents/mcp/server";
 import { z } from "zod";
+import {
+	type RunEventRecord,
+	type RunSummary,
+	TERMINAL_RUN_STATUSES,
+} from "../durable-objects/run.js";
 import { resolveUploadSigningSecret, signUploadToken } from "../lib/crypto.js";
 import { createGitHubPluginFromEnv, syncProjectWithGitHub } from "../lib/github-runtime.js";
 import {
@@ -679,12 +684,17 @@ export function createRusubanMcpServer(env: CloudEnv, principal: AuthPrincipal):
 			capabilities: z.array(z.string()).optional(),
 			jobId: z.string().min(1),
 			featureRef: z.string().min(1),
+			projectId: z.string().min(1).optional(),
 			ttlMs: z.number().int().min(10_000).max(3_600_000).optional(),
 			enqueue: z.boolean().optional(),
 		}),
 		async (args) => {
+			if (args.projectId) {
+				assertProjectScope(principal, args.projectId);
+			}
 			const result = await env.FLEET_COORDINATOR.getByName("global").acquireLease({
 				...args,
+				projectId: args.projectId ?? principal.projectId,
 				holder: principal.actor,
 			});
 			return jsonContent(result);
@@ -1392,6 +1402,201 @@ export function createRusubanMcpServer(env: CloudEnv, principal: AuthPrincipal):
 				card,
 				note: FR091_SAFE_CARD_NOTE,
 			});
+		},
+	);
+
+	// ── Reactive Run Wait, Status, Cancel & Notifications ────────────────────────────────────
+
+	registerScopedTool(
+		"run_wait",
+		"Wait reactively (zero polling) until one of the specified runs emits a new event or reaches a terminal status (PASS/WARN/FAIL/STALLED/cancelled), or until timeoutSec expires.",
+		z.object({
+			runIds: z.array(z.string().min(1)).min(1).max(10),
+			sinceSeq: z.record(z.string(), z.number().int().nonnegative()).optional(),
+			timeoutSec: z.number().min(1).max(25).default(20),
+		}),
+		async ({ runIds, sinceSeq, timeoutSec }) => {
+			const uniqueRunIds = Array.from(new Set(runIds));
+			const timeoutMs = Math.max(500, Math.min(25_000, Math.round(timeoutSec * 1000)));
+
+			// Enforce project token scoping upfront before waiting on any RunDO
+			if (principal.projectId) {
+				const initialSummaries = await Promise.all(
+					uniqueRunIds.map((id) => env.RUN_DO.getByName(id).getSummary()),
+				);
+				for (const summary of initialSummaries) {
+					if (summary) {
+						assertProjectScope(principal, summary.projectId);
+					}
+				}
+			}
+
+			const waiterId = `w_${crypto.randomUUID().slice(0, 12)}`;
+			const waitPromises = uniqueRunIds.map(async (runId) => {
+				const afterSeq = sinceSeq?.[runId] ?? 0;
+				const result = await env.RUN_DO.getByName(runId).waitForEvent(
+					afterSeq,
+					timeoutMs,
+					waiterId,
+				);
+				return { runId, result };
+			});
+
+			const winner = await Promise.race(waitPromises);
+
+			// Cancel any still-parked sibling waiters immediately so no dangling timers remain
+			const otherRunIds = uniqueRunIds.filter((id) => id !== winner.runId);
+			if (otherRunIds.length > 0) {
+				await Promise.allSettled(
+					otherRunIds.map((id) => env.RUN_DO.getByName(id).cancelWaiter(waiterId)),
+				);
+			}
+
+			const settledEntries = await Promise.all(waitPromises);
+			const runs: Record<string, RunSummary | null> = {};
+			const newEvents: Record<string, RunEventRecord[]> = {};
+			const nextSinceSeq: Record<string, number> = {};
+
+			let wokeByRunId: string | null = winner.result.woke ? winner.runId : null;
+			for (const entry of settledEntries) {
+				if (entry.result.summary && principal.projectId) {
+					assertProjectScope(principal, entry.result.summary.projectId);
+				}
+				runs[entry.runId] = entry.result.summary;
+				newEvents[entry.runId] = entry.result.events;
+				nextSinceSeq[entry.runId] = entry.result.latestSeq;
+				if (!wokeByRunId && entry.result.woke) {
+					wokeByRunId = entry.runId;
+				}
+			}
+
+			const settled = uniqueRunIds.every((id) => {
+				const summary = runs[id];
+				return (
+					summary !== null && summary !== undefined && TERMINAL_RUN_STATUSES.has(summary.status)
+				);
+			});
+
+			return jsonContent({
+				settled,
+				timedOut: wokeByRunId === null,
+				wokeByRunId,
+				runs,
+				newEvents,
+				nextSinceSeq,
+			});
+		},
+	);
+
+	registerScopedTool(
+		"run_status",
+		"Get a run's current RunSummary, recent events, stallTimeoutSec, and lastActivityAt.",
+		z.object({
+			runId: z.string().min(1),
+			afterSeq: z.number().int().nonnegative().default(0),
+		}),
+		async ({ runId, afterSeq }) => {
+			const stub = env.RUN_DO.getByName(runId);
+			const [summary, events] = await Promise.all([
+				stub.getSummary(),
+				stub.listEvents(afterSeq, 200),
+			]);
+			if (!summary) {
+				return errorContent(`Run ${runId} not found`);
+			}
+			assertProjectScope(principal, summary.projectId);
+			return jsonContent({
+				summary,
+				events,
+				stallTimeoutSec: summary.stallTimeoutSec,
+				lastActivityAt: summary.lastActivityAt,
+			});
+		},
+	);
+
+	registerScopedTool(
+		"run_cancel",
+		"Cancel a running job in RunDO and dispatch best-effort acp.cancel to its attached runner.",
+		z.object({
+			runId: z.string().min(1),
+			reason: z.string().trim().min(1).max(500).optional(),
+		}),
+		async ({ runId, reason }) => {
+			const stub = env.RUN_DO.getByName(runId);
+			const existing = await stub.getSummary();
+			if (!existing) {
+				return errorContent(`Run ${runId} not found`);
+			}
+			assertProjectScope(principal, existing.projectId);
+
+			const run = await stub.cancelRun(reason);
+			if (!run) {
+				return errorContent(`Run ${runId} not found`);
+			}
+
+			let runnerCancel: { ok: boolean; rpcId: string; result?: string; error?: string } | undefined;
+			if (run.runnerId) {
+				try {
+					runnerCancel = await env.FLEET_COORDINATOR.getByName("global").dispatchRpc({
+						runnerId: run.runnerId,
+						method: "acp.cancel",
+						params: { runId, reason: reason ?? "cancelled_via_mcp" },
+						timeoutMs: 5_000,
+					});
+				} catch {
+					// Best-effort cancellation on runner
+				}
+			}
+
+			await recordAuditLog(env, {
+				projectId: run.projectId,
+				actor: principal.actor,
+				actorRole: principal.role,
+				action: "run.cancel",
+				targetType: "run",
+				targetId: runId,
+				payload: { reason: reason ?? "cancelled_via_mcp", runnerId: run.runnerId ?? null },
+			});
+
+			return jsonContent({
+				ok: true,
+				run,
+				...(runnerCancel ? { runnerCancel } : {}),
+			});
+		},
+	);
+
+	registerScopedTool(
+		"notifications_list",
+		"List masked notification channels and recent outbound delivery attempts for a project (never returns raw webhook secrets).",
+		z.object({
+			projectId: z.string().min(1),
+		}),
+		async ({ projectId }) => {
+			assertProjectScope(principal, projectId);
+			const stub = env.PROJECT_DO.getByName(projectId);
+			const [channels, deliveries] = await Promise.all([
+				stub.listNotificationChannels(),
+				stub.listNotificationDeliveries(50),
+			]);
+			return jsonContent({ projectId, channels, deliveries });
+		},
+	);
+
+	registerScopedTool(
+		"notifications_test",
+		"Send a real test notification ping to a configured notification channel and return its delivery status.",
+		z.object({
+			projectId: z.string().min(1),
+			channelId: z.string().min(1),
+		}),
+		async ({ projectId, channelId }) => {
+			assertProjectScope(principal, projectId);
+			const result = await env.PROJECT_DO.getByName(projectId).testNotificationChannel(channelId);
+			if (!result.delivery) {
+				return errorContent(result.error ?? `Notification channel ${channelId} not found`);
+			}
+			return jsonContent({ projectId, channelId, ...result });
 		},
 	);
 

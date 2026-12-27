@@ -17,6 +17,11 @@ import {
 	syncProjectWithGitHub,
 } from "../lib/github-runtime.js";
 import {
+	CreateNotificationChannelSchema,
+	UpdateNotificationChannelSchema,
+	validateNotificationWebhookUrl,
+} from "../lib/notifications.js";
+import {
 	createProjectFeature,
 	cutProjectRc,
 	ensureProjectInD1,
@@ -1930,6 +1935,382 @@ export function createApiApp(options: ApiAppOptions = {}): OpenAPIHono<{
 		const rawKey = url.pathname.startsWith(prefix) ? url.pathname.slice(prefix.length) : "";
 		return streamEvidenceMediaFromR2(c.req.raw, c.env.EVIDENCE_BUCKET, rawKey);
 	});
+
+	// ── Project Outbound Notifications (Discord / ntfy / Slack / Webhook) ────────────────────
+
+	app.openapi(
+		createRoute({
+			method: "get",
+			path: "/api/v1/projects/{projectId}/notifications/channels",
+			tags: ["Notifications"],
+			request: {
+				params: z.object({ projectId: z.string().min(1) }),
+			},
+			responses: {
+				200: {
+					description: "List masked notification channels configured for a project",
+					content: { "application/json": { schema: z.record(z.string(), z.unknown()) } },
+				},
+				401: { description: "Unauthorized" },
+			},
+		}),
+		async (c) => {
+			const denied = await requireHumanOrCi(c);
+			if (denied) return denied;
+			const { projectId } = c.req.valid("param");
+			const channels = await c.env.PROJECT_DO.getByName(projectId).listNotificationChannels();
+			return c.json({ ok: true, channels });
+		},
+	);
+
+	app.openapi(
+		createRoute({
+			method: "post",
+			path: "/api/v1/projects/{projectId}/notifications/channels",
+			tags: ["Notifications"],
+			request: {
+				params: z.object({ projectId: z.string().min(1) }),
+				body: {
+					content: {
+						"application/json": {
+							schema: CreateNotificationChannelSchema,
+						},
+					},
+				},
+			},
+			responses: {
+				201: {
+					description: "Notification channel created (returns masked URL, never raw secrets)",
+					content: { "application/json": { schema: z.record(z.string(), z.unknown()) } },
+				},
+				400: { description: "Invalid notification channel or SSRF-blocked webhook URL" },
+				401: { description: "Unauthorized" },
+			},
+		}),
+		async (c) => {
+			const denied = await requireHumanOrCi(c);
+			if (denied) return denied;
+			const { projectId } = c.req.valid("param");
+			const body = c.req.valid("json");
+			const principal = c.get("principal");
+			const urlCheck = validateNotificationWebhookUrl(body.url);
+			if (!urlCheck.ok) {
+				return c.json({ error: urlCheck.error }, 400);
+			}
+			try {
+				const channel = await c.env.PROJECT_DO.getByName(projectId).createNotificationChannel(body);
+				await recordAuditLog(c.env, {
+					projectId,
+					actor: principal?.actor ?? "unknown",
+					actorRole: principal?.role ?? "owner",
+					action: "notifications.channel_create",
+					targetType: "notification_channel",
+					targetId: channel.id,
+					payload: { kind: channel.kind, maskedUrl: channel.maskedUrl, events: channel.events },
+				});
+				return c.json({ ok: true, channel }, 201);
+			} catch (err) {
+				return c.json(
+					{ error: err instanceof Error ? err.message : "Invalid notification channel" },
+					400,
+				);
+			}
+		},
+	);
+
+	app.openapi(
+		createRoute({
+			method: "patch",
+			path: "/api/v1/projects/{projectId}/notifications/channels/{channelId}",
+			tags: ["Notifications"],
+			request: {
+				params: z.object({
+					projectId: z.string().min(1),
+					channelId: z.string().min(1),
+				}),
+				body: {
+					content: {
+						"application/json": {
+							schema: UpdateNotificationChannelSchema,
+						},
+					},
+				},
+			},
+			responses: {
+				200: {
+					description: "Notification channel updated (returns masked URL)",
+					content: { "application/json": { schema: z.record(z.string(), z.unknown()) } },
+				},
+				400: { description: "Invalid update payload or SSRF-blocked webhook URL" },
+				401: { description: "Unauthorized" },
+				404: { description: "Notification channel not found" },
+			},
+		}),
+		async (c) => {
+			const denied = await requireHumanOrCi(c);
+			if (denied) return denied;
+			const { projectId, channelId } = c.req.valid("param");
+			const body = c.req.valid("json");
+			const principal = c.get("principal");
+			if (body.url !== undefined) {
+				const urlCheck = validateNotificationWebhookUrl(body.url);
+				if (!urlCheck.ok) {
+					return c.json({ error: urlCheck.error }, 400);
+				}
+			}
+			try {
+				const channel = await c.env.PROJECT_DO.getByName(projectId).updateNotificationChannel(
+					channelId,
+					body,
+				);
+				if (!channel) {
+					return c.json({ error: `Notification channel ${channelId} not found` }, 404);
+				}
+				await recordAuditLog(c.env, {
+					projectId,
+					actor: principal?.actor ?? "unknown",
+					actorRole: principal?.role ?? "owner",
+					action: "notifications.channel_update",
+					targetType: "notification_channel",
+					targetId: channelId,
+					payload: { kind: channel.kind, maskedUrl: channel.maskedUrl, enabled: channel.enabled },
+				});
+				return c.json({ ok: true, channel });
+			} catch (err) {
+				return c.json(
+					{ error: err instanceof Error ? err.message : "Invalid notification channel update" },
+					400,
+				);
+			}
+		},
+	);
+
+	app.openapi(
+		createRoute({
+			method: "delete",
+			path: "/api/v1/projects/{projectId}/notifications/channels/{channelId}",
+			tags: ["Notifications"],
+			request: {
+				params: z.object({
+					projectId: z.string().min(1),
+					channelId: z.string().min(1),
+				}),
+			},
+			responses: {
+				200: {
+					description: "Notification channel deleted",
+					content: { "application/json": { schema: z.record(z.string(), z.unknown()) } },
+				},
+				401: { description: "Unauthorized" },
+				404: { description: "Notification channel not found" },
+			},
+		}),
+		async (c) => {
+			const denied = await requireHumanOrCi(c);
+			if (denied) return denied;
+			const { projectId, channelId } = c.req.valid("param");
+			const principal = c.get("principal");
+			const result =
+				await c.env.PROJECT_DO.getByName(projectId).deleteNotificationChannel(channelId);
+			if (!result.deleted) {
+				return c.json({ error: `Notification channel ${channelId} not found` }, 404);
+			}
+			await recordAuditLog(c.env, {
+				projectId,
+				actor: principal?.actor ?? "unknown",
+				actorRole: principal?.role ?? "owner",
+				action: "notifications.channel_delete",
+				targetType: "notification_channel",
+				targetId: channelId,
+			});
+			return c.json({ ok: true, deleted: true, channelId });
+		},
+	);
+
+	app.openapi(
+		createRoute({
+			method: "post",
+			path: "/api/v1/projects/{projectId}/notifications/channels/{channelId}/test",
+			tags: ["Notifications"],
+			request: {
+				params: z.object({
+					projectId: z.string().min(1),
+					channelId: z.string().min(1),
+				}),
+			},
+			responses: {
+				200: {
+					description: "Test notification ping dispatched and delivery recorded",
+					content: { "application/json": { schema: z.record(z.string(), z.unknown()) } },
+				},
+				401: { description: "Unauthorized" },
+				404: { description: "Notification channel not found" },
+			},
+		}),
+		async (c) => {
+			const denied = await requireHumanOrCi(c);
+			if (denied) return denied;
+			const { projectId, channelId } = c.req.valid("param");
+			const res = await c.env.PROJECT_DO.getByName(projectId).testNotificationChannel(channelId);
+			if (!res.delivery) {
+				return c.json({ error: res.error ?? `Notification channel ${channelId} not found` }, 404);
+			}
+			return c.json(res);
+		},
+	);
+
+	app.openapi(
+		createRoute({
+			method: "get",
+			path: "/api/v1/projects/{projectId}/notifications/deliveries",
+			tags: ["Notifications"],
+			request: {
+				params: z.object({ projectId: z.string().min(1) }),
+				query: z.object({
+					limit: z.coerce.number().int().min(1).max(50).optional(),
+				}),
+			},
+			responses: {
+				200: {
+					description: "Recent notification deliveries (capped to newest 50 per project)",
+					content: { "application/json": { schema: z.record(z.string(), z.unknown()) } },
+				},
+				401: { description: "Unauthorized" },
+			},
+		}),
+		async (c) => {
+			const denied = await requireHumanOrCi(c);
+			if (denied) return denied;
+			const { projectId } = c.req.valid("param");
+			const { limit } = c.req.valid("query");
+			const deliveries =
+				await c.env.PROJECT_DO.getByName(projectId).listNotificationDeliveries(limit);
+			return c.json({ ok: true, deliveries });
+		},
+	);
+
+	// ── Live Runs (Status, Cancel, SSE) ───────────────────────────────────────────────────────
+
+	app.openapi(
+		createRoute({
+			method: "get",
+			path: "/api/v1/runs/{runId}",
+			tags: ["Runs"],
+			request: {
+				params: z.object({ runId: z.string().min(1) }),
+				query: z.object({
+					afterSeq: z.coerce.number().int().nonnegative().optional(),
+					limit: z.coerce.number().int().min(1).max(500).optional(),
+				}),
+			},
+			responses: {
+				200: {
+					description: "Run summary, stall watchdog metadata, and recent events",
+					content: { "application/json": { schema: z.record(z.string(), z.unknown()) } },
+				},
+				401: { description: "Unauthorized" },
+				404: { description: "Run not found" },
+			},
+		}),
+		async (c) => {
+			const denied = await requireHumanOrCi(c);
+			if (denied) return denied;
+			const { runId } = c.req.valid("param");
+			const { afterSeq, limit } = c.req.valid("query");
+			const stub = c.env.RUN_DO.getByName(runId);
+			const [summary, events] = await Promise.all([
+				stub.getSummary(),
+				stub.listEvents(afterSeq ?? 0, limit ?? 200),
+			]);
+			if (!summary) {
+				return c.json({ error: `Run ${runId} not found` }, 404);
+			}
+			return c.json({
+				ok: true,
+				run: summary,
+				events,
+				stallTimeoutSec: summary.stallTimeoutSec,
+				lastActivityAt: summary.lastActivityAt,
+			});
+		},
+	);
+
+	app.openapi(
+		createRoute({
+			method: "post",
+			path: "/api/v1/runs/{runId}/cancel",
+			tags: ["Runs"],
+			request: {
+				params: z.object({ runId: z.string().min(1) }),
+			},
+			responses: {
+				200: {
+					description: "Run cancelled in RunDO and cancellation forwarded to runner if attached",
+					content: { "application/json": { schema: z.record(z.string(), z.unknown()) } },
+				},
+				400: { description: "Invalid JSON body" },
+				401: { description: "Unauthorized" },
+				404: { description: "Run not found" },
+			},
+		}),
+		async (c) => {
+			const denied = await requireHumanOrCi(c);
+			if (denied) return denied;
+			const { runId } = c.req.valid("param");
+			const principal = c.get("principal");
+
+			let reason: string | undefined;
+			try {
+				const rawText = await c.req.text();
+				if (rawText.trim()) {
+					const parsed = z
+						.object({ reason: z.string().trim().min(1).max(500).optional() })
+						.safeParse(JSON.parse(rawText));
+					if (!parsed.success) {
+						return c.json({ error: parsed.error.message }, 400);
+					}
+					reason = parsed.data.reason;
+				}
+			} catch {
+				return c.json({ error: "Invalid JSON body" }, 400);
+			}
+
+			const run = await c.env.RUN_DO.getByName(runId).cancelRun(reason);
+			if (!run) {
+				return c.json({ error: `Run ${runId} not found` }, 404);
+			}
+
+			let runnerCancel: { ok: boolean; rpcId: string; result?: string; error?: string } | undefined;
+			if (run.runnerId) {
+				try {
+					runnerCancel = await c.env.FLEET_COORDINATOR.getByName("global").dispatchRpc({
+						runnerId: run.runnerId,
+						method: "acp.cancel",
+						params: { runId, reason: reason ?? "cancelled_via_api" },
+						timeoutMs: 5_000,
+					});
+				} catch {
+					// Best-effort cancellation on runner
+				}
+			}
+
+			await recordAuditLog(c.env, {
+				projectId: run.projectId,
+				actor: principal?.actor ?? "unknown",
+				actorRole: principal?.role ?? "owner",
+				action: "run.cancel",
+				targetType: "run",
+				targetId: runId,
+				payload: { reason: reason ?? "cancelled_via_api", runnerId: run.runnerId ?? null },
+			});
+
+			return c.json({
+				ok: true,
+				run,
+				...(runnerCancel ? { runnerCancel } : {}),
+			});
+		},
+	);
 
 	// ── Live Run SSE Endpoint ─────────────────────────────────────────────────────────────────
 

@@ -75,6 +75,16 @@ describe("Remote MCP Server (/mcp) & OpenAPI 3.1 Schema", () => {
 		expect(doc.paths).toHaveProperty("/api/v1/projects/{id}/evidence");
 		expect(doc.paths).toHaveProperty("/api/v1/fleet/enroll-tokens");
 		expect(doc.paths).toHaveProperty("/api/v1/fleet/runners/{id}/release");
+		expect(doc.paths).toHaveProperty("/api/v1/projects/{projectId}/notifications/channels");
+		expect(doc.paths).toHaveProperty(
+			"/api/v1/projects/{projectId}/notifications/channels/{channelId}",
+		);
+		expect(doc.paths).toHaveProperty(
+			"/api/v1/projects/{projectId}/notifications/channels/{channelId}/test",
+		);
+		expect(doc.paths).toHaveProperty("/api/v1/projects/{projectId}/notifications/deliveries");
+		expect(doc.paths).toHaveProperty("/api/v1/runs/{runId}");
+		expect(doc.paths).toHaveProperty("/api/v1/runs/{runId}/cancel");
 	});
 
 	it("rejects unauthenticated /mcp requests with 401", async () => {
@@ -173,7 +183,11 @@ describe("Remote MCP Server (/mcp) & OpenAPI 3.1 Schema", () => {
 		).map((t) => t.name);
 		expect(devTools).not.toContain("qa_run_e2e_critical");
 		expect(devTools).not.toContain("rc_evaluate_gate");
+		expect(devTools).not.toContain("notifications_test");
 		expect(devTools).toContain("dev_probe_run");
+		expect(devTools).toContain("run_wait");
+		expect(devTools).toContain("run_status");
+		expect(devTools).toContain("run_cancel");
 
 		const devInspectRes = await mcpRpc(devToken, "tools/call", {
 			name: "evidence_inspect",
@@ -215,13 +229,18 @@ describe("Remote MCP Server (/mcp) & OpenAPI 3.1 Schema", () => {
 		const ownerTools = (
 			(ownerToolsRes.body.result as { tools: Array<{ name: string }> })?.tools ?? []
 		).map((t) => t.name);
-		expect(ownerTools.length).toBe(30);
+		expect(ownerTools.length).toBe(35);
 		expect(ownerTools).toContain("project_register");
 		expect(ownerTools).toContain("project_sync_source");
 		expect(ownerTools).toContain("maintainer_todo");
 		expect(ownerTools).toContain("item_judge");
 		expect(ownerTools).toContain("feature_create");
 		expect(ownerTools).toContain("rc_cut");
+		expect(ownerTools).toContain("run_wait");
+		expect(ownerTools).toContain("run_status");
+		expect(ownerTools).toContain("run_cancel");
+		expect(ownerTools).toContain("notifications_list");
+		expect(ownerTools).toContain("notifications_test");
 		for (const forbidden of MCP_FORBIDDEN_FR091_TOOLS) {
 			expect(ownerTools).not.toContain(forbidden);
 			const callForbidden = await mcpRpc(ownerToken, "tools/call", {

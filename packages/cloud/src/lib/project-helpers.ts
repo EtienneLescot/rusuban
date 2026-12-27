@@ -1,20 +1,19 @@
 import {
 	assertMcpResourceAccess,
-	assertMcpToolAccess,
 	evaluateRcGate,
 	Fr091ViolationError,
 	filterCatalogForRole,
-	getMcpRoleProfile,
 	isForbiddenFr091Tool,
 	isMcpResourceAllowed,
-	isMcpToolAllowed,
 	MCP_FORBIDDEN_FR091_TOOLS,
 	MCP_RESOURCE_TEMPLATES,
-	MCP_ROLE_PROFILES,
-	MCP_TOOL_NAMES,
 	McpAccessDeniedError,
 	type McpRole,
+	type McpRoleProfile,
+	MCP_ROLE_PROFILES as PROTOCOL_MCP_ROLE_PROFILES,
+	MCP_TOOL_NAMES as PROTOCOL_MCP_TOOL_NAMES,
 	evaluateFeatureGate as protocolEvaluateFeatureGate,
+	isMcpToolAllowed as protocolIsMcpToolAllowed,
 	redactEvidenceForRole as protocolRedactEvidenceForRole,
 	type RcMatrixCell,
 	type RcVerdictKind,
@@ -30,20 +29,103 @@ import type {
 } from "../durable-objects/project.js";
 import type { SdlcPhase, Tier, WorkflowMode } from "../types/env.js";
 
+export const CLOUD_EXTRA_MCP_TOOL_NAMES = [
+	"run_wait",
+	"run_status",
+	"run_cancel",
+	"notifications_list",
+	"notifications_test",
+] as const;
+
+const CLOUD_ROLE_EXTRA_TOOLS: Record<McpRole, readonly string[]> = {
+	discovery: [],
+	dev: ["run_wait", "run_status", "run_cancel"],
+	"qa-critic": ["run_wait", "run_status", "run_cancel"],
+	release: ["run_wait", "run_status", "run_cancel", "notifications_list"],
+	owner: [...CLOUD_EXTRA_MCP_TOOL_NAMES],
+};
+
+function mergeUniqueStrings(base: readonly string[], extra: readonly string[]): string[] {
+	return Array.from(new Set([...base, ...extra]));
+}
+
+export const MCP_TOOL_NAMES = mergeUniqueStrings(
+	PROTOCOL_MCP_TOOL_NAMES,
+	CLOUD_EXTRA_MCP_TOOL_NAMES,
+);
+
+export type CloudMcpRoleProfile = Omit<McpRoleProfile, "tools"> & {
+	tools: string[];
+};
+
+export const MCP_ROLE_PROFILES: Record<McpRole, CloudMcpRoleProfile> = {
+	discovery: {
+		...PROTOCOL_MCP_ROLE_PROFILES.discovery,
+		tools: mergeUniqueStrings(
+			PROTOCOL_MCP_ROLE_PROFILES.discovery.tools,
+			CLOUD_ROLE_EXTRA_TOOLS.discovery,
+		),
+	},
+	dev: {
+		...PROTOCOL_MCP_ROLE_PROFILES.dev,
+		tools: mergeUniqueStrings(PROTOCOL_MCP_ROLE_PROFILES.dev.tools, CLOUD_ROLE_EXTRA_TOOLS.dev),
+	},
+	"qa-critic": {
+		...PROTOCOL_MCP_ROLE_PROFILES["qa-critic"],
+		tools: mergeUniqueStrings(
+			PROTOCOL_MCP_ROLE_PROFILES["qa-critic"].tools,
+			CLOUD_ROLE_EXTRA_TOOLS["qa-critic"],
+		),
+	},
+	release: {
+		...PROTOCOL_MCP_ROLE_PROFILES.release,
+		tools: mergeUniqueStrings(
+			PROTOCOL_MCP_ROLE_PROFILES.release.tools,
+			CLOUD_ROLE_EXTRA_TOOLS.release,
+		),
+	},
+	owner: {
+		...PROTOCOL_MCP_ROLE_PROFILES.owner,
+		tools: mergeUniqueStrings(PROTOCOL_MCP_ROLE_PROFILES.owner.tools, CLOUD_ROLE_EXTRA_TOOLS.owner),
+	},
+};
+
+export function getMcpRoleProfile(role: McpRole): CloudMcpRoleProfile {
+	return MCP_ROLE_PROFILES[role];
+}
+
+export function isMcpToolAllowed(role: McpRole, toolName: string): boolean {
+	if (isForbiddenFr091Tool(toolName)) {
+		return false;
+	}
+	if (protocolIsMcpToolAllowed(role, toolName)) {
+		return true;
+	}
+	return CLOUD_ROLE_EXTRA_TOOLS[role].includes(toolName);
+}
+
+export function assertMcpToolAccess(role: McpRole, toolName: string): void {
+	if (isForbiddenFr091Tool(toolName)) {
+		throw new Fr091ViolationError(
+			`FR-091 violation: MCP tool "${toolName}" is permanently forbidden for all roles including "${role}".`,
+		);
+	}
+	if (!isMcpToolAllowed(role, toolName)) {
+		throw new McpAccessDeniedError(
+			`Role "${role}" is not permitted to invoke MCP tool "${toolName}".`,
+		);
+	}
+}
+
 export {
 	assertMcpResourceAccess,
-	assertMcpToolAccess,
 	evaluateRcGate,
 	Fr091ViolationError,
 	filterCatalogForRole,
-	getMcpRoleProfile,
 	isForbiddenFr091Tool,
 	isMcpResourceAllowed,
-	isMcpToolAllowed,
 	MCP_FORBIDDEN_FR091_TOOLS,
 	MCP_RESOURCE_TEMPLATES,
-	MCP_ROLE_PROFILES,
-	MCP_TOOL_NAMES,
 	McpAccessDeniedError,
 };
 
