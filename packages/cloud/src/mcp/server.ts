@@ -1027,6 +1027,17 @@ export function createRusubanMcpServer(env: CloudEnv, principal: AuthPrincipal):
 				env.FLEET_COORDINATOR.getByName("global").listRunners(),
 			]);
 			const targetRunner = allRunners.find((r) => r.id === runnerId);
+			const lease = targetRunner?.lease;
+			if (
+				!lease ||
+				lease.id !== leaseId ||
+				lease.holder !== principal.actor ||
+				lease.projectId !== projectId ||
+				lease.featureRef !== featureRef ||
+				Date.parse(lease.expiresAt) <= Date.now()
+			) {
+				throw new McpAccessDeniedError("Matching active ACP lease required");
+			}
 			const selection = resolveEffectiveAcpSelection({
 				config: acpConfig,
 				featureRef,
@@ -1053,7 +1064,7 @@ export function createRusubanMcpServer(env: CloudEnv, principal: AuthPrincipal):
 			const harness = normalizedExplicit ?? selection.harness;
 			const resolvedModel = selection.model;
 
-			const runId = `run_acp_${crypto.randomUUID().slice(0, 8)}`;
+			const runId = `run_acp_${crypto.randomUUID()}`;
 			const mcpToken = await signMcpToken(env.MCP_AUTH_SECRET, {
 				sub: `acp:${runId}`,
 				role: acpRole,
@@ -1070,24 +1081,35 @@ export function createRusubanMcpServer(env: CloudEnv, principal: AuthPrincipal):
 				title: `ACP (${harness}${resolvedModel ? ` · ${resolvedModel}` : ""}): ${featureRef}`,
 				status: "running",
 			});
-			const rpc = await env.FLEET_COORDINATOR.getByName("global").dispatchRpc({
-				runnerId,
-				method: "acp.start",
-				paramsJson: JSON.stringify({
+			const rpc = await env.FLEET_COORDINATOR.getByName("global")
+				.dispatchRpc({
+					runnerId,
+					method: "acp.start",
+					acpLease: { holder: principal.actor, projectId, featureRef },
+					paramsJson: JSON.stringify({
+						runId,
+						projectId,
+						leaseId,
+						harness,
+						role: acpRole,
+						mcpUrl,
+						mcpToken,
+						repoUrl,
+						branch,
+						prompt,
+						...(worktreeRef ? { worktreeRef } : {}),
+						...(resolvedModel ? { model: resolvedModel } : {}),
+					}),
+				})
+				.catch(() => ({ ok: false, rpcId: "", error: "ACP dispatch failed" }));
+			if (!rpc.ok) {
+				await env.RUN_DO.getByName(runId).settleAcp({
 					runId,
+					runnerId,
 					projectId,
-					leaseId,
-					harness,
-					role: acpRole,
-					mcpUrl,
-					mcpToken,
-					repoUrl,
-					branch,
-					prompt,
-					...(worktreeRef ? { worktreeRef } : {}),
-					...(resolvedModel ? { model: resolvedModel } : {}),
-				}),
-			});
+					outcome: "dispatch_failed",
+				});
+			}
 			return jsonContent({
 				runId,
 				wsPath: `/ws/runs/${runId}`,

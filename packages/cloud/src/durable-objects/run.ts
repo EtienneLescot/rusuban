@@ -247,6 +247,44 @@ export class RunDO extends DurableObject<CloudEnv> {
 		return record;
 	}
 
+	/** Accept only the first correlated terminal result for this active ACP turn. */
+	async settleAcp(input: {
+		runId: string;
+		runnerId: string;
+		projectId: string;
+		outcome: "end_turn" | "cancelled" | "dispatch_failed" | "rpc_error" | "incomplete";
+	}): Promise<void> {
+		const current = this.getSummary();
+		if (
+			current?.engine !== "acp" ||
+			current.status !== "running" ||
+			current.id !== input.runId ||
+			current.runnerId !== input.runnerId ||
+			current.projectId !== input.projectId
+		)
+			return;
+		// Both terminal writers set status synchronously before their first await.
+		if (input.outcome === "cancelled") {
+			await this.cancelRun("runner_cancelled");
+			return;
+		}
+		await this.completeRun({
+			status: input.outcome === "end_turn" ? "PASS" : "FAIL",
+			durationSec: Math.max(0, (Date.now() - Date.parse(current.startedAt)) / 1000),
+			summary: { outcome: input.outcome },
+		});
+	}
+
+	async appendRunnerEvent(runnerId: string, type: string, json: string): Promise<void> {
+		const current = this.getSummary();
+		if (
+			current?.engine === "acp" &&
+			((current.runnerId && current.runnerId !== runnerId) || current.status !== "running")
+		)
+			return;
+		await this.appendEvent(type, json);
+	}
+
 	async completeRun(input: {
 		status: "PASS" | "WARN" | "FAIL" | "cancelled";
 		satisfactionScore?: number;

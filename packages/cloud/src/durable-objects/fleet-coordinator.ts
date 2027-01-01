@@ -120,6 +120,13 @@ export class FleetCoordinatorDO extends DurableObject<CloudEnv> {
 					acquired_at TEXT NOT NULL,
 					expires_at TEXT NOT NULL
 				);
+				CREATE TABLE IF NOT EXISTS acp_dispatches (
+					rpc_id TEXT PRIMARY KEY,
+					run_id TEXT UNIQUE NOT NULL,
+					runner_id TEXT NOT NULL,
+					project_id TEXT NOT NULL,
+					started_ms INTEGER NOT NULL
+				);
 				CREATE TABLE IF NOT EXISTS lease_queue (
 					id INTEGER PRIMARY KEY AUTOINCREMENT,
 					request_id TEXT UNIQUE NOT NULL,
@@ -610,7 +617,14 @@ export class FleetCoordinatorDO extends DurableObject<CloudEnv> {
 		params?: Record<string, string | number | boolean | null>;
 		paramsJson?: string;
 		timeoutMs?: number;
-	}): Promise<{ ok: boolean; rpcId: string; result?: string; error?: string }> {
+		acpLease?: { holder: string; featureRef: string; projectId: string };
+	}): Promise<{
+		ok: boolean;
+		rpcId: string;
+		dispatched?: boolean;
+		result?: string;
+		error?: string;
+	}> {
 		const runner = this.getRunner(input.runnerId);
 		if (!runner) {
 			return { ok: false, rpcId: "", error: `Runner ${input.runnerId} not found` };
@@ -638,7 +652,10 @@ export class FleetCoordinatorDO extends DurableObject<CloudEnv> {
 			return { ok: false, rpcId: "", error: `No active WebSocket for runner ${runner.id}` };
 		}
 
-		const rpcId = `rpc_${crypto.randomUUID().slice(0, 12)}`;
+		const rpcId =
+			input.method === "acp.start"
+				? `rpc_acp_${crypto.randomUUID()}`
+				: `rpc_${crypto.randomUUID().slice(0, 12)}`;
 		const resolvedParams = input.paramsJson
 			? (JSON.parse(input.paramsJson) as Record<string, unknown>)
 			: (input.params ?? {});
@@ -648,6 +665,45 @@ export class FleetCoordinatorDO extends DurableObject<CloudEnv> {
 			method: input.method,
 			params: resolvedParams,
 		});
+
+		if (input.method === "acp.start") {
+			const lease = runner.lease;
+			const scope = input.acpLease;
+			const { runId, leaseId, projectId } = resolvedParams;
+			if (
+				!scope ||
+				!lease ||
+				typeof runId !== "string" ||
+				!runId ||
+				lease.id !== leaseId ||
+				lease.holder !== scope.holder ||
+				lease.featureRef !== scope.featureRef ||
+				lease.projectId !== scope.projectId ||
+				projectId !== scope.projectId ||
+				Date.parse(lease.expiresAt) <= Date.now()
+			) {
+				return { ok: false, rpcId, error: "Matching active ACP lease required" };
+			}
+			// A supervisor answers only when its turn ends. Keep the opaque binding across
+			// hibernation, never the serialized command, credential or launcher response.
+			const sql = this.ctx.storage.sql;
+			sql.exec("DELETE FROM acp_dispatches WHERE started_ms < ?", Date.now() - 86_400_000);
+			sql.exec(
+				"INSERT INTO acp_dispatches (rpc_id,run_id,runner_id,project_id,started_ms) VALUES (?,?,?,?,?)",
+				rpcId,
+				runId,
+				runner.id,
+				scope.projectId,
+				Date.now(),
+			);
+			try {
+				ws.send(frame);
+			} catch {
+				sql.exec("DELETE FROM acp_dispatches WHERE rpc_id = ?", rpcId);
+				return { ok: false, rpcId, error: "ACP socket send failed" };
+			}
+			return { ok: true, rpcId, dispatched: true };
+		}
 
 		const timeoutMs = input.timeoutMs ?? 15_000;
 		const responsePromise = new Promise<unknown>((resolve, reject) => {
@@ -1031,6 +1087,39 @@ export class FleetCoordinatorDO extends DurableObject<CloudEnv> {
 
 		// Handle JSON-RPC response to cloud-initiated RPC
 		if (msg.id !== undefined && msg.method === undefined) {
+			if (typeof msg.id === "string" && msg.id.startsWith("rpc_acp_")) {
+				const binding = this.ctx.storage.sql
+					.exec<{ run_id: string; project_id: string }>(
+						"SELECT run_id,project_id FROM acp_dispatches WHERE rpc_id = ? AND runner_id = ?",
+						msg.id,
+						runnerId,
+					)
+					.toArray()[0];
+				if (!binding) return;
+				const reply = msg.result as Record<string, unknown> | undefined;
+				let outcome: "end_turn" | "cancelled" | "rpc_error" | "incomplete" = "incomplete";
+				if (msg.error !== undefined) {
+					outcome = "rpc_error";
+				} else if (msg.jsonrpc === "2.0" && reply?.runId === binding.run_id) {
+					if (reply.cancelled === true || reply.stopReason === "cancelled") {
+						outcome = "cancelled";
+					} else if (
+						reply.ok === true &&
+						reply.stopReason === "end_turn" &&
+						(reply.cancelled === undefined || reply.cancelled === false)
+					) {
+						outcome = "end_turn";
+					}
+				}
+				await this.env.RUN_DO.getByName(binding.run_id).settleAcp({
+					runId: binding.run_id,
+					runnerId,
+					projectId: binding.project_id,
+					outcome,
+				});
+				this.ctx.storage.sql.exec("DELETE FROM acp_dispatches WHERE rpc_id = ?", msg.id);
+				return;
+			}
 			const waiter = this.pendingRpcWaiters.get(String(msg.id));
 			if (waiter) {
 				this.pendingRpcWaiters.delete(String(msg.id));
@@ -1126,13 +1215,19 @@ export class FleetCoordinatorDO extends DurableObject<CloudEnv> {
 		) {
 			const runId = typeof msg.params.runId === "string" ? msg.params.runId : "";
 			if (runId) {
-				const eventType =
+				let eventType =
 					msg.method === "run.progress"
 						? "run.progress"
 						: typeof msg.params.eventType === "string"
 							? msg.params.eventType
 							: msg.method;
-				await this.env.RUN_DO.getByName(runId).appendEvent(eventType, JSON.stringify(msg.params));
+				if (msg.method !== "run.progress" && eventType.startsWith("run.")) eventType = msg.method;
+				const payload = eventType === "session/launcher-return" ? { runId } : msg.params;
+				await this.env.RUN_DO.getByName(runId).appendRunnerEvent(
+					runnerId,
+					eventType,
+					JSON.stringify(payload),
+				);
 			}
 			if (msg.id !== undefined) {
 				ws.send(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { ok: true } }));

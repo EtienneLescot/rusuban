@@ -154,7 +154,7 @@ describe("Cloud ACP lifecycle", () => {
 				JSON.stringify({
 					jsonrpc: "2.0",
 					method: "acp.event",
-					params: { runId, eventType: "session/launcher-return" },
+					params: { runId, eventType: "session/launcher-return", payload: success.result },
 				}),
 			);
 			await expect
@@ -176,6 +176,7 @@ describe("Cloud ACP lifecycle", () => {
 
 			for (const variant of [
 				"wrong-run",
+				"false-ok",
 				"rpc-error",
 				"stop",
 				"malformed",
@@ -187,7 +188,7 @@ describe("Cloud ACP lifecycle", () => {
 				const stub = cloudEnv.RUN_DO.getByName(next.runId);
 				if (variant === "cancel-race") await stub.cancelRun("test");
 				const result = {
-					ok: true,
+					ok: variant !== "false-ok",
 					runId: variant === "wrong-run" ? runId : next.runId,
 					stopReason: variant === "stop" ? "max_tokens" : "end_turn",
 					cancelled: variant === "cancelled",
