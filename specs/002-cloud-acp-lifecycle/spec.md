@@ -33,6 +33,16 @@ their wire format. Previously lost replies cannot be recovered.
    Retain its normal behavior for lost responses. Releasing a lease remains
    the caller's responsibility. This change grants no new human decision,
    desktop, merge, proof or release privileges.
+5. **ACP-05** A runner may report `session/launcher-return` in an `acp.event`.
+   Keep the run ID and only the following diagnostic fields under
+   `params.payload` when valid. `elapsedMs` is a finite nonnegative number,
+   `updatesCount` a nonnegative safe integer, `ok` a boolean and `stopReason`
+   one of `end_turn`, `max_tokens`, `max_turn_requests`, `refusal` or `cancelled`.
+   Discard all other fields and malformed values, including free text.
+   The event remains informational even when it reports a normal return.
+   A caller can compare reported elapsed time with Cloud duration without
+   exposing the operator's workspace. Reject unrelated runner updates on a
+   bound run. Existing progress on unbound runs keeps its original semantics.
 
 ## Plan and tasks
 
