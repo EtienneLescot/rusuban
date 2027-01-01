@@ -1,5 +1,6 @@
 import { SELF } from "cloudflare:test";
 import { env } from "cloudflare:workers";
+import { createWireError, createWireSuccess } from "@rusuban/protocol";
 import { describe, expect, it } from "vitest";
 import { MCP_FORBIDDEN_FR091_TOOLS } from "../src/lib/project-helpers.js";
 import { signMcpToken } from "../src/middleware/auth.js";
@@ -47,6 +48,174 @@ async function mintRoleToken(role: McpRole, sub = `agent-${role}`): Promise<stri
 		exp: Math.floor(Date.now() / 1000) + 600,
 	});
 }
+
+describe("Cloud ACP lifecycle", () => {
+	const fleet = cloudEnv.FLEET_COORDINATOR.getByName("global");
+	const projectId = "demo-mcp-test";
+	const featureRef = "test-intent";
+
+	async function connect(runnerId: string) {
+		const enroll = await fleet.createEnrollToken({
+			os: "linux",
+			trust: "dedicated-qa",
+			name: runnerId,
+			createdBy: "test",
+		});
+		const response = await SELF.fetch(`https://cloud.example.test/ws/runner?runnerId=${runnerId}`, {
+			headers: { Upgrade: "websocket", Authorization: `Bearer ${enroll.token}` },
+		});
+		const ws = response.webSocket;
+		if (!ws) throw new Error("Missing runner socket");
+		ws.accept();
+		ws.send(
+			JSON.stringify({
+				jsonrpc: "2.0",
+				method: "runner.hello",
+				params: {
+					capabilities: ["acp-codex"],
+				},
+			}),
+		);
+		return ws;
+	}
+
+	async function call(name: string, args: Record<string, unknown>) {
+		const response = await mcpRpc(await mintRoleToken("dev"), "tools/call", {
+			name,
+			arguments: args,
+		});
+		const result = response.body.result as { content: Array<{ text: string }> };
+		return JSON.parse(result.content[0]?.text ?? "{}");
+	}
+
+	it("acknowledges dispatch before the RPC return and closes only on the correct runner reply", async () => {
+		const runnerId = "acp-test";
+		const ws = await connect(runnerId);
+		const other = await connect("acp-foreign");
+		const leased = await fleet.acquireLease({
+			runnerId,
+			holder: "agent-dev",
+			projectId,
+			featureRef,
+			jobId: "turn",
+			enqueue: false,
+		});
+		if (leased.status !== "acquired") throw new Error("Expected active lease");
+		const leaseId = leased.lease.id;
+		const command = {
+			runnerId,
+			leaseId,
+			projectId,
+			featureRef,
+			harness: "codex",
+			repoUrl: "https://example.test/repo",
+			branch: "test",
+			prompt: "fixture",
+		};
+		const frames: Array<{ id: string; params: { runId: string } }> = [];
+		ws.addEventListener("message", (ev) => {
+			const message = JSON.parse(String(ev.data));
+			if (message.method === "acp.start") frames.push(message);
+		});
+		try {
+			const start = call("acp_run_start", command);
+			await expect.poll(() => frames.length).toBe(1);
+			const frame = frames[0];
+			if (!frame) throw new Error("Missing dispatch");
+			const { runId } = frame.params;
+			const run = cloudEnv.RUN_DO.getByName(runId);
+			const success = createWireSuccess(frame.id, {
+				ok: true,
+				runId,
+				stopReason: "end_turn",
+				stderr: "private detail",
+				sessionId: "private session",
+				worktreeDir: "private path",
+			});
+			const ack = await Promise.race([
+				start,
+				new Promise((resolve) => setTimeout(() => resolve(null), 1000)),
+			]);
+			// A runner may take minutes to finish. No response was sent when this call returned.
+			if (!ack) {
+				ws.send(JSON.stringify(success));
+				await start;
+			}
+			expect(ack).toMatchObject({ runId, rpc: { ok: true, dispatched: true, rpcId: frame.id } });
+			other.send(JSON.stringify(success));
+			ws.send(
+				JSON.stringify({
+					jsonrpc: "2.0",
+					method: "run.progress",
+					params: { runId, phase: "completed", percent: 100 },
+				}),
+			);
+			ws.send(
+				JSON.stringify({
+					jsonrpc: "2.0",
+					method: "acp.event",
+					params: { runId, eventType: "session/launcher-return" },
+				}),
+			);
+			await expect
+				.poll(async () =>
+					(await run.listEvents()).some((e) => e.eventType === "session/launcher-return"),
+				)
+				.toBe(true);
+			expect((await run.getSummary())?.status).toBe("running");
+			ws.send(JSON.stringify(success));
+			await expect.poll(async () => (await run.getSummary())?.status).toBe("PASS");
+			ws.send(JSON.stringify(createWireError(frame.id, -32000, "private error")));
+			const status = await call("run_status", { runId });
+			expect(status.summary).toMatchObject({ id: runId, runnerId, projectId, status: "PASS" });
+			expect(JSON.stringify([ack, status])).not.toContain("private");
+			expect(
+				status.events.filter((e: { eventType: string }) => e.eventType === "run.completed"),
+			).toHaveLength(1);
+			expect((await call("run_wait", { runIds: [runId] })).settled).toBe(true);
+
+			for (const variant of [
+				"wrong-run",
+				"rpc-error",
+				"stop",
+				"malformed",
+				"cancelled",
+				"cancel-race",
+			]) {
+				const next = await call("acp_run_start", command);
+				await expect.poll(() => frames.at(-1)?.id).toBe(next.rpc.rpcId);
+				const stub = cloudEnv.RUN_DO.getByName(next.runId);
+				if (variant === "cancel-race") await stub.cancelRun("test");
+				const result = {
+					ok: true,
+					runId: variant === "wrong-run" ? runId : next.runId,
+					stopReason: variant === "stop" ? "max_tokens" : "end_turn",
+					cancelled: variant === "cancelled",
+				};
+				const reply =
+					variant === "rpc-error"
+						? createWireError(next.rpc.rpcId, -32000, "private failure")
+						: createWireSuccess(next.rpc.rpcId, variant === "malformed" ? { ok: true } : result);
+				ws.send(JSON.stringify(reply));
+				const expected = variant.startsWith("cancel") ? "cancelled" : "FAIL";
+				await expect.poll(async () => (await stub.getSummary())?.status).toBe(expected);
+				expect(JSON.stringify(await stub.getSummary())).not.toContain("private");
+			}
+			const count = frames.length;
+			for (const change of [{ leaseId: "expired" }, { featureRef: "wrong" }]) {
+				const denied = await call("acp_run_start", { ...command, ...change });
+				expect(denied.rpc?.ok ?? false).toBe(false);
+				if (denied.runId)
+					expect((await cloudEnv.RUN_DO.getByName(denied.runId).getSummary())?.status).toBe("FAIL");
+			}
+			expect(frames).toHaveLength(count);
+		} finally {
+			await fleet.releaseLease({ leaseId, holder: "agent-dev" });
+			ws.close();
+			other.close();
+		}
+	}, 15000);
+});
 
 describe("Remote MCP Server (/mcp) & OpenAPI 3.1 Schema", () => {
 	it("generates a valid OpenAPI 3.1.0 schema at /openapi.json covering all API endpoints", async () => {
