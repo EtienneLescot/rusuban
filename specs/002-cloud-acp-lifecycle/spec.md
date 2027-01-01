@@ -14,7 +14,7 @@ their wire format. Previously lost replies cannot be recovered.
    caller, with the same project and feature. Refuse mismatches before dispatch.
    The command returns its usual run ID and RPC envelope immediately after
    sending the frame. `rpc.ok` together with `rpc.dispatched` acknowledges
-   submission only. A dispatch error leaves no run waiting for a reply.
+   submission only. A confirmed pre-send error leaves no run waiting for a reply.
    Other RPCs retain request/reply behavior and their own timeouts.
 2. **ACP-02** Correlate an outstanding call across WebSocket hibernation by
    RPC ID, authenticated runner, project and run. The existing supervisor
@@ -43,6 +43,18 @@ their wire format. Previously lost replies cannot be recovered.
    A caller can compare reported elapsed time with Cloud duration without
    exposing the operator's workspace. Reject unrelated runner updates on a
    bound run. Existing progress on unbound runs keeps its original semantics.
+6. **ACP-06** A lease acquired without a project cannot authorize an ACP
+   start. Supply `projectId` when leasing, including for a caller without
+   a scoped token. Bind each dispatch to that lease ID. Check it again at
+   reply time. A released, replaced or expired lease cannot produce PASS.
+   A verified reply after lease loss ends a still-active run as FAIL.
+7. **ACP-07** A lost dispatch acknowledgement is ambiguous. Return the run ID
+   with `rpc.ok: false` and `rpc.uncertain: true`, keep the watchdog active
+   and accept a later correlated reply. Follow that run via `run_wait` or
+   `run_status`. Do not automatically start a second turn. A new start creates
+   a new run and may repeat work. Retry deliberately only after reconciling the
+   first run and its outputs. Retire orphaned dispatch records on later starts
+   after 24 hours, well beyond the one-hour maximum lease.
 
 ## Plan and tasks
 
