@@ -74,6 +74,23 @@ interface RunnerSocketAttachment {
 	lastSqlSyncMs?: number;
 }
 
+function launcherMetrics(value: unknown) {
+	const metrics: Record<string, string | number | boolean> = {};
+	if (!value || typeof value !== "object") return metrics;
+	const { elapsedMs, updatesCount, ok, stopReason } = value as Record<string, unknown>;
+	if (typeof elapsedMs === "number" && Number.isFinite(elapsedMs) && elapsedMs >= 0)
+		metrics.elapsedMs = elapsedMs;
+	if (typeof updatesCount === "number" && Number.isSafeInteger(updatesCount) && updatesCount >= 0)
+		metrics.updatesCount = updatesCount;
+	if (typeof ok === "boolean") metrics.ok = ok;
+	if (
+		typeof stopReason === "string" &&
+		["end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled"].includes(stopReason)
+	)
+		metrics.stopReason = stopReason;
+	return metrics;
+}
+
 /**
  * FleetCoordinatorDO:
  * - Accepts outbound runner WebSockets (`/ws/runner`) with WebSocket Hibernation.
@@ -125,6 +142,7 @@ export class FleetCoordinatorDO extends DurableObject<CloudEnv> {
 					run_id TEXT UNIQUE NOT NULL,
 					runner_id TEXT NOT NULL,
 					project_id TEXT NOT NULL,
+					lease_id TEXT NOT NULL,
 					started_ms INTEGER NOT NULL
 				);
 				CREATE TABLE IF NOT EXISTS lease_queue (
@@ -689,11 +707,12 @@ export class FleetCoordinatorDO extends DurableObject<CloudEnv> {
 			const sql = this.ctx.storage.sql;
 			sql.exec("DELETE FROM acp_dispatches WHERE started_ms < ?", Date.now() - 86_400_000);
 			sql.exec(
-				"INSERT INTO acp_dispatches (rpc_id,run_id,runner_id,project_id,started_ms) VALUES (?,?,?,?,?)",
+				"INSERT INTO acp_dispatches (rpc_id,run_id,runner_id,project_id,lease_id,started_ms) VALUES (?,?,?,?,?,?)",
 				rpcId,
 				runId,
 				runner.id,
 				scope.projectId,
+				lease.id,
 				Date.now(),
 			);
 			try {
@@ -1089,16 +1108,20 @@ export class FleetCoordinatorDO extends DurableObject<CloudEnv> {
 		if (msg.id !== undefined && msg.method === undefined) {
 			if (typeof msg.id === "string" && msg.id.startsWith("rpc_acp_")) {
 				const binding = this.ctx.storage.sql
-					.exec<{ run_id: string; project_id: string }>(
-						"SELECT run_id,project_id FROM acp_dispatches WHERE rpc_id = ? AND runner_id = ?",
+					.exec<{ run_id: string; project_id: string; lease_id: string }>(
+						"SELECT run_id,project_id,lease_id FROM acp_dispatches WHERE rpc_id = ? AND runner_id = ?",
 						msg.id,
 						runnerId,
 					)
 					.toArray()[0];
 				if (!binding) return;
 				const reply = msg.result as Record<string, unknown> | undefined;
-				let outcome: "end_turn" | "cancelled" | "rpc_error" | "incomplete" = "incomplete";
-				if (msg.error !== undefined) {
+				const active = this.getRunner(runnerId)?.lease;
+				let outcome: "end_turn" | "cancelled" | "rpc_error" | "incomplete" | "lease_lost" =
+					"incomplete";
+				if (active?.id !== binding.lease_id || active.projectId !== binding.project_id) {
+					outcome = "lease_lost";
+				} else if (msg.error !== undefined) {
 					outcome = "rpc_error";
 				} else if (msg.jsonrpc === "2.0" && reply?.runId === binding.run_id) {
 					if (reply.cancelled === true || reply.stopReason === "cancelled") {
@@ -1222,7 +1245,10 @@ export class FleetCoordinatorDO extends DurableObject<CloudEnv> {
 							? msg.params.eventType
 							: msg.method;
 				if (msg.method !== "run.progress" && eventType.startsWith("run.")) eventType = msg.method;
-				const payload = eventType === "session/launcher-return" ? { runId } : msg.params;
+				const payload =
+					eventType === "session/launcher-return"
+						? { runId, payload: launcherMetrics(msg.params.payload) }
+						: msg.params;
 				await this.env.RUN_DO.getByName(runId).appendRunnerEvent(
 					runnerId,
 					eventType,

@@ -252,7 +252,13 @@ export class RunDO extends DurableObject<CloudEnv> {
 		runId: string;
 		runnerId: string;
 		projectId: string;
-		outcome: "end_turn" | "cancelled" | "dispatch_failed" | "rpc_error" | "incomplete";
+		outcome:
+			| "end_turn"
+			| "cancelled"
+			| "dispatch_failed"
+			| "rpc_error"
+			| "incomplete"
+			| "lease_lost";
 	}): Promise<void> {
 		const current = this.getSummary();
 		if (

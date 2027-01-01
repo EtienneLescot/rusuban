@@ -45,6 +45,26 @@ function errorContent(message: string): CallToolResult {
 	};
 }
 
+/** Losing the fleet acknowledgement cannot establish whether the runner got the command. */
+export async function dispatchAcpTurn<T extends { ok: boolean; rpcId: string }>(
+	send: () => Promise<T>,
+	onRejected: () => Promise<void>,
+) {
+	let rpc: T;
+	try {
+		rpc = await send();
+	} catch {
+		return {
+			ok: false,
+			rpcId: "",
+			uncertain: true,
+			error: "ACP acknowledgement unavailable. Follow the existing run before retrying.",
+		};
+	}
+	if (!rpc.ok) await onRejected();
+	return rpc;
+}
+
 async function recordAuditLog(
 	env: CloudEnv,
 	entry: {
@@ -986,7 +1006,7 @@ export function createRusubanMcpServer(env: CloudEnv, principal: AuthPrincipal):
 
 	registerScopedTool(
 		"acp_run_start",
-		"Start an ACP (codex / claude / antigravity (agy) / opencode) run on a connected runner and stream events via RunDO. Omit harness/model to inherit the intention or project ACP configuration.",
+		"Start an ACP turn with a matching project and feature lease. Omit harness/model to inherit ACP configuration. Dispatch returns immediately. Follow runId with run_wait or run_status, including if rpc.uncertain. PASS reports a normal turn, not QA.",
 		z.object({
 			projectId: z.string().min(1),
 			runnerId: z.string().min(1),
@@ -1081,35 +1101,35 @@ export function createRusubanMcpServer(env: CloudEnv, principal: AuthPrincipal):
 				title: `ACP (${harness}${resolvedModel ? ` · ${resolvedModel}` : ""}): ${featureRef}`,
 				status: "running",
 			});
-			const rpc = await env.FLEET_COORDINATOR.getByName("global")
-				.dispatchRpc({
-					runnerId,
-					method: "acp.start",
-					acpLease: { holder: principal.actor, projectId, featureRef },
-					paramsJson: JSON.stringify({
-						runId,
-						projectId,
-						leaseId,
-						harness,
-						role: acpRole,
-						mcpUrl,
-						mcpToken,
-						repoUrl,
-						branch,
-						prompt,
-						...(worktreeRef ? { worktreeRef } : {}),
-						...(resolvedModel ? { model: resolvedModel } : {}),
+			const rpc = await dispatchAcpTurn(
+				() =>
+					env.FLEET_COORDINATOR.getByName("global").dispatchRpc({
+						runnerId,
+						method: "acp.start",
+						acpLease: { holder: principal.actor, projectId, featureRef },
+						paramsJson: JSON.stringify({
+							runId,
+							projectId,
+							leaseId,
+							harness,
+							role: acpRole,
+							mcpUrl,
+							mcpToken,
+							repoUrl,
+							branch,
+							prompt,
+							...(worktreeRef ? { worktreeRef } : {}),
+							...(resolvedModel ? { model: resolvedModel } : {}),
+						}),
 					}),
-				})
-				.catch(() => ({ ok: false, rpcId: "", error: "ACP dispatch failed" }));
-			if (!rpc.ok) {
-				await env.RUN_DO.getByName(runId).settleAcp({
-					runId,
-					runnerId,
-					projectId,
-					outcome: "dispatch_failed",
-				});
-			}
+				() =>
+					env.RUN_DO.getByName(runId).settleAcp({
+						runId,
+						runnerId,
+						projectId,
+						outcome: "dispatch_failed",
+					}),
+			);
 			return jsonContent({
 				runId,
 				wsPath: `/ws/runs/${runId}`,
