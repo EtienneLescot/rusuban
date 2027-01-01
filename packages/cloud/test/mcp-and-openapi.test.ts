@@ -1,8 +1,9 @@
-import { SELF } from "cloudflare:test";
+import { runInDurableObject, SELF } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { createWireError, createWireSuccess } from "@rusuban/protocol";
 import { describe, expect, it } from "vitest";
 import { MCP_FORBIDDEN_FR091_TOOLS } from "../src/lib/project-helpers.js";
+import { dispatchAcpTurn } from "../src/mcp/server.js";
 import { signMcpToken } from "../src/middleware/auth.js";
 import type { CloudEnv, McpRole } from "../src/types/env.js";
 
@@ -56,7 +57,7 @@ describe("Cloud ACP lifecycle", () => {
 
 	async function connect(runnerId: string) {
 		const enroll = await fleet.createEnrollToken({
-			os: "linux",
+			os: "macos",
 			trust: "dedicated-qa",
 			name: runnerId,
 			createdBy: "test",
@@ -150,18 +151,35 @@ describe("Cloud ACP lifecycle", () => {
 					params: { runId, phase: "completed", percent: 100 },
 				}),
 			);
-			ws.send(
-				JSON.stringify({
-					jsonrpc: "2.0",
-					method: "acp.event",
-					params: { runId, eventType: "session/launcher-return", payload: success.result },
-				}),
-			);
+			const telemetry = { ok: true, stopReason: "end_turn", elapsedMs: 15750.5, updatesCount: 3 };
+			for (const payload of [
+				{
+					...telemetry,
+					worktreeDir: "private path",
+					sessionId: "private session",
+					stderr: "private failure",
+				},
+				{ ok: 1, stopReason: "private text", elapsedMs: -5, updatesCount: 2.5 },
+			]) {
+				ws.send(
+					JSON.stringify({
+						jsonrpc: "2.0",
+						method: "acp.event",
+						params: { runId, eventType: "session/launcher-return", payload },
+					}),
+				);
+			}
 			await expect
-				.poll(async () =>
-					(await run.listEvents()).some((e) => e.eventType === "session/launcher-return"),
+				.poll(
+					async () =>
+						(await run.listEvents()).filter((e) => e.eventType === "session/launcher-return")
+							.length,
 				)
-				.toBe(true);
+				.toBe(2);
+			const received = (await run.listEvents()).filter(
+				(e) => e.eventType === "session/launcher-return",
+			);
+			expect(received.map((e) => e.payload.payload)).toEqual([telemetry, {}]);
 			expect((await run.getSummary())?.status).toBe("running");
 			ws.send(JSON.stringify(success));
 			await expect.poll(async () => (await run.getSummary())?.status).toBe("PASS");
@@ -216,6 +234,82 @@ describe("Cloud ACP lifecycle", () => {
 			other.close();
 		}
 	}, 15000);
+
+	it("requires a project lease and rejects replies after expiry or reassignment", async () => {
+		const runnerId = "lease-check";
+		const holder = "agent-dev";
+		const ws = await connect(runnerId);
+		const start = async (leaseId: string) =>
+			call("acp_run_start", {
+				projectId,
+				featureRef,
+				runnerId,
+				leaseId,
+				harness: "codex",
+				repoUrl: "https://example.test/repo",
+				branch: "test",
+				prompt: "fixture",
+			});
+		async function acquire(project?: string) {
+			const leased = await fleet.acquireLease({
+				runnerId,
+				holder,
+				jobId: "test",
+				featureRef,
+				projectId: project,
+				enqueue: false,
+			});
+			if (leased.status !== "acquired") throw new Error("Missing test lease");
+			expect((await fleet.getRunner(runnerId))?.lease?.id).toBe(leased.lease.id);
+			return leased.lease.id;
+		}
+		try {
+			const unscoped = await acquire();
+			expect((await start(unscoped)).error).toContain("lease");
+			await fleet.releaseLease({ leaseId: unscoped, holder });
+			for (const invalidate of ["replace", "expire"]) {
+				const leaseId = await acquire(projectId);
+				const { runId, rpc } = await start(leaseId);
+				expect(rpc.dispatched).toBe(true);
+				if (invalidate === "replace") {
+					await fleet.releaseLease({ leaseId, holder });
+					await acquire(projectId);
+				} else {
+					await runInDurableObject(fleet, (_instance, state) => {
+						state.storage.sql.exec(
+							"UPDATE leases SET expires_at = ? WHERE lease_id = ?",
+							new Date(0).toISOString(),
+							leaseId,
+						);
+					});
+				}
+				ws.send(
+					JSON.stringify(createWireSuccess(rpc.rpcId, { runId, ok: true, stopReason: "end_turn" })),
+				);
+				const run = cloudEnv.RUN_DO.getByName(runId);
+				await expect.poll(async () => (await run.getSummary())?.status).toBe("FAIL");
+				expect((await run.getSummary())?.summary.outcome).toBe("lease_lost");
+				await fleet.releaseLease({ runnerId, holder });
+			}
+		} finally {
+			ws.close();
+		}
+	});
+
+	it("distinguishes an ambiguous lost acknowledgement from a rejected send", async () => {
+		let failed = false;
+		const reject = async () => {
+			failed = true;
+		};
+		const ack = await dispatchAcpTurn(async () => {
+			throw new Error("private transport error");
+		}, reject);
+		expect(ack).toMatchObject({ ok: false, uncertain: true });
+		expect(JSON.stringify(ack)).not.toContain("private");
+		expect(failed).toBe(false);
+		await dispatchAcpTurn(async () => ({ ok: false, rpcId: "" }), reject);
+		expect(failed).toBe(true);
+	});
 });
 
 describe("Remote MCP Server (/mcp) & OpenAPI 3.1 Schema", () => {
